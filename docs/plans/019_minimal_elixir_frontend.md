@@ -109,12 +109,23 @@ a review stop before implementation.
   against `Mod.fun()`, which has an empty one), and bracket access is its own
   `access_call` node. Stage 1 pins each shape it relies on with a parse test
   through the adapter.
-- **Special forms.** The identifier-named `Kernel.SpecialForms` the frontend
-  recognizes are one constant in `elixir.zig`: `alias`, `case`, `cond`, `for`,
-  `import`, `quote`, `receive`, `require`, `super`, `try`, `unquote`,
-  `unquote_splicing`, `with`, `__CALLER__`, `__DIR__`, `__ENV__`, `__MODULE__`,
-  `__STACKTRACE__`. `quote` is not walked, `super` is unresolved, and the rest
-  are not recorded while their arguments are walked (ADR 016).
+- **Special forms by name and arity.** One constant in `elixir.zig` holds the
+  identifier-named special forms with the arities `Macro.special_form?/2`
+  accepts on Elixir 1.19.5: `alias/1,2`, `case/2`, `cond/1`, `for/any`,
+  `import/1,2`, `quote/1,2`, `receive/1`, `require/1,2`, `super/any`, `try/1`,
+  `unquote/1`, `unquote_splicing/1`, `with/any`, and the zero-arity
+  `__CALLER__`, `__DIR__`, `__ENV__`, `__MODULE__`, `__STACKTRACE__`. A call
+  whose name matches but whose arity does not is an ordinary local call.
+- **`Kernel` lists.** Two constants in `elixir.zig`, pinned to Elixir 1.19.5:
+  every function in `Kernel.__info__(:functions)`, and the code-evaluating
+  macro list ADR 016 rule 4 names, each with its arity. The log records the
+  command that produced the function list. Neither list decides a fact; they
+  decide only which arguments and operands are walked, and only where no open
+  `import` is in scope.
+- **`Kernel` meaning is per module.** Stage 2 computes it from the forms ADR 016
+  names in the unit's top level before the module, in enclosing modules, and in
+  the module's own `do` block, together with the open-import and any-`require`
+  state the code-position rules need, before walking any clause.
 - **Designator shape.** `src/designator_shape.zig` gains an Elixir arm: name
   bytes are ASCII alphanumerics, `_`, `?`, and `!`; the qualifier separator is
   `.`.
@@ -168,8 +179,10 @@ Outputs:
   and the coverage note says so);
 - tests: mapping (`.ex`, `.exs` yes; `.eex`, `.heex` no), grammar ABI, parse of
   a heredoc and a sigil through the adapter, each node shape the frontend relies
-  on, definitions and roles, nested module naming and containment, multi-clause
-  run as one entity with a spanning range, guard and keyword-`do:` heads,
+  on, definitions and roles, nested module naming and containment,
+  `elixir.module` for a nested `defmodule Elixir.Foo` (`Foo`) beside a nested
+  `defmodule Inner` (`Outer.Inner`) and absent after a top-level `alias`,
+  multi-clause run as one entity with a spanning range, guard and keyword-`do:` heads,
   bodiless head with defaults and `elixir.min_arity`, split run reported,
   operator and `unquote` heads unsupported, documentation attributes silent and
   other attributes reported, broken parse, unit with no module (for example
@@ -182,11 +195,28 @@ file>` prints Elixir definitions with their signatures.
 
 ### Stage 2: Local Call Facts
 
-Purpose: calls in covered clauses, under ADR 016's local-call rule.
+Purpose: calls in code positions of covered clauses, under ADR 016's
+code-position and local-call rules.
 
-Outputs: the clause walk (guards, defaults, bodies, `fn` bodies, capture
-bodies), arity counting, innermost-module lookup, special-form handling,
-decisions and reasons, designators; tests for:
+Outputs: the per-module `Kernel`-meaning check and its diagnostic, the
+code-position walk (guards, defaults, bodies, special-form arguments, `fn` and
+capture bodies, and arguments only under rules 3-5), arity counting,
+innermost-module lookup, special-form handling by name and arity, decisions and
+reasons, designators; tests for:
+
+- every negative ADR 016 lists: no claim of any kind for `helper()` inside a
+  local macro's arguments (`render(helper())`), an unknown local callee's
+  arguments, a custom operator's operands, or a remote call's arguments in a
+  unit with `require` or with `import`; beside each, the positive twin (the
+  same call inside a local function's arguments, `if`'s arguments, `&&`'s
+  operands, and an unrequired remote call's arguments) is recorded;
+- a module with `use`, with `import Kernel, except: [...]`, with
+  `@before_compile`, with an unknown module-level call (`plug :x`), and a module
+  nested in such a module: definitions recorded, no calls, one diagnostic
+  naming the form; an open `import` stopping rule 4 (calls inside `if` not
+  recorded) while `import M, only: [f: 1]` stops it only for `f/1`;
+- `case(123)` with a local `case/1` a fact, and `case(x, do: ...)` with a local
+  `case/2` not recorded while calls in its clauses are;
 
 - a fact for each arity form: parenthesized, no parentheses, keyword list as one
   argument, `do` block as one argument, pipe into a call, pipe into a bare
@@ -203,7 +233,8 @@ decisions and reasons, designators; tests for:
   while calls in their arguments are; a bare identifier not recorded;
 - `state.field` without parentheses, `opts[:key]`, and `~c"..."` not recorded,
   while `Mod.fun` without parentheses is an unresolved remote call;
-- calls to a `defp` and to a `defmacro` of the same module both resolving.
+- calls to a `defp` and to a `defmacro` of the same module both resolving, with
+  the `defp` call's arguments walked and the `defmacro` call's not.
 
 DoD: the Stage 1 commands pass; every ADR 016 call check has a named test.
 
@@ -257,6 +288,11 @@ budget; drift-control closure recorded.
 | A nested module's call resolves to the enclosing module | nested-module test |
 | Calls inside `quote` attributed to the macro | `quote` not-walked test |
 | A map field read recorded as a call | `state.field` not-recorded test beside the `Mod.fun` remote-call test |
+| Syntax a macro treats as data recorded as a call | one negative test per non-code position, each beside its positive twin |
+| `use` or a module-level macro changes `def`, `if`, or `\|>` | untrusted-module tests for `use`, `import Kernel`, `@before_compile`, unknown module-level call, and nesting |
+| A `Kernel` name missing from an older Elixir is an imported macro | open-import and `only:` tests |
+| A special form matched by name alone hides a function | `case/1` fact beside `case/2` special form |
+| A module's full name is wrong | `Elixir.`-prefixed, nested, and aliased top-level `elixir.module` tests |
 | External scanner not linked | heredoc and sigil parse through the adapter; link failure is a build error |
 | Core picks up parser dependency | `test-core -Dgrammars-dir=/nonexistent` |
 | Uncovered forms read as confirmed absence | uncovered-diagnostic and confirmed-absence tests |

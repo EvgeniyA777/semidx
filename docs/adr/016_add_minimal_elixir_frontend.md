@@ -102,10 +102,19 @@ through the existing same-slot fallback.
 Elixir vocabulary stays in the `elixir` extension namespace:
 
 - `elixir.construct` — `defmodule`, `def`, `defp`, `defmacro`, `defmacrop`;
-- `elixir.module` — the full module name: for a top-level module, its alias
-  as written; for a nested one, the enclosing module's full name, a dot, and
-  its alias, which is how Elixir names a nested module; on a function or macro,
-  the full name of the module that defines it;
+- `elixir.module` — the full module name, present only where the unit's source
+  establishes it:
+  - an alias written with the `Elixir.` prefix names its module absolutely, at
+    any nesting: the alias without the prefix (`defmodule Elixir.Foo` inside
+    `Outer` defines `Foo`);
+  - a module nested directly in a covered module whose full name is
+    established: that full name, a dot, and the alias as written (`Outer.A.B`);
+  - a top-level module: the alias as written, unless an earlier top-level form
+    may have made its first segment an alias (`alias Some.Thing` before
+    `defmodule Thing.Child` defines `Some.Thing.Child`); any earlier top-level
+    `alias`, `require ... as:`, `use`, or other macro call leaves the label
+    absent for that module and every module nested in it;
+  - on a function or macro, the full name of its module, absent when that is;
 - `elixir.min_arity` — on a function or macro whose head declares defaults, the
   smallest arity it answers.
 
@@ -117,17 +126,78 @@ Relationships: `file DEFINES defmodule` for a top-level module,
 
 ### Calls
 
-The frontend walks every covered clause of every covered function and macro:
-its guard, its default-value expressions, and its body. Calls inside anonymous
-functions (`fn ... end`) and captures (`&foo(&1, 2)`) are attributed to the
-enclosing definition, whose source contains them.
+#### Code positions
+
+A macro receives its arguments as syntax and may return them as data: with
+`defmacro render(ast), do: Macro.to_string(ast)`, `render(helper())` returns the
+string `"helper()"` and never calls `helper`. A call written inside a macro's
+arguments is therefore a call only when the macro is known to evaluate it. The
+frontend records calls only in **code positions**, places whose meaning as
+evaluated code is established, and descends into nothing else:
+
+1. the guard, default-value expressions, and body of each covered clause, in a
+   module whose `Kernel` meaning is established (below);
+2. the arguments of a special form identified by name **and arity**, as
+   `Macro.special_form?/2` does (`case/2` is a special form, `case/1` is not):
+   `fn` and `&` capture bodies, `case`, `cond`, `with`, `for`, `try`, `receive`,
+   `super`, and the data constructors `{}`, `%{}`, `%`, `<<>>`, `=`, `^`, `::`;
+   except `quote`, whose body is not walked and is reported as an unsupported
+   construct, and `alias`, `import`, and `require`, whose arguments are not
+   code;
+3. the arguments of a local call that is a fact to a `def` or `defp` run, and of
+   an anonymous call `f.(...)`, because a function evaluates its arguments;
+4. the arguments and operands of a `Kernel` function, or of a `Kernel` macro in
+   a fixed list whose expansion evaluates them as code (`if`, `unless`, `&&`,
+   `||`, `!`, `and`, `or`, `in`, `|>`, `..`, `<>`, `raise`, `reraise`, `then`,
+   `tap`, `to_string`, `to_charlist`), matched by name and arity, only when no
+   open `import` is in scope (below);
+5. the arguments of a remote call through an Erlang module atom, a variable, or
+   `__MODULE__`, and of a remote call through an alias when no `require` and no
+   `import` is in scope: a remote macro call needs one of them, and without it
+   Elixir compiles the call as a function call.
+
+The arguments of every other call are not walked: a call to a local macro, to
+a name the module does not define and `Kernel` does not provide, to an operator
+`Kernel` does not define (`~>`), or to a module that may be required. The call
+itself is still recorded under the rules below. Operators are never recorded as
+calls; rule 4 decides only whether their operands are walked.
+
+**`Kernel` meaning.** A module's clauses are walked only when what `def`, `if`,
+`|>`, and the other `Kernel` forms mean is established. It is not when the
+module's own `do` block, an enclosing module's, or the unit's top level before
+the module contains `use` (a macro from another module that may import,
+require, or replace anything), `import Kernel` with any options,
+`@before_compile`, or any call other than the forms this frontend knows at that
+level (`defmodule`, the four definition forms, `alias`, `require`, `import`,
+module attributes, `defstruct`, `defexception`, `defdelegate`, `defguard`,
+`defguardp`, `defoverridable`), because such a call may be a macro that does the
+same. A module without established `Kernel` meaning keeps its definitions and
+gets one `unsupported_construct` diagnostic saying that its calls were not
+analyzed and naming the first form responsible.
+
+**Open imports.** An `import` cannot shadow a `Kernel` name that exists in the
+Elixir version compiling the project: the call is a compile error for ambiguity.
+This frontend does not know that version, and a name a later `Kernel` gained
+could be an imported macro on an earlier one. An `import` without an `only:`
+keyword list is **open**. An open import in the unit's top level, an enclosing
+module, or the module disables rule 4 there, and an `only:` list disables it for
+the names and arities it lists. Rule 4's `Kernel` function list is the one
+Elixir 1.19.5 exports, pinned in source.
+
+Calls in code positions inside anonymous functions (`fn ... end`) and captures
+(`&foo(&1, 2)`) are attributed to the enclosing definition, whose source
+contains them.
+
+#### Call rules
+
+Every rule here applies only to a call in a code position.
 
 A **local call** is a call whose target is an identifier: `foo(a)`, `foo a`,
-`foo a do ... end`, or the right side of a pipe. Its arity is the number of
-arguments, where a trailing keyword list counts as one, a `do` block (with any
-`else`, `after`, `rescue`, or `catch`) counts as one, and a pipe adds one for
-the value piped in. A bare identifier on the right side of `|>` is a local call
-of arity 1. A bare identifier anywhere else is not recorded: Elixir reads it as
+`foo a do ... end`, or the right side of a pipe that rule 4 walks. Its arity is
+the number of arguments, where a trailing keyword list counts as one, a `do`
+block (with any `else`, `after`, `rescue`, or `catch`) counts as one, and a pipe
+adds one for the value piped in. A bare identifier on the right side of `|>`
+is a local call of arity 1. A bare identifier anywhere else is not recorded: Elixir reads it as
 a variable when one is bound, and this slice does not track bindings.
 
 A local call is a `CALLS` fact when the innermost covered module enclosing it
@@ -138,19 +208,19 @@ including from `Kernel`, is a compile-time conflict rather than another meaning.
 A variable cannot be called by writing `foo(...)`, so no local binding can
 shadow the name, and no binding analysis is needed.
 
-Kernel special forms are not calls of the module. `quote` blocks are not walked,
-because their calls belong to the code a macro produces in its caller, and each
-is reported as an unsupported construct. `super(...)` is an unresolved call with
-its own reason. Other special forms (`case`, `cond`, `with`, `for`, `try`,
-`receive`, `import`, `alias`, `require`, and the `__MODULE__`-style forms) are
-not recorded, and their arguments are walked.
+A special form is not a call of the module, and is recognized by name and
+arity, never by name alone: `case(123)` in a module that defines `case/1` calls
+that function, while `case(x, do: ...)` is the special form even when the module
+defines `case/2`. `super(...)` is an unresolved call with its own reason. Other
+special forms are not recorded; rule 2 decides which of their arguments are
+walked.
 
 Every other call is recorded as an unresolved `CALLS` relationship with its
 reason:
 
 - a local call with no recorded run covering its arity in the enclosing module
-  (it may be imported, including from `Kernel`, injected by `use`, or defined
-  by a construct this slice does not cover, such as `defdelegate`);
+  (it may be imported, including from `Kernel`, or defined by a construct this
+  slice does not cover, such as `defdelegate`);
 - a local call whose name and arity is split, or covered by more than one run;
 - a remote call `Alias.fun(...)`, whose designator is `fun` qualified by the
   alias as written, because an alias always names a module but this slice
@@ -176,7 +246,8 @@ Forms in a module's `do` block other than covered definitions and nested
 modules — `use`, `import`, `alias`, `require`, `defstruct`, `defexception`,
 `defdelegate`, `defguard`, `defoverridable`, module attributes other than
 documentation, and any other macro call — are reported as unsupported constructs
-per kind and are not walked. `@moduledoc`, `@doc`, and `@typedoc` carry nothing
+per kind and are not walked; some of them also withdraw the module's `Kernel`
+meaning, as stated above. `@moduledoc`, `@doc`, and `@typedoc` carry nothing
 this frontend could claim and are skipped without a diagnostic, as Python
 docstrings are. Top-level forms other than covered modules (`defprotocol`,
 `defimpl`, scripts, configuration calls) and modules nested anywhere but
@@ -191,13 +262,19 @@ recorded.
 
 ### The boundary of exactness
 
-A local-call fact means the analyzed module's own source defines a function or
-macro with that name and an arity range covering the call, and Elixir's
-local-call rule sends the call there. Macros that the module invokes — `use`,
-`@before_compile` hooks, any custom macro — can add clauses to that same
-function, or replace it after marking it `defoverridable`, and no reading of
-one unit observes what a macro expands to. The fact names the definition the
-source writes; capability documentation must say that macro expansion is
+A local-call fact means the call sits in a code position, the analyzed module's
+own source defines a function or macro with that name and an arity range
+covering the call, and Elixir's local-call rule sends the call there. Every
+visible form that could change those meanings — `use`, `import Kernel`,
+`@before_compile`, an unknown module-level call, a macro around the call —
+withholds the fact rather than being assumed harmless.
+
+What remains outside is reflection: compile-time code that registers hooks or
+defines functions through the `Module` or `Code` API (`Module.put_attribute`
+with `:before_compile`, `Module.eval_quoted`, `Code.eval_quoted`) from a module
+attribute's value. Like Python's run-time rebinding under
+[ADR 015](015_add_minimal_python_frontend.md), it is not a construct whose
+effect the source states, and capability documentation must say that it is
 outside what this frontend observes.
 
 ## Rationale
@@ -206,7 +283,15 @@ The smallest slice that makes an Elixir repository navigable is the one the
 Python and Zig frontends started from: what is defined where, and the calls the
 language itself decides from one unit. Elixir's local-call rule is simpler than
 Python's scoping, because a variable can never stand in a call position, so the
-exact subset is decided by name and arity alone.
+target is decided by name and arity alone.
+
+What is harder in Elixir is knowing that a written call is a call at all: any
+macro may treat its arguments as data, and `use` or a module-level macro can
+change what even `def` and `if` mean. Walking only established code positions
+over-approximates in the safe direction, as Python's binding rules do: a form
+the frontend cannot classify withholds facts and never creates one. On the
+sample project below, it withholds about one local-call fact in seven, mostly in
+modules with `use`.
 
 Arity belongs in identity because it is part of the function's name in Elixir:
 the language, its tooling, and its documentation all write `foo/2`. Treating
@@ -234,9 +319,11 @@ repository's own units.
 2. **Nodes as entities, not chunks.** Preserved. Modules, functions, and macros
    are `definition` entities; a clause run's range is evidence, not identity.
 3. **Facts, unresolved, and approximate stay distinct.** Preserved. A call is a
-   fact only under the local-call rule; every other call is unresolved with its
-   reason, uncovered forms are diagnostics, and no approximate assertion is
-   created. The macro-expansion boundary is stated rather than hidden.
+   fact only in an established code position and under the local-call rule;
+   every other recorded call is unresolved with its reason, syntax a macro may
+   treat as data is not recorded at all, uncovered forms are diagnostics, and
+   no approximate assertion is created. The reflection boundary is stated
+   rather than hidden.
 4. **Stable semantic identity.** Preserved. Identity is unit scope, language,
    role, name, `name/arity`, and containment, never ranges or parse node ids.
    Body edits, clause additions, and `def`/`defp` switches keep identity; an
@@ -266,8 +353,10 @@ repository's own units.
 - Building requires the Elixir grammar checkout: a machine that has not rerun
   `./scripts/setup-tree-sitter-grammars.sh` gets the build's existing "parser
   dependencies were not found" message, not a silent Elixir-less build.
-- Capability documentation states the Elixir subset, its unresolved cases, and
-  the macro-expansion boundary.
+- Capability documentation states the Elixir subset, its unresolved cases, the
+  modules whose calls are not analyzed and why, and the reflection boundary.
+- A module with `use` (every GenServer, Supervisor, Application, and ExUnit
+  case) records its definitions but no calls in this slice.
 - This decision does not admit aliases, imports, `use` expansion, remote or
   cross-unit calls, protocols, behaviours, `REFERENCES`, `module`, `IMPORTS`,
   templates, persistence, stable schemas, or a semantic contract version.
@@ -283,8 +372,31 @@ with one-module probe scripts:
   module or from `Kernel` (`is_nil/1`), is a compile error ("imported ...
   conflicts with local function"); with `import Kernel, except: [...]` the call
   reaches the local definition;
-- a function `def case(a, b)` compiles, yet `case(...)` still reaches the
-  special form, which is why special-form names never resolve to a definition;
+- a function `def case(a, b)` compiles, yet `case(x, do: ...)` still reaches
+  the special form; `def case(a)` with `case(123)` calls the function and
+  returns `123`, and `Macro.special_form?/2` is `true` for `case/2` and `false`
+  for `case/1`;
+- an import cannot shadow a `Kernel` name: `is_nil(1)` and `if(...)` with an
+  imported `is_nil/1` or `if/2` are compile errors ("imported from both ...
+  and Kernel, call is ambiguous");
+- macros treat arguments as data: a local `defmacro render(ast)` returning
+  `Macro.to_string(ast)` makes `render(helper())` the string `"helper()"`, and
+  an imported custom operator macro does the same to its operands;
+- a remote call `A.render(helper())` to a macro of a module that is not
+  required compiles as a function call and evaluates `helper()`, also when `A`
+  is nested in the caller's module;
+- `defmodule Elixir.Foo` inside `Outer` defines `Foo`; `defmodule A.B` inside
+  `Outer` defines `Outer.A.B`; a top-level `alias Some.Thing` before
+  `defmodule Thing.Child` defines `Some.Thing.Child`, while the same alias
+  inside `Outer` before a nested `defmodule Thing.Child` gives
+  `Outer.Thing.Child`;
+- `use GenServer`, `Supervisor`, `Application`, `Agent`, `Task`,
+  `DynamicSupervisor`, and `Mix.Task` leave the `Kernel` imports unchanged but
+  add requires and imports (`Supervisor.Spec`), and `use GenServer` registers
+  a `@before_compile` hook that injects `init/1` when the module defines none;
+  the rule above withdraws `Kernel` meaning for every `use` rather than keep a
+  version-bound list of harmless ones, which on the sample below would have
+  kept three more facts;
 - in a nested module, a call to a function only the enclosing module defines is
   a compile error ("undefined function"), and the nested module is named
   `Outer.Inner`;
@@ -297,14 +409,21 @@ with one-module probe scripts:
 - after `use GenServer`, the module's own `child_spec/1` replaces the injected
   one and a local call reaches it.
 
-A read-only estimate over one external Mix project (29 `.ex`/`.exs` files, 19
-modules, no dependencies), made by walking the Elixir AST with the rules above,
-found roughly 180 local-call facts, 220 local calls unresolved (mostly `Kernel`:
-`if`, `is_binary`, `is_list`, `is_map`, `is_nil`), 60 remote calls to the
-project's own modules, 350 remote calls to external modules, and about 75
-no-parenthesis field reads that the rule above leaves unrecorded. Twelve
-ExUnit `test` blocks are module-body macro calls and are not walked. The
-estimate is not a frontend measurement; Plan 019 measures the implementation.
+A read-only estimate over one external Mix project (31 `.ex`/`.exs` files, 22
+modules, no dependencies, edited while it was measured), made by walking the
+Elixir AST:
+
+- with calls walked everywhere except `quote`, about 185 local calls resolve to
+  a run of their module; about 75 no-parenthesis field reads would have been
+  recorded as calls, which is why they are not;
+- with the code-position and `Kernel`-meaning rules above, 10 of the 22 modules
+  get no call analysis, every one because of `use`, and about 160 local-call
+  facts remain; the remaining recorded calls are mostly unresolved `Kernel`
+  calls (`if`, `is_binary`, `is_list`, `is_map`, `is_nil`) and remote calls,
+  about 60 of them to the project's own modules.
+
+The estimate is not a frontend measurement; Plan 019 measures the
+implementation.
 
 ### Planned checks
 
@@ -326,6 +445,21 @@ Plan 019 must add tests proving:
   runs cover it;
 - a call in a nested module resolves inside that module and never to a
   same-named function of the enclosing one;
+- `elixir.module` is `Foo` for `defmodule Elixir.Foo` nested in `Outer`,
+  `Outer.Inner` for a sibling `defmodule Inner`, and absent for a top-level
+  module after a top-level `alias`;
+- no call inside the arguments of a local macro (`render(helper())`), of an
+  unknown local callee, of a custom operator, or of a remote call to a module
+  in a unit with `require` or `import` becomes a fact or an unresolved claim,
+  while the same calls inside a local function's arguments, a `Kernel`
+  function's or allowlisted macro's arguments, and an unrequired remote call's
+  arguments are recorded;
+- a module with `use`, `import Kernel`, `@before_compile`, or an unknown
+  module-level call, or nested in one, records definitions, no calls, and one
+  diagnostic naming the form; an open `import` stops rule 4 while an `only:`
+  import stops it only for the names it lists;
+- `case(123)` with a local `case/1` is a fact, and `case(x, do: ...)` with a
+  local `case/2` is not recorded;
 - `quote` bodies are not walked; `super` is unresolved; other special forms are
   not recorded; remote, value, and anonymous callees stay unresolved with the
   designators above; `value.name` without parentheses, bracket access, and
