@@ -339,3 +339,17 @@ The test `elixir withdraws rules 4 and 5 in a clause whose calls may expand into
 - qualified `Kernel.inspect` and `Kernel.if`, each keeping one `helper` fact.
 
 The extended test failed against `f374d27`'s `elixir.zig` and passes with the fix. Rebuilt on the reviewer's probe root, `semidx-mcp` now returns only the `DEFINES` edge for `helper`. ADR 016 (rule 5's `Kernel` exception, the clause rule, evidence, planned checks) and the capability matrix are aligned. Verification: `zig fmt --check build.zig src tests` is clean, and `zig build test --summary all` passes 370/372 tests with two skipped. `zig build test-mcp --summary all` passes 85/86 with one skipped, and `zig build preview-gate --summary all` exits 0.
+
+## Review of 3d47493 at 0d72b02
+
+**P1, open.** In a single-file temporary root, two functions used the same
+provider (its expansion requires DropMacro) followed by
+`DropMacro.discard(helper())`. One used `Kernel.use(Provider)`; the other used
+`@k.use(Provider)` with module attribute `@k Kernel`. Both returned
+`:dropped` while `helper/0` raises. After sync on the rebuilt MCP binary,
+`semidx_references(name="helper", path="main.ex")` returned exactly one
+incoming fact, from the attribute form. The direct form passed.
+`mayQualifyKernel` rules out the attribute expression based on its node kind.
+Treat unresolved compile-time receiver expressions conservatively and retain
+the direct/attribute pair as a regression. The full Zig lane passed 370 tests
+with two skipped on this revision.
