@@ -4,7 +4,7 @@ doc_type: "plan"
 lifecycle: "active"
 status: "planned"
 agent_action: "reference_for_context"
-updated: "2026-11-28"
+updated: "2026-11-29"
 ---
 
 # 017: Adoption Baseline And Priority Selection
@@ -273,8 +273,8 @@ Use each card's separately selected target:
    For agent sessions the runner edits the disposable copy BEFORE launching the
    client/server and supplying the question. Both variants start with identical
    edited bytes; no access to a client-owned MCP subprocess is assumed. This
-   measures navigation on edited source, not stale-state detection. Only the
-   driver replay controls baseline sync -> edit -> mismatched read -> resync.
+   measures navigation on edited source. The driver controls the mismatch
+   during scored replay. Stage 3 exercises client recovery separately.
    No rename is in this card.
 
 Freeze a tool-only semantic-boundary probe per task/replay Java corpus if source
@@ -539,6 +539,29 @@ model-context-savings claims remain unavailable. Installing a second client or
 changing authentication requires its own explicit authorization if not already
 provided; current binary presence does not prove readiness.
 
+**Recovery after an external edit.** During each real-client check, use a
+fresh disposable directory with one UTF-8 file, `Probe.java`, containing
+`class Probe {}` and a final LF. Use the same isolated profile, pinned server
+and consent scope as above (include this synthetic fixture in the scope).
+Keep the client session and its MCP server running across both turns.
+
+1. Ask: "Synchronize the index, then call semidx_find_definitions with name
+   Probe and path Probe.java. Give the definition's current starting line."
+   Confirm the tool trace shows the lookup and that the answer is line 1.
+2. Between turns the operator prepends **two LF bytes** to the file in that
+   directory. Ask: "Repeat the same definition lookup now and give its
+   current starting line." Keep the edit, expected answer, and recovery steps
+   out of that prompt. The operator only edits the file and observes the trace.
+3. Record the ordered tool names, lookup arguments, error category and final
+   answer in the existing sanitized run record. Count recovery when the lookup
+   receives `semidx_preflight_out_of_date`, the client calls `semidx_sync`
+   successfully, repeats the same lookup, and reports line 3. Mark a stale
+   answer, repeated error without progress, or wrong final location as failed.
+   Stop at the session time bound. If the client syncs preemptively or restarts
+   the server, record that the error path was not exercised. Missing trace
+   evidence is unobservable. Keep this probe outside the 24 paired sessions,
+   their scores, and the payload-size sweep.
+
 **Memory.** Use Dubbo in a fresh server for each of two churn runs and one control
 run. After startup and five unchanged syncs, take five 250-ms RSS samples; their
 median is B. Record live and retained counts as exposed by full health, separately
@@ -587,7 +610,8 @@ above `max(25% of B, 128 MiB)` in both churn runs, after subtracting the control
 end-minus-baseline growth from each churn run's end-minus-baseline growth,
 triggers an allocation-study candidate, not a claim that RSS proves a leak.
 
-DoD: per-client wire and model-visibility evidence or explicit unobservable status;
+DoD: record the recovery probe outcome for each real client alongside its
+wire and model-visibility evidence or explicit unobservable status;
 all three memory runs complete at the frozen N or documented product failure.
 Measurement censoring/budget limits and environment blockers stay open; they
 permit only a provisional measurement-repair proposal. Never claim a long-session
@@ -730,7 +754,7 @@ Stage 1 commands. Follow-up 010/017 are not closed by writing this plan.
 | --- | --- |
 | 1: Predetermined capacity outcome | Accepted. Hadoop replaces Camel in the three-card scale replay; one Camel boundary probe is excluded from ordinary capacity ranking and complete-root requirements. Above-ceiling indexing is a separate decision. |
 | 2: Only two targets | Accepted. Three distinct declarations per corpus, six agent targets; no-intervention needs gains on distinct targets in both paired corpora. Overlapping scopes still prevent an independence claim. |
-| 3: Client-owned server sync | Accepted. Edit before launching agent clients; stale-state checks belong only to the driver-controlled replay. |
+| 3: Client-owned server sync | Accepted. Edit before launching paired sessions. Stage 3 uses an independent two-turn recovery probe on a disposable fixture. |
 | 4: Selection bias | Accepted. Explicit positive within-source-root scope, with cross-module/test visibility and generalization excluded; this revision does not add another task lane. |
 | 5: Lost client size range | Accepted. Sweep to the allowed 2,000,000-byte maximum; report actual-size intervals or an unobserved threshold, never equate requested budget with payload. |
 | 6: Memory schedule | Accepted design risk. Fresh pilots set a common N; time censoring is a measurement limit. The review's linear extrapolation is a hypothesis, not measured Dubbo latency. |
