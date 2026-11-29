@@ -66,7 +66,7 @@ const Shape = enum {
 
 fn separatorFor(language: model.Language) u8 {
     return switch (language) {
-        .java, .zig, .python => '.',
+        .java, .zig, .python, .elixir => '.',
         .clojure => '/',
     };
 }
@@ -81,6 +81,7 @@ fn nameByte(language: model.Language, byte: u8) bool {
     return switch (language) {
         .java => std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$',
         .zig, .python => std.ascii.isAlphanumeric(byte) or byte == '_',
+        .elixir => std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '?' or byte == '!',
         // A Clojure symbol carries more than an identifier does, and `.` is one
         // of them: `str/join` is qualified by `/`, while `clojure.string` is a
         // single name.
@@ -195,26 +196,26 @@ pub fn main(init: std.process.Init) !void {
 
     // [language][kind][shape], plus one row for claims whose source entity the
     // snapshot no longer holds, which are counted apart rather than guessed at.
-    var counts = [_][4][3]usize{[_][3]usize{[_]usize{0} ** 3} ** 4} ** 3;
+    var counts = [_][kinds.len][shapes.len]usize{[_][shapes.len]usize{[_]usize{0} ** shapes.len} ** kinds.len} ** languages.len;
     // [language][kind]: claims carrying a qualifier, and claims whose producer
     // could read no name at all.
-    var qualified = [_][4]usize{[_]usize{0} ** 4} ** 3;
-    var nameless = [_][4]usize{[_]usize{0} ** 4} ** 3;
-    var reachable = [_][4]usize{[_]usize{0} ** 4} ** 3;
+    var qualified = [_][kinds.len]usize{[_]usize{0} ** kinds.len} ** languages.len;
+    var nameless = [_][kinds.len]usize{[_]usize{0} ** kinds.len} ** languages.len;
+    var reachable = [_][kinds.len]usize{[_]usize{0} ** kinds.len} ** languages.len;
     var sourceless: usize = 0;
     var designator_claims: usize = 0;
 
     // Every name a live definition carries, per language. One pass over the
     // entities, so the reachability question costs a lookup per claim instead
     // of a scan per claim.
-    var defined: std.StringHashMapUnmanaged([3]bool) = .empty;
+    var defined: std.StringHashMapUnmanaged([languages.len]bool) = .empty;
     defer defined.deinit(gpa);
     var definitions = snapshot.entitiesMatching(.{ .kind = .definition });
     while (definitions.next()) |definition| {
         const name = definition.identity.name orelse continue;
         const language = definition.identity.language orelse continue;
         const slot = try defined.getOrPut(gpa, name);
-        if (!slot.found_existing) slot.value_ptr.* = .{ false, false, false };
+        if (!slot.found_existing) slot.value_ptr.* = @splat(false);
         slot.value_ptr.*[@intFromEnum(language)] = true;
     }
 

@@ -18,6 +18,7 @@ pub const java_hierarchy = @import("java_hierarchy.zig");
 pub const clojure = @import("clojure.zig");
 pub const zig = @import("zig.zig");
 pub const python = @import("python.zig");
+pub const elixir = @import("elixir.zig");
 
 const model = core.model;
 const contract = core.contract;
@@ -28,6 +29,7 @@ pub fn capabilitiesFor(language: model.Language) contract.Capabilities {
         .clojure => clojure.capabilities,
         .zig => zig.capabilities,
         .python => python.capabilities,
+        .elixir => elixir.capabilities,
     };
 }
 
@@ -37,6 +39,7 @@ fn grammarFor(language: model.Language) ts.Grammar {
         .clojure => clojure.grammar,
         .zig => zig.grammar,
         .python => python.grammar,
+        .elixir => elixir.grammar,
     };
 }
 
@@ -154,6 +157,7 @@ pub const Analyzer = struct {
                 try zig.analyze(builder, input, tree, context);
             },
             .python => try python.analyze(builder, input, tree),
+            .elixir => try elixir.analyze(builder, input, tree),
         }
     }
 
@@ -1890,4 +1894,300 @@ test "a python unit with import star resolves no bare call" {
     defer snapshot.deinit();
     try expectPythonCallUnresolved(&snapshot, "main", "helper", "import *");
     try testing.expectEqual(@as(usize, 0), snapshot.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+}
+
+fn indexElixir(analyzer: *Analyzer, graph: *core.Graph, path: []const u8, source: []const u8) !core.reconcile.Outcome {
+    const unit = try graph.addSourceUnit(path, .elixir, source);
+    return analyzer.indexUnit(graph, unit);
+}
+
+fn elixirDefinition(
+    snapshot: *const core.Snapshot,
+    name: []const u8,
+    role: []const u8,
+    signature: ?[]const u8,
+) ?model.Entity {
+    for (snapshot.entities) |entity| {
+        if (!entity.isLive() or entity.kind != .definition) continue;
+        if (entity.identity.language != .elixir) continue;
+        if (!std.mem.eql(u8, entity.identity.role, role)) continue;
+        const entity_name = entity.identity.name orelse continue;
+        if (!std.mem.eql(u8, entity_name, name)) continue;
+        if (signature) |want| {
+            const got = entity.identity.signature orelse continue;
+            if (!std.mem.eql(u8, got, want)) continue;
+        } else if (entity.identity.signature != null) continue;
+        return entity;
+    }
+    return null;
+}
+
+test "elixir records covered modules, clause runs, defaults, labels, and DEFINES" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const source =
+        \\defmodule Outer do
+        \\  @moduledoc "module doc"
+        \\  @doc "multi-clause doc"
+        \\  def greet(name, greeting \\ "hi")
+        \\  # comment inside run
+        \\  @spec greet(String.t(), String.t()) :: String.t()
+        \\  def greet(name, greeting) when is_binary(name), do: {greeting, name}
+        \\  def greet(name, greeting) do
+        \\    {greeting, name}
+        \\  end
+        \\
+        \\  defp helper a, b do
+        \\    {a, b}
+        \\  end
+        \\
+        \\  def ping do :pong end
+        \\  defmacro wrap(ast), do: ast
+        \\  defmacrop hidden(ast), do: ast
+        \\
+        \\  defmodule Inner do
+        \\    @typedoc "type doc"
+        \\    def run, do: :ok
+        \\  end
+        \\
+        \\  defmodule Elixir.Absolute do
+        \\    def run(x), do: x
+        \\  end
+        \\end
+        \\
+    ;
+    const outcome = try indexElixir(&analyzer, &graph, "lib/outer.ex", source);
+    try testing.expect(outcome.applied);
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    const outer = elixirDefinition(&snapshot, "Outer", "defmodule", null).?;
+    try testing.expectEqualStrings("defmodule", outer.extension.get("elixir.construct").?);
+    try testing.expectEqualStrings("Outer", outer.extension.get("elixir.module").?);
+    try testing.expectEqual(@as(usize, 0), outer.identity.container_path.len);
+
+    const inner = elixirDefinition(&snapshot, "Inner", "defmodule", null).?;
+    try testing.expectEqualStrings("Outer.Inner", inner.extension.get("elixir.module").?);
+    try testing.expectEqual(@as(usize, 1), inner.identity.container_path.len);
+    try testing.expectEqualStrings("Outer", inner.identity.container_path[0]);
+
+    const absolute = elixirDefinition(&snapshot, "Elixir.Absolute", "defmodule", null).?;
+    try testing.expectEqualStrings("Absolute", absolute.extension.get("elixir.module").?);
+    try testing.expectEqual(@as(usize, 1), absolute.identity.container_path.len);
+    try testing.expectEqualStrings("Outer", absolute.identity.container_path[0]);
+
+    // Multi-clause run is one entity spanning from its first clause to its last.
+    const greet = elixirDefinition(&snapshot, "greet", "function", "greet/2").?;
+    try testing.expectEqualStrings("def", greet.extension.get("elixir.construct").?);
+    try testing.expectEqualStrings("Outer", greet.extension.get("elixir.module").?);
+    try testing.expectEqualStrings("1", greet.extension.get("elixir.min_arity").?);
+    try testing.expectEqual(@as(u32, 3), greet.evidence.?.range.start_row);
+    try testing.expectEqual(@as(u32, 9), greet.evidence.?.range.end_row);
+
+    const helper = elixirDefinition(&snapshot, "helper", "function", "helper/2").?;
+    try testing.expectEqualStrings("defp", helper.extension.get("elixir.construct").?);
+    try testing.expect(helper.extension.get("elixir.min_arity") == null);
+
+    const ping = elixirDefinition(&snapshot, "ping", "function", "ping/0").?;
+    try testing.expectEqualStrings("def", ping.extension.get("elixir.construct").?);
+
+    const wrap = elixirDefinition(&snapshot, "wrap", "macro", "wrap/1").?;
+    try testing.expectEqualStrings("defmacro", wrap.extension.get("elixir.construct").?);
+
+    const hidden = elixirDefinition(&snapshot, "hidden", "macro", "hidden/1").?;
+    try testing.expectEqualStrings("defmacrop", hidden.extension.get("elixir.construct").?);
+
+    const inner_run = elixirDefinition(&snapshot, "run", "function", "run/0").?;
+    try testing.expectEqualStrings("Outer.Inner", inner_run.extension.get("elixir.module").?);
+    try testing.expectEqual(@as(usize, 2), inner_run.identity.container_path.len);
+    try testing.expectEqualStrings("Outer", inner_run.identity.container_path[0]);
+    try testing.expectEqualStrings("Inner", inner_run.identity.container_path[1]);
+
+    const abs_run = elixirDefinition(&snapshot, "run", "function", "run/1").?;
+    try testing.expectEqualStrings("Absolute", abs_run.extension.get("elixir.module").?);
+
+    // Three modules + seven functions/macros = 10 definitions and 10 DEFINES facts.
+    try testing.expectEqual(@as(usize, 10), snapshot.countEntities(.{ .kind = .definition }));
+    try testing.expectEqual(@as(usize, 10), snapshot.countRelationships(.{ .kind = .defines, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .defines,
+        .source = outer.id,
+        .target = inner.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .defines,
+        .source = outer.id,
+        .target = greet.id,
+        .resolution = .fact,
+    }));
+    // `@moduledoc`, `@doc`, and `@typedoc` are silent; `@spec` is reported once.
+    try testing.expect(hasDiagnostic(&snapshot, "1 module-body `module_attribute`"));
+    try testing.expectEqual(@as(usize, 0), snapshot.countDiagnostics(.confirmed_absence));
+    try testing.expectEqual(@as(usize, 0), snapshot.countApproximateAssertions());
+}
+
+test "elixir top-level alias leaves elixir.module absent except for Elixir.-prefixed modules" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/aliased.ex",
+        \\alias Some.Thing
+        \\defmodule Thing.Child do
+        \\  defmodule Nested do
+        \\    def f, do: :ok
+        \\  end
+        \\  defmodule Elixir.Rooted do
+        \\    def g, do: :ok
+        \\  end
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    const child = elixirDefinition(&snapshot, "Thing.Child", "defmodule", null).?;
+    try testing.expect(child.extension.get("elixir.module") == null);
+    const nested = elixirDefinition(&snapshot, "Nested", "defmodule", null).?;
+    try testing.expect(nested.extension.get("elixir.module") == null);
+    const f = elixirDefinition(&snapshot, "f", "function", "f/0").?;
+    try testing.expect(f.extension.get("elixir.module") == null);
+
+    const rooted = elixirDefinition(&snapshot, "Elixir.Rooted", "defmodule", null).?;
+    try testing.expectEqualStrings("Rooted", rooted.extension.get("elixir.module").?);
+    const g = elixirDefinition(&snapshot, "g", "function", "g/0").?;
+    try testing.expectEqualStrings("Rooted", g.extension.get("elixir.module").?);
+}
+
+test "elixir reports split runs, operator and unquote heads, and no-module scripts honestly" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/edge.ex",
+        \\defmodule Edge do
+        \\  def a(1), do: :one
+        \\  def b, do: :ok
+        \\  def a(2), do: :two
+        \\  defp b, do: :conflict
+        \\  def x + y, do: {x, y}
+        \\  def unquote(name)(), do: :ok
+        \\  def unquote(name) do :ok end
+        \\  @timeout 5000
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    // First runs of `a/1` and `b/0` stay as definitions; split/conflicting,
+    // operator, and unquote heads are rejected and reported.
+    try testing.expect(elixirDefinition(&snapshot, "a", "function", "a/1") != null);
+    try testing.expect(elixirDefinition(&snapshot, "b", "function", "b/0") != null);
+    try testing.expectEqual(@as(usize, 3), snapshot.countEntities(.{ .kind = .definition }));
+    try testing.expect(hasDiagnostic(&snapshot, "split or conflicting `def` clause for `a/1`"));
+    try testing.expect(hasDiagnostic(&snapshot, "split or conflicting `defp` clause for `b/0`"));
+    try testing.expect(hasDiagnostic(&snapshot, "3 module-body `def`"));
+    try testing.expect(hasDiagnostic(&snapshot, "1 module-body `module_attribute`"));
+
+    // A script with no `defmodule` reports confirmed absence beside its
+    // uncovered top-level forms.
+    var graph2 = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph2.deinit();
+    const cfg_outcome = try indexElixir(&analyzer, &graph2, "config/config.exs",
+        \\import Config
+        \\config :demo, key: :value
+        \\
+    );
+    try testing.expect(cfg_outcome.applied);
+    var cfg_snap = try graph2.publish();
+    defer cfg_snap.deinit();
+    try testing.expectEqual(@as(usize, 0), cfg_snap.countEntities(.{ .kind = .definition }));
+    try testing.expectEqual(@as(usize, 1), cfg_snap.countDiagnostics(.confirmed_absence));
+    try testing.expect(hasDiagnostic(&cfg_snap, "1 top-level `import`"));
+    try testing.expect(hasDiagnostic(&cfg_snap, "1 top-level `config`"));
+}
+
+test "elixir broken parse leaves previous claims stale, and identity tracks edits, def/defp, arity, and renames" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const unit = try graph.addSourceUnit("lib/keep.ex", .elixir,
+        \\defmodule Keep do
+        \\  def run(a) do
+        \\    a
+        \\  end
+        \\end
+        \\
+    );
+    _ = try analyzer.indexUnit(&graph, unit);
+
+    // Body edit, clause addition, and `def` -> `defp` switch all preserve identity.
+    _ = try graph.setSourceUnitBytes(unit,
+        \\defmodule Keep do
+        \\  defp run(0), do: :zero
+        \\  defp run(a) do
+        \\    a + 1
+        \\  end
+        \\end
+        \\
+    );
+    const edited = try analyzer.indexUnit(&graph, unit);
+    try testing.expect(edited.applied);
+    try testing.expectEqual(@as(usize, 2), edited.preserved);
+    try testing.expectEqual(@as(usize, 0), edited.lost);
+
+    // Changing arity loses identity for `run` while preserving `Keep`.
+    _ = try graph.setSourceUnitBytes(unit,
+        \\defmodule Keep do
+        \\  defp run(a, b) do
+        \\    a + b
+        \\  end
+        \\end
+        \\
+    );
+    const arity_changed = try analyzer.indexUnit(&graph, unit);
+    try testing.expect(arity_changed.applied);
+    try testing.expectEqual(@as(usize, 1), arity_changed.preserved);
+    try testing.expectEqual(@as(usize, 1), arity_changed.lost);
+
+    // Renaming the module loses identity for both the module and its member.
+    _ = try graph.setSourceUnitBytes(unit,
+        \\defmodule Renamed do
+        \\  defp run(a, b) do
+        \\    a + b
+        \\  end
+        \\end
+        \\
+    );
+    const renamed = try analyzer.indexUnit(&graph, unit);
+    try testing.expect(renamed.applied);
+    try testing.expectEqual(@as(usize, 0), renamed.preserved);
+    try testing.expectEqual(@as(usize, 2), renamed.lost);
+    try testing.expectEqual(@as(usize, 0), renamed.removed);
+
+    // A syntax error leaves prior entities stale rather than withdrawing them.
+    _ = try graph.setSourceUnitBytes(unit, "defmodule Renamed do\n  defp run(a, b\n");
+    const broken = try analyzer.indexUnit(&graph, unit);
+    try testing.expect(!broken.applied);
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+    try testing.expectEqual(@as(usize, 1), snapshot.countDiagnostics(.analysis_failed));
+    try testing.expectEqual(@as(usize, 0), snapshot.countDiagnostics(.confirmed_absence));
+    const mod = elixirDefinition(&snapshot, "Renamed", "defmodule", null).?;
+    try testing.expectEqual(model.Freshness.stale, snapshot.entityFreshness(mod));
 }

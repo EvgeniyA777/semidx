@@ -42,6 +42,7 @@ pub const Language = enum {
     clojure,
     zig,
     python,
+    elixir,
 
     pub fn tag(self: Language) []const u8 {
         return @tagName(self);

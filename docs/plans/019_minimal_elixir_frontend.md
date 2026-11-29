@@ -2,9 +2,9 @@
 title: "Minimal Elixir frontend"
 doc_type: "plan"
 lifecycle: "active"
-status: "planned"
+status: "in_progress"
 agent_action: "reference_for_context"
-updated: "2026-10-27"
+updated: "2026-11-28"
 ---
 
 # 019: Minimal Elixir Frontend

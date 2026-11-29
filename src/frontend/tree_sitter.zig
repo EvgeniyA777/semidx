@@ -19,6 +19,7 @@ extern fn tree_sitter_java() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_clojure() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_zig() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_python() callconv(.c) *const c.TSLanguage;
+extern fn tree_sitter_elixir() callconv(.c) *const c.TSLanguage;
 
 pub const Error = error{
     /// The grammar could not be assigned, which in practice means the grammar
@@ -34,6 +35,7 @@ pub const Grammar = enum {
     clojure,
     zig,
     python,
+    elixir,
 
     fn language(self: Grammar) *const c.TSLanguage {
         return switch (self) {
@@ -41,6 +43,7 @@ pub const Grammar = enum {
             .clojure => tree_sitter_clojure(),
             .zig => tree_sitter_zig(),
             .python => tree_sitter_python(),
+            .elixir => tree_sitter_elixir(),
         };
     }
 
@@ -430,9 +433,101 @@ test "one parser parses successive contents of the same unit independently" {
     );
 }
 
+test "the local elixir grammar parses heredocs, sigils, and expected node shapes through its external scanner" {
+    var parser = try Parser.init(.elixir);
+    defer parser.deinit();
+
+    // Heredocs and sigil content are scanned by `src/scanner.c`; without it
+    // this source fails to parse. This also pins the node shapes the Elixir
+    // frontend relies on (Plan 019 Stage 1).
+    const source =
+        \\defmodule Demo do
+        \\  @doc """
+        \\  heredoc line
+        \\  """
+        \\  def run(a, b \\ 1) when is_integer(a) do
+        \\    _ = ~c"sigil"
+        \\    _ = a |> inc()
+        \\    _ = Mod.fun
+        \\    _ = Mod.fun()
+        \\    _ = f.(a)
+        \\    _ = &inc(&1)
+        \\    opts[:key]
+        \\  end
+        \\end
+        \\
+    ;
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+
+    const root = tree.root();
+    try testing.expect(!root.hasError());
+    try testing.expectEqualStrings("source", root.kind());
+
+    const module_call = root.namedChild(0).?;
+    try testing.expectEqualStrings("call", module_call.kind());
+    try testing.expectEqualStrings("defmodule", module_call.childByFieldName("target").?.text(source));
+    const module_args = module_call.namedChild(1).?;
+    try testing.expectEqualStrings("arguments", module_args.kind());
+    try testing.expectEqualStrings("alias", module_args.namedChild(0).?.kind());
+    const do_block = module_call.namedChild(2).?;
+    try testing.expectEqualStrings("do_block", do_block.kind());
+
+    // `@doc """..."""` is a unary_operator with `@` and a string heredoc inside.
+    const doc_attr = do_block.namedChild(0).?;
+    try testing.expectEqualStrings("unary_operator", doc_attr.kind());
+    try testing.expectEqualStrings("@", doc_attr.childByFieldName("operator").?.text(source));
+
+    // `def run(a, b \\ 1) when is_integer(a) do ... end`
+    const def_call = do_block.namedChild(1).?;
+    try testing.expectEqualStrings("call", def_call.kind());
+    const def_args = def_call.namedChild(1).?;
+    const guard_op = def_args.namedChild(0).?;
+    try testing.expectEqualStrings("binary_operator", guard_op.kind());
+    try testing.expectEqualStrings("when", guard_op.childByFieldName("operator").?.text(source));
+    const head_call = guard_op.childByFieldName("left").?;
+    try testing.expectEqualStrings("call", head_call.kind());
+    const head_args = head_call.namedChild(1).?;
+    const default_op = head_args.namedChild(1).?;
+    try testing.expectEqualStrings("binary_operator", default_op.kind());
+    try testing.expectEqualStrings("\\\\", default_op.childByFieldName("operator").?.text(source));
+
+    const body = def_call.namedChild(2).?;
+    try testing.expectEqualStrings("do_block", body.kind());
+    // `_ = ~c"sigil"` -> right is `sigil`
+    try testing.expectEqualStrings("sigil", body.namedChild(0).?.childByFieldName("right").?.kind());
+    // `_ = a |> inc()` -> right is `binary_operator` with `|>`
+    const pipe_op = body.namedChild(1).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("binary_operator", pipe_op.kind());
+    try testing.expectEqualStrings("|>", pipe_op.childByFieldName("operator").?.text(source));
+    // `_ = Mod.fun` -> call with dot target and no arguments child
+    const remote_no_parens = body.namedChild(2).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("call", remote_no_parens.kind());
+    try testing.expectEqual(@as(u32, 1), remote_no_parens.namedChildCount());
+    try testing.expectEqualStrings("dot", remote_no_parens.childByFieldName("target").?.kind());
+    // `_ = Mod.fun()` -> call with dot target and an arguments child
+    const remote_parens = body.namedChild(3).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("call", remote_parens.kind());
+    try testing.expectEqual(@as(u32, 2), remote_parens.namedChildCount());
+    try testing.expectEqualStrings("arguments", remote_parens.namedChild(1).?.kind());
+    // `_ = f.(a)` -> anonymous call whose dot target has left only
+    const anon_call = body.namedChild(4).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("call", anon_call.kind());
+    const anon_dot = anon_call.childByFieldName("target").?;
+    try testing.expectEqualStrings("dot", anon_dot.kind());
+    try testing.expect(anon_dot.childByFieldName("right") == null);
+    // `_ = &inc(&1)` -> unary_operator `&`
+    const capture = body.namedChild(5).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("unary_operator", capture.kind());
+    try testing.expectEqualStrings("&", capture.childByFieldName("operator").?.text(source));
+    // `opts[:key]` -> access_call
+    try testing.expectEqualStrings("access_call", body.namedChild(6).?.kind());
+}
+
 test "the grammars and the runtime agree on the parser ABI" {
     try testing.expect(Grammar.java.abiVersion() <= runtime_abi_version);
     try testing.expect(Grammar.clojure.abiVersion() <= runtime_abi_version);
     try testing.expect(Grammar.zig.abiVersion() <= runtime_abi_version);
     try testing.expect(Grammar.python.abiVersion() <= runtime_abi_version);
+    try testing.expect(Grammar.elixir.abiVersion() <= runtime_abi_version);
 }

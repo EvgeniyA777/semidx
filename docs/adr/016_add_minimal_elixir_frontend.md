@@ -1,10 +1,10 @@
 ---
 title: "Add a minimal Elixir frontend"
 doc_type: "adr"
-lifecycle: "active"
-status: "proposed"
+lifecycle: "accepted"
+status: "accepted"
 agent_action: "reference_for_context"
-updated: "2026-10-27"
+updated: "2026-11-28"
 ---
 
 # 016: Add A Minimal Elixir Frontend
