@@ -444,9 +444,14 @@ What these probes imply for each candidate narrowing:
   (P2, P3, P5, P6). Definitions inside the region would be withheld, and calls
   to their names and arities would stay unresolved. For `for`, the region's
   clauses join a run defined outside it: the four `tab/2` positions in
-  formatter.ex stay unresolved. In key_generator.ex this recovers two of the
-  three positions. A module-level `if` is itself a `Kernel` macro, so it
-  carries the same open-import caveat as rule 4.
+  formatter.ex stay unresolved. A module-level `if` is itself a `Kernel`
+  macro, so under ADR 016's version argument an open import makes it possibly
+  imported. key_generator.ex has an open `import Bitwise` before its `if`, so
+  its two recoverable positions depend on the rule 4 decision below. `for` is
+  a special form and carries no such dependency. A region's conditions and
+  generators run at compile time and could reach the `Module` API. ADR 016's
+  boundary of exactness excludes such reflection only from module attribute
+  values, so the region rule needs that boundary extended explicitly.
 - **Rule 5 could be withdrawn only for receivers that may denote a required
   or imported module** (P4), with alias tracking like `kernel_aliases`. This is
   a language rule. It recovers lines 53 and 98 in formatter.ex.
@@ -488,7 +493,10 @@ third-party macro case does. The narrowings that rest on language rules
 confirmed by the compiler are, in order of cost:
 
 1. rule 5 keyed to the modules actually required or imported;
-2. module-level `if`/`for` regions holding only literal `def`/`defp` clauses.
+2. module-level `if`/`for` regions holding only literal `def`/`defp` clauses,
+   with ADR 016's reflection boundary extended to region conditions and
+   generators; an `if` region under an open import waits on the rule 4
+   decision.
 
 The `Record` semantics and the rule 4 version subset go beyond the source and
 are an operator decision through ADR 016. None of this is implemented.
