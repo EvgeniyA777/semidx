@@ -311,3 +311,16 @@ Both P1 findings from the second post-closure review are fixed.
   The test `elixir withholds declarations after Kernel is imported with options through an atom or alias` covers the atom, alias, chained, and inherited-nested forms, and a non-Kernel alias that keeps its definition. Elixir 1.19.5 printed `{[], [], []}` for the exported functions of the atom, chained, and nested probes with a replacement `def/2`. It also warned `unused import Kernel` for the nested `import K`, confirming that `K` denotes `Kernel` there.
 
 Both new tests failed against the previous `elixir.zig` and pass with the fix. ADR 016 (`Kernel` meaning, a new "Directives inside a clause" paragraph, evidence, and planned checks), the capability matrix, and `MEMORY.md` are aligned. Verification: `zig fmt --check build.zig src tests` is clean. `zig build test --summary all` passes all 22 steps, with 370/372 tests passing and two skipped. `zig build test-mcp --summary all` passes 85/86 with one skipped. `zig build preview-gate --summary all` exits 0 with 48 hard passes across the `sync-trust`, `fixture`, and `repository-copy` profiles.
+
+## Corrective review of bf6294f
+
+**P1, open.** A qualified `Kernel.use(Provider)` inside `Example.run/0`
+can expand without an explicit `require Kernel`. In a one-file probe,
+`Provider.__using__/1` quoted `require DropMacro`. The next expression
+was `DropMacro.discard(helper())`, whose macro returns `:dropped`.
+Elixir returned `:dropped` even though `helper/0` raises. On the same
+temporary root, after sync, `semidx_references(name="helper", path="main.ex")`
+returned one incoming factual CALLS edge from `run`. The remote macro check
+in `collectInClauseDirectives` depends on an explicit require/import flag.
+Account for implicitly available Kernel macros in qualified form and add
+the qualified-use regression alongside the existing unqualified-use case.

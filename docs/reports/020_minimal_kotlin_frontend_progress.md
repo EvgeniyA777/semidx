@@ -71,3 +71,15 @@ ADR 017 and Plan 020 were revised for both open findings of the second review.
 - **P2, collided or uncovered `fun m` in `T`: addressed.** Condition 3 now requires exactly one `function_declaration` named `m` in `T`'s body, counting collided, extension, and uncovered declarations. Stage 2 scans every function name in the type body and adds a collided-overload negative test.
 
 Stage 1 has still not started. Resume after the Plan Readiness Gate passes and the operator accepts ADR 017.
+
+## Corrective review of 7b19131
+
+**P2, open Stage 2 instruction mismatch.** ADR 017 condition 1 excludes the
+whole local function declaration, while the Stage 2 walker instructions set
+the exclusion flag inside its body. Default argument expressions are outside
+that body and already see the local extension receiver. In `T.run(o: Other)`,
+the local declaration `fun Other.helper(x: String = this.m() + "|" + m()) = x`
+followed by `return o.helper()` printed `OTHER|OTHER` with kotlinc, where
+`T.m()` returns `"T"` and another file declares `Other.m()` returning
+`"OTHER"`. Apply the exclusion on entry to the declaration and add this
+default-expression case to the Stage 2 negatives.
