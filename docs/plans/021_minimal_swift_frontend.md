@@ -1,0 +1,263 @@
+---
+title: "Minimal Swift frontend"
+doc_type: "plan"
+lifecycle: "active"
+status: "planned"
+agent_action: "reference_for_context"
+updated: "2026-11-28"
+---
+
+# 021: Minimal Swift Frontend
+
+## Goal
+
+Make Swift source in an indexed repository visible to the graph: `.swift` files
+become source units, top-level types/protocols/functions and direct methods
+become definitions with argument-label and parameter-type signatures, and
+single-unit closed-type calls become `CALLS` facts only where
+[ADR 018](../adr/018_add_minimal_swift_frontend.md) guarantees one target.
+Everything else is reported as unsupported or unresolved, never approximated.
+
+Progress log: created at Stage 1 as
+`docs/reports/021_minimal_swift_frontend_progress.md`.
+
+## Start Rule
+
+The operator requested Swift planning on 2026-11-28.
+
+- **Do not start Stage 1 until the operator has accepted ADR 018**, recorded by
+  its frontmatter reading `lifecycle: "accepted"` and `status: "accepted"`. If
+  review changes any rule (for example widening call resolution via module
+  indexing or covering `extension` declarations), revise ADR 018 and this plan
+  first and reapply the Plan Readiness Gate.
+- This plan runs independently of Plans 015, 017, and 020 and touches none of
+  their files (except that if Plan 020 and Plan 021 both modify
+  `default_excluded_directories`, whichever runs second recomputes the pinned
+  source-state identity vectors against the combined exclusion list).
+
+## Scope
+
+- Pinned `alex-pinkus/tree-sitter-swift` grammar (`0.7.4-with-generated-files`,
+  commit `82bb3a533e0801fd2bbaa11dc49676e10bf41948`) in
+  `scripts/setup-tree-sitter-grammars.sh` and `build.zig`; the existing
+  per-checkout `scanner.c` rule compiles its external scanner.
+- `model.Language.swift`, `tree_sitter.Grammar.swift`, the `.swift` mapping,
+  and Swift arms in every exhaustive language switch.
+- `src/frontends/swift.zig`: definitions, label+type signatures, `DEFINES`,
+  `swift.*` labels, uncovered-form diagnostics, and ADR 018 closed-type call
+  resolution.
+- `.build`, `.swiftpm`, and `DerivedData` in `default_excluded_directories`,
+  with pinned source-state identity vectors recomputed.
+- Capability matrix, `SPEC.md`, `MEMORY.md`, `RULES.md` language list,
+  `docs/mcp/local_preview.md`, `README.md`, and one follow-up for Swift
+  module/target-scoped extension and cross-file call resolution.
+
+## Non-Scope
+
+- `extension` merging or recording `extension` blocks as type definitions.
+- `init`, `deinit`, `subscript`, properties (`property_declaration`),
+  `typealias`, `associatedtype`, custom operators, nested types, Swift macros
+  (`#...` / `@...`), `#if` conditional compilation evaluation.
+- Cross-file same-module resolution, `import` resolution, `REFERENCES`,
+  `Package.swift` manifest parsing, `.swiftinterface` / Objective-C / Xcode
+  project parsing.
+- New shared-core kinds, `module`, `IMPORTS`, persistence, schemas, a semantic
+  contract version, or a release.
+
+## Sources Of Truth
+
+- [ARCHITECTURE_CONSTITUTION.md](../../ARCHITECTURE_CONSTITUTION.md) §3, §4, §6.
+- [ADR 002](../adr/002_local_tree_sitter_parser_dependency.md),
+  [ADR 003](../adr/003_reject_name_match_assertions.md),
+  [ADR 010](../adr/010_designator_is_a_structured_name.md),
+  [ADR 018](../adr/018_add_minimal_swift_frontend.md).
+- [MEMORY.md](../../MEMORY.md), [SPEC.md](../../SPEC.md),
+  [CORE.md](../../CORE.md), [capability matrix](../spec/capability_matrix.md).
+- `src/frontends/python.zig` and `src/frontends/elixir.zig` are the structural
+  models for explicit-stack walks, per-kind diagnostics, and zero-dependency
+  single-unit frontends; `src/frontends/java.zig` is the precedent for
+  parameter-type signatures.
+
+## Plan-Level Decisions
+
+- **Grammar pin.** `alex-pinkus/tree-sitter-swift` tag
+  `0.7.4-with-generated-files`, commit
+  `82bb3a533e0801fd2bbaa11dc49676e10bf41948`, ABI 14 (local runtime accepts
+  13–15), shipping pre-generated `src/parser.c` and C-only `src/scanner.c`. Do
+  not pin `main` or non-generated tags (they lack `src/parser.c`).
+- **Grammar stop rule.** If the pinned checkout fails to compile, link, or load
+  at runtime ABI, stop and record the failure in the progress log. Do not switch
+  to an unpinned ref or patch the grammar without an operator decision recorded
+  here.
+- **Producer version.** `frontend.swift` at `plan-021+ts-abi<N>`.
+- **No dependencies declared.** Every Swift fact is decided from one unit, so
+  the analyzer declares no providers.
+- **Verified node shapes (from `0.7.4-with-generated-files`).** Root is
+  `source_file`; `class`, `struct`, `enum`, `actor`, and `extension` all parse
+  as `class_declaration` (distinguished by anonymous keyword token via
+  `childAt`: `class`, `struct`, `enum`, `actor`, `extension`); `enum` uses
+  `enum_class_body` while `class`/`struct`/`actor` use `class_body`;
+  `protocol` is `protocol_declaration` with `protocol_body` and
+  `protocol_function_declaration`; supertypes/conformances sit in
+  `inheritance_specifier`; `function_declaration` reuses field name `name` on
+  both the function's `simple_identifier` and its return `user_type`, so the
+  frontend reads the `simple_identifier` child directly rather than trusting
+  `childByFieldName("name")` alone; `parameter` holds optional `external_name`
+  and internal `name`; calls are `call_expression` wrapping `simple_identifier`
+  or `navigation_expression` (`target`, `suffix` -> `navigation_suffix` ->
+  `simple_identifier`) and `call_suffix`. Stage 1 pins each shape with an
+  adapter parse test.
+- **Explicit stack walks.** All binding and call walks use an explicit stack
+  with no recursion depth cutoff.
+- **Designator shape.** `src/designator_shape.zig` gains a Swift arm: ASCII
+  alphanumerics and `_`, separator `.`.
+- **Exclusions change identities.** Recompute `pinned_empty_vector` and
+  `pinned_one_unit_vector` in `src/source/identity.zig` from the implementation
+  and note the update in `fixtures/working_copy_sync/identity_vectors.md`.
+- **Setup needs the network once.** Stage 1 reruns
+  `./scripts/setup-tree-sitter-grammars.sh` to clone `tree-sitter-swift`; all
+  subsequent builds and tests are offline.
+
+## Drift Control
+
+Readiness check, 2026-11-28:
+
+- Constitution §3, §4, §6, §11: answered in ADR 018 with `swiftc 6.4.2` probe
+  evidence; no clause reinterpreted.
+- `CORE.md`: no shared-core kind admitted.
+- `SPEC.md`: owns target languages as an open requirement; Stage 4 updates only
+  the implementation paragraph.
+- `GLOSSARY.md`: no new durable vocabulary.
+- Capability matrix, `MEMORY.md`, `RULES.md`, `docs/mcp/local_preview.md`,
+  `README.md`, follow-ups: aligned at Stage 4 closure.
+
+## Stages
+
+### Stage 1: Grammar And Swift Definitions
+
+Purpose: `.swift` units parse through the adapter and record covered
+definitions.
+
+Outputs:
+
+- `scripts/setup-tree-sitter-grammars.sh` (`PRODUCT_GRAMMARS`) and `build.zig`
+  (`grammar_checkouts`) pin and compile `tree-sitter-swift` in matching order;
+- `Language.swift`, `Grammar.swift`, `.swift` mapping (`.swiftinterface`/`.m`/
+  `.h` unmapped), and Swift arms in `src/frontends/root.zig`,
+  `src/designator_shape.zig`, `src/claim_sample.zig`, and
+  `tests/vertical_slice_test.zig`;
+- `src/frontends/swift.zig` recording top-level `class`, `struct`, `enum`,
+  `actor`, `protocol`, `function`, and direct `method` definitions with
+  normalized argument-label and parameter-type signatures, `DEFINES`,
+  `swift.*` labels, uncovered-form diagnostics per kind (`extension`, `init`,
+  properties, `#if`, nested types, etc.), `analysis_failed`,
+  `confirmed_absence`, and a Stage 1 diagnostic noting bodies are not analyzed
+  for calls yet;
+- tests: `.swift` vs `.swiftinterface`/`.m`/`.h` mapping; ABI check and
+  external-scanner parse test (multiline strings, nested `/* /* */ */` comments,
+  trailing closures, node shapes including `function_declaration` name vs
+  return type); covered definitions, roles, signatures, `DEFINES`, labels;
+  `extension`, `init`, properties, and `#if` reported as unsupported; broken
+  parse stale; script/manifest-only unit `confirmed_absence`; identity
+  preserved on body and internal-parameter-name edits and lost on argument
+  label change, parameter-type change, or type rename.
+
+DoD: `zig fmt --check build.zig src tests`, `zig build test-core
+-Dgrammars-dir=/nonexistent --summary all`, and `zig build test --summary all`
+pass; `zig build run -- <sample.swift>` prints Swift definitions.
+
+### Stage 2: Exact Closed-Type Call Facts
+
+Purpose: record every `call_expression` in covered bodies, resolving facts only
+under ADR 018 conditions 1–6.
+
+Outputs:
+
+- unit-level scan for `extension` targets and `#if` directives, plus per-type
+  scan for access level (`private`/`fileprivate`), `inheritance_specifier`, `@`
+  attributes, and member names (properties, enum cases, nested types, methods);
+- explicit-stack local-binding collector (`parameter`, `property_declaration`,
+  `for_statement`, `if_statement`/`guard_statement` optional bindings,
+  `catch_block`, `switch_entry`, `lambda_literal` parameters, nested
+  `function_declaration`) and call walker;
+- ADR 018 conditions 1–6 resolution, structured designators, distinct
+  unresolved explanations, and updated `capabilities` declaring `.calls`;
+- tests covering every positive and negative case named in ADR 018: `private`
+  and `fileprivate` closed `class`/`struct`/`enum`/`actor` bare and
+  `self.`/`Self.` calls resolving as facts; negatives for `internal`/`public`/
+  `open`/`package` types, top-level functions, types with inheritance or
+  protocol conformances, types with `@` attributes, units with `#if` or a
+  same-file `extension` targeting the type, overloaded member base names,
+  static/instance context mismatch, local bindings and nested `func`, arbitrary
+  receiver calls (`obj.m()` -> `name = "m"`, `qualifier = null`), implicit
+  member expressions, computed callees (empty name), and nested local types
+  reported and not walked.
+
+DoD: Stage 1 verification commands pass with every ADR 018 call case tested.
+
+### Stage 3: Scan Policy For SwiftPM And Xcode Projects
+
+Purpose: exclude Swift build artifacts and caches from default scans.
+
+Outputs: `.build`, `.swiftpm`, and `DerivedData` added to
+`default_excluded_directories` in `src/source/scan.zig`; pinned vectors in
+`src/source/identity.zig` and note in
+`fixtures/working_copy_sync/identity_vectors.md` updated; discovery test in
+`src/source/discovery.zig` proving `Sources/App/Main.swift` and `Package.swift`
+are indexed while `.swiftinterface`, `.build/`, `.swiftpm/`, and `DerivedData/`
+are skipped without diagnostics.
+
+DoD: `zig build test-core -Dgrammars-dir=/nonexistent --summary all`,
+`zig build test --summary all`, and `zig build test-mcp --summary all` pass.
+
+### Stage 4: End-To-End Proof, Documentation, Closure
+
+Purpose: prove the Swift slice through `Index` and `semidx-mcp`, and align all
+owning documents.
+
+Outputs:
+
+- index-level test in `tests/vertical_slice_test.zig` over a multi-file SwiftPM
+  tree (two `.swift` files never resolve calls across each other, single-file
+  edit is one frontend invocation, broken parse leaves prior claims stale,
+  `.build/` excluded);
+- manual `semidx-mcp` run over a temporary SwiftPM-shaped root (`Package.swift`,
+  `Sources/Demo/`, `Tests/DemoTests/`, `.build/`) recorded in the progress log
+  (`semidx_sync`, `semidx_outline`, `semidx_repo_map language=swift`,
+  `semidx_references`);
+- aligned capability matrix, `SPEC.md`, `MEMORY.md`, `RULES.md` (<= 200 lines),
+  `README.md`, `docs/mcp/local_preview.md`, and a new follow-up under
+  `docs/followups/` for Swift module/target-scoped extension and cross-file
+  resolution;
+- progress log and this plan marked completed.
+
+DoD: `zig fmt --check build.zig src tests`, `zig build test-core
+-Dgrammars-dir=/nonexistent --summary all`, `zig build test --summary all`,
+`zig build test-mcp --summary all`, `zig build preview-gate`,
+`./scripts/check-readme-stewardship.sh --all`, and
+`./scripts/check-plan-status.sh` pass; `wc -l RULES.md` <= 200.
+
+## Verification Strategy
+
+| Risk | Check |
+| --- | --- |
+| `class`/`struct`/`enum`/`actor`/`extension` misclassified | keyword-token distinction tests and `extension` unsupported test in Stage 1 |
+| `function_declaration` `name` field picks return type | return-typed function and method parse/definition tests in Stage 1 |
+| Argument-label overload collides in identity | `greet(to:String)` vs `greet(from:String)` distinct-entity test |
+| Non-private type extended in another file yields false fact | `internal`/`public` type negative test + two-file index test in Stage 4 |
+| Top-level call overloaded in another file yields false fact | top-level call negative test (matching `swiftc` Probes 3–4) |
+| Attached macro (`@Observable`) or `#if` alters members | attribute and `#if` negative tests in Stage 2 |
+| `static` vs instance call mismatch | static/instance context mismatch test in Stage 2 |
+| External scanner not linked | nested block comments and multiline strings parse test in `tree_sitter.zig` |
+| Core gains parser dependency | `zig build test-core -Dgrammars-dir=/nonexistent` |
+| Identity vectors drift silently | recomputed pinned vectors in Stage 3 |
+
+## Definition Of Done
+
+- ADR 018 accepted before Stage 1; Stages 1–4 committed with progress log
+  evidence.
+- `.swift` units indexed under ADR 018; every positive, negative, unsupported,
+  and unresolved rule tested.
+- All closure commands (`zig fmt`, `test-core` offline, `test`, `test-mcp`,
+  `preview-gate`, README and plan-status checks) pass.
+- All owning documents agree and make no Swift support claim beyond ADR 018.

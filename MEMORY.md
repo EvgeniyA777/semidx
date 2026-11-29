@@ -297,6 +297,10 @@ documents that own history, rationale, and evidence.
 - [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python, 2026-10-20) and
   [Plan 019](docs/plans/019_minimal_elixir_frontend.md) (Elixir, 2026-11-28)
   completed ahead of Plan 017 by operator decision.
+- [Plan 020](docs/plans/020_minimal_kotlin_frontend.md) (minimal Kotlin) and
+  [Plan 021](docs/plans/021_minimal_swift_frontend.md) (minimal Swift) wait for
+  operator acceptance of proposed [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md)
+  and [ADR 018](docs/adr/018_add_minimal_swift_frontend.md).
 - The [roadmap adoption levels](docs/design/001_project_roadmap.md#adoption-levels)
   now prioritize task value, context cost, useful Java relationships, installation,
   and sustained local sessions. Memory screening happens early; measured blockers
