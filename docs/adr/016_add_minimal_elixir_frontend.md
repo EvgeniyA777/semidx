@@ -182,6 +182,19 @@ affected module and diagnose the first form responsible. A top-level module
 declaration in an untrusted scope is unsupported; its omission cannot establish
 confirmed absence.
 
+`import Kernel` with options covers every `import` with options whose module
+may be `Kernel`:
+- `Kernel` or `Elixir.Kernel` written directly;
+- any non-alias module expression (`:"Elixir.Kernel"`, `@mod`, `__MODULE__`);
+- an alias that an earlier `alias ..., as:` or `require ..., as:` in the same
+  scope, an enclosing module, or the unit's top level may have bound to
+  `Kernel`, including through a chain (`alias Kernel, as: K` then
+  `alias K, as: J`).
+
+If an `as:` value is not a literal alias, the bound name is unknown. Every
+aliased `import` with options in that scope then counts as `import Kernel` with
+options.
+
 **Open imports.** An `import` cannot shadow a `Kernel` name that exists in the
 Elixir version compiling the project: the call is a compile error for ambiguity.
 This frontend does not know that version, and a name a later `Kernel` gained
@@ -190,6 +203,21 @@ keyword list is **open**. An open import in the unit's top level, an enclosing
 module, or the module disables rule 4 there, and an `only:` list disables it for
 the names and arities it lists. Rule 4's `Kernel` function list is the one
 Elixir 1.19.5 exports, pinned in source.
+
+**Directives inside a clause.** `use`, `require`, and `import` are lexical and
+take effect inside a `def` body too. A clause's own `require` and `import`
+restrict rules 4 and 5 for that clause as they do at module level. A clause
+also loses rules 4 and 5 entirely when it contains a call whose expansion may
+add such directives:
+- `use`;
+- a call to a local macro;
+- a local callee that is not a special form, not a `Kernel` function or
+  allowlisted macro, and not a covered `def` or `defp` run for its arity. Such
+  a callee can only be an imported macro;
+- a remote call through an alias or atom while a `require` or `import` is in
+  scope.
+
+Rules 1–3 still apply in that clause.
 
 Calls in code positions inside anonymous functions (`fn ... end`) and captures
 (`&foo(&1, 2)`) are attributed to the enclosing definition, whose source
@@ -423,6 +451,25 @@ are all code. A module defining `size/1` and `unit/1` that builds
 function, so the frontend's `CALLS` facts to them were false. In the same probe,
 `<<b::size(helper())>>` called `helper`.
 
+A second post-acceptance review on 2026-11-29 (Elixir 1.19.5) found two more
+false facts, recorded in the
+[Plan 019 progress log](../reports/019_minimal_elixir_frontend_progress.md):
+- **In-clause expansion.** A function body that called `use Provider` compiled
+  and discarded `helper()` unevaluated. So did one that called a same-module
+  macro expanding to `require DropMacro`, `import Kernel, except: [if: 2]`, and
+  `import DropMacro, only: [if: 2]`. In both, `if(helper(), ...)` and
+  `DropMacro.discard(helper())` discarded `helper()`, yet the frontend recorded
+  `CALLS` facts.
+- **Kernel import through another spelling.** `import :"Elixir.Kernel",
+  except: [def: 2]` and `alias Kernel, as: K` followed by
+  `import K, except: [def: 2]` both left the module with no exported
+  functions once a replacement `def/2` was imported. The frontend still
+  recorded the definitions.
+
+The two clarifications above close these gaps. A follow-up probe confirmed the
+chained form (`require Elixir.Kernel, as: K` then `alias K, as: J`) and an alias
+inherited by a nested module: both also exported no functions.
+
 A read-only estimate over one external Mix project (31 `.ex`/`.exs` files, 22
 modules, no dependencies, edited while it was measured), made by walking the
 Elixir AST:
@@ -472,6 +519,14 @@ Plan 019 must add tests proving:
   module-level call omits subsequent declarations, records no calls, and emits one
   diagnostic naming the form; an open `import` stops rule 4 while an `only:`
   import stops it only for the names it lists;
+- `import` with options through an atom, a direct alias, a chained alias, or an
+  alias inherited from an enclosing module withholds later declarations, while
+  an alias of another module does not;
+- a clause that calls `use`, a local macro, an imported-only callee, or a
+  remote macro candidate under `require` records no call inside `Kernel`
+  arguments or remote arguments, while a sibling clause without such a call,
+  and a clause calling a local function, a variable remote, or a piped local
+  function, keeps them;
 - `case(123)` with a local `case/1` is a fact, and `case(x, do: ...)` with a
   local `case/2` is not recorded;
 - bitstring modifiers (`size(8)`, `unit(1)`) never become calls to a local

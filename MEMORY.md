@@ -147,10 +147,12 @@ documents that own history, rationale, and evidence.
 - Elixir covers `defmodule` and consecutive `def`/`defp`/`defmacro`/`defmacrop`
   clause runs (`name/arity`), plus same-module local calls in established code
   positions when `Kernel` meaning is established; untrusted definition macros
-  withhold declarations and required atoms guard remote arguments
-  ([capability matrix](docs/spec/capability_matrix.md#elixir); two post-closure
-  P1 review findings remain open in the
-  [Plan 019 log](docs/reports/019_minimal_elixir_frontend_progress.md#second-post-closure-review-2026-11-29)).
+  withhold declarations (including `Kernel` imported through an atom or alias),
+  required atoms guard remote arguments, and in-clause macro expansion withdraws
+  `Kernel`/remote argument walking for that clause
+  ([capability matrix](docs/spec/capability_matrix.md#elixir); post-closure
+  review findings are fixed in the
+  [Plan 019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).
 - `Index.applyScan` registers every added unit before analyzing any, and
   `Upkeep` reanalyzes a unit that read a provider analyzed later in the same
   batch; scan renames and `Index.renameUnit` seed dependency propagation. So a
@@ -299,7 +301,7 @@ documents that own history, rationale, and evidence.
   [006](docs/followups/006_zig_cross_unit_and_member_calls.md) sits behind that.
 - [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python) and
   [Plan 019](docs/plans/019_minimal_elixir_frontend.md) (Elixir) completed ahead
-  of Plan 017; two post-closure Elixir P1 findings await fixes
+  of Plan 017; all post-closure Elixir review findings are fixed
   ([019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).
 - [Plan 020](docs/plans/020_minimal_kotlin_frontend.md) (Kotlin) and
   [Plan 021](docs/plans/021_minimal_swift_frontend.md) (Swift, sequenced after

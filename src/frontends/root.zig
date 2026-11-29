@@ -2725,3 +2725,121 @@ test "elixir withholds declarations after the defining form loses its meaning" {
     try testing.expectEqual(@as(usize, 0), snap.countDiagnostics(.confirmed_absence));
     try testing.expect(hasDiagnostic(&snap, "module declaration withheld"));
 }
+
+test "elixir withholds declarations after Kernel is imported with options through an atom or alias" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+    // Elixir 1.19.5 compiles each `ghost` module with no exported functions
+    // when a replacement `def/2` is imported after these forms.
+    _ = try indexElixir(&analyzer, &graph, "kernel_import.ex",
+        \\defmodule AtomKernel do
+        \\  import :"Elixir.Kernel", except: [def: 2]
+        \\  def ghost_atom(), do: :ok
+        \\end
+        \\defmodule AliasKernel do
+        \\  alias Kernel, as: K
+        \\  import K, except: [def: 2]
+        \\  def ghost_alias(), do: :ok
+        \\end
+        \\defmodule ChainKernel do
+        \\  require Elixir.Kernel, as: K
+        \\  alias K, as: J
+        \\  import J, except: [def: 2]
+        \\  def ghost_chain(), do: :ok
+        \\end
+        \\defmodule OuterKernel do
+        \\  alias Kernel, as: K
+        \\  defmodule Inner do
+        \\    import K, except: [def: 2]
+        \\    def ghost_nested(), do: :ok
+        \\  end
+        \\end
+        \\defmodule SafeAlias do
+        \\  alias Some.Helpers, as: H
+        \\  import H, only: [x: 1]
+        \\  def kept(), do: :ok
+        \\end
+        \\
+    );
+    var snap = try graph.publish();
+    defer snap.deinit();
+    for ([_][]const u8{ "ghost_atom", "ghost_alias", "ghost_chain", "ghost_nested" }) |name| {
+        try testing.expect(snap.findDefinition("kernel_import.ex", name) == null);
+    }
+    try testing.expect(snap.findDefinition("kernel_import.ex", "Inner") != null);
+    try testing.expect(snap.findDefinition("kernel_import.ex", "kept") != null);
+    try testing.expect(hasDiagnostic(&snap, "calls in module `AtomKernel` were not analyzed"));
+    try testing.expect(hasDiagnostic(&snap, "calls in module `Inner` were not analyzed"));
+}
+
+test "elixir withdraws rules 4 and 5 in a clause whose calls may expand into directives" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+    // On Elixir 1.19.5, `use Provider` and a local macro whose expansion adds
+    // `require DropMacro`, `import Kernel, except: [if: 2]`, and
+    // `import DropMacro, only: [if: 2]` made `if(helper(), ...)` and
+    // `DropMacro.discard(helper())` discard `helper()` unevaluated.
+    const outcome = try indexElixir(&analyzer, &graph, "lib/lexical.ex",
+        \\defmodule Lexical do
+        \\  defp helper, do: 1
+        \\  defp apply_fn(x), do: x
+        \\  defmacrop install, do: nil
+        \\
+        \\  def via_use do
+        \\    use Provider
+        \\    {if(helper(), do: :ok), :drop.discard(helper())}
+        \\  end
+        \\  def via_local_macro do
+        \\    install()
+        \\    if(helper(), do: :ok)
+        \\  end
+        \\  def via_unknown_callee do
+        \\    setup()
+        \\    if(helper(), do: :ok)
+        \\  end
+        \\  def via_remote_macro do
+        \\    require Provider
+        \\    Provider.setup()
+        \\    if(helper(), do: :ok)
+        \\  end
+        \\
+        \\  def plain, do: if(helper(), do: :ok)
+        \\  def with_local do
+        \\    helper()
+        \\    if(helper(), do: :ok)
+        \\  end
+        \\  def with_var_remote(mod) do
+        \\    mod.setup()
+        \\    if(helper(), do: :ok)
+        \\  end
+        \\  def with_pipe(x) do
+        \\    x |> apply_fn()
+        \\    if(helper(), do: :ok)
+        \\  end
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+    const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
+
+    for ([_][]const u8{ "via_use/0", "via_local_macro/0", "via_unknown_callee/0", "via_remote_macro/0" }) |label| {
+        const name = label[0..std.mem.indexOfScalar(u8, label, '/').?];
+        const caller = elixirDefinition(&snapshot, name, "function", label).?;
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, caller, helper));
+    }
+
+    const plain = elixirDefinition(&snapshot, "plain", "function", "plain/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, plain, helper));
+    const with_local = elixirDefinition(&snapshot, "with_local", "function", "with_local/0").?;
+    try testing.expectEqual(@as(usize, 2), countElixirCallFacts(&snapshot, with_local, helper));
+    const with_var = elixirDefinition(&snapshot, "with_var_remote", "function", "with_var_remote/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, with_var, helper));
+    const with_pipe = elixirDefinition(&snapshot, "with_pipe", "function", "with_pipe/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, with_pipe, helper));
+}

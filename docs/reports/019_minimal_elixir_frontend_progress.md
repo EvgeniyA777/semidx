@@ -291,3 +291,23 @@ Two new P1 false-fact findings remain open on `6869477`:
   `Kernel` trust whenever `import` with options targets a non-alias expression
   (such as an atom or module attribute) or when `Kernel` may have been aliased in
   scope.
+
+## Second review fixes, 2026-11-29
+
+Both P1 findings from the second post-closure review are fixed.
+
+- **False call, in-clause lexical expansion: fixed.** `collectInClauseDirectives` now withdraws rules 4 and 5 for the whole clause when the clause contains any of these calls:
+  - `use`;
+  - a call to a local macro;
+  - a local callee that is not a special form, a `Kernel` function or allowlisted macro, or a covered `def`/`defp` run for its arity (pipe arity included);
+  - a remote call through an alias or atom while a `require` or `import` is in scope.
+
+  The clause is treated as if an open import and a require were in scope. Rules 1–3 still apply. The test `elixir withdraws rules 4 and 5 in a clause whose calls may expand into directives` covers both probe shapes (`use Provider` and a local macro) plus an imported-only callee and a required remote. Its positive twins are a plain clause, a local function call, a variable remote, and a piped local function.
+- **False definition, Kernel through an atom or alias: fixed.** Every `import` with options counts as `import Kernel` with options when its module may be `Kernel`:
+  - a non-alias expression such as `:"Elixir.Kernel"`;
+  - an alias that `observeAliasBinding` recorded from `alias ..., as:` or `require ..., as:` at top level, in an enclosing module, or in the module, chains included;
+  - any aliased import, when an `as:` value is unreadable.
+
+  The test `elixir withholds declarations after Kernel is imported with options through an atom or alias` covers the atom, alias, chained, and inherited-nested forms, and a non-Kernel alias that keeps its definition. Elixir 1.19.5 printed `{[], [], []}` for the exported functions of the atom, chained, and nested probes with a replacement `def/2`. It also warned `unused import Kernel` for the nested `import K`, confirming that `K` denotes `Kernel` there.
+
+Both new tests failed against the previous `elixir.zig` and pass with the fix. ADR 016 (`Kernel` meaning, a new "Directives inside a clause" paragraph, evidence, and planned checks), the capability matrix, and `MEMORY.md` are aligned. Verification: `zig fmt --check build.zig src tests` is clean. `zig build test --summary all` passes all 22 steps, with 370/372 tests passing and two skipped. `zig build test-mcp --summary all` passes 85/86 with one skipped. `zig build preview-gate --summary all` exits 0 with 48 hard passes across the `sync-trust`, `fixture`, and `repository-copy` profiles.

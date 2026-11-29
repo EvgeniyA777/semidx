@@ -318,6 +318,16 @@ const CallScope = struct {
     has_require_or_import: bool = false,
     /// Names and arities imported via `import M, only: [...]`.
     imported_only: []const NameArity = &.{},
+    /// Alias names an `alias ..., as:` or `require ..., as:` in scope may have
+    /// bound to `Kernel` (ADR 016): importing one with options is treated as
+    /// `import Kernel` with options.
+    kernel_aliases: []const []const u8 = &.{},
+    /// An `as:` binding whose name could not be read is in scope, so any
+    /// aliased `import` with options may target `Kernel`.
+    unknown_alias_binding: bool = false,
+    /// A remote call through an alias or atom was seen in this clause; with a
+    /// `require` or `import` in scope it may be a macro that adds directives.
+    remote_macro_candidate: bool = false,
 
     fn allowsRule4(self: CallScope, name: []const u8, arity: u32) bool {
         if (self.open_import) return false;
@@ -409,6 +419,8 @@ pub fn analyze(
     var top_scope: CallScope = .{};
     var top_imported_only: std.ArrayList(NameArity) = .empty;
     defer top_imported_only.deinit(builder.gpa);
+    var top_kernel_aliases: std.ArrayList([]const u8) = .empty;
+    defer top_kernel_aliases.deinit(builder.gpa);
 
     var forms = root.namedChildren();
     while (forms.next()) |node| {
@@ -424,6 +436,7 @@ pub fn analyze(
             }
             const established = try establishModuleName(parsed.written_alias, false, null, top_level_alias_tainted, builder);
             top_scope.imported_only = top_imported_only.items;
+            top_scope.kernel_aliases = top_kernel_aliases.items;
             try analyzeModule(
                 &state,
                 node,
@@ -437,7 +450,7 @@ pub fn analyze(
         }
         state.uncovered.note(uncoveredKind(node, source), .top_level);
         if (mayAliasTopLevel(node, source)) top_level_alias_tainted = true;
-        try observeScopeForm(builder.gpa, node, source, &top_scope, &top_imported_only);
+        try observeScopeForm(builder.gpa, node, source, &top_scope, &top_imported_only, &top_kernel_aliases);
     }
 
     try state.uncovered.report(builder);
@@ -526,10 +539,14 @@ fn analyzeModule(
         // in its parent. A later parent directive can still disable call analysis.
         .open_import = inherited_scope.open_import,
         .has_require_or_import = inherited_scope.has_require_or_import,
+        .unknown_alias_binding = inherited_scope.unknown_alias_binding,
     };
     var imported_only: std.ArrayList(NameArity) = .empty;
     defer imported_only.deinit(gpa);
     try imported_only.appendSlice(gpa, inherited_scope.imported_only);
+    var kernel_aliases: std.ArrayList([]const u8) = .empty;
+    defer kernel_aliases.deinit(gpa);
+    try kernel_aliases.appendSlice(gpa, inherited_scope.kernel_aliases);
 
     var active_run: ?usize = null;
 
@@ -540,22 +557,23 @@ fn analyzeModule(
         .do_block => |block| {
             var forms = block.namedChildren();
             while (forms.next()) |form| {
-                try collectModuleForm(state, form, established_name, &runs, &active_run, &nested_modules, &module_scope, &imported_only);
+                try collectModuleForm(state, form, established_name, &runs, &active_run, &nested_modules, &module_scope, &imported_only, &kernel_aliases);
             }
         },
         .expr => |expr| {
             if (std.mem.eql(u8, expr.kind(), "block")) {
                 var forms = expr.namedChildren();
                 while (forms.next()) |form| {
-                    try collectModuleForm(state, form, established_name, &runs, &active_run, &nested_modules, &module_scope, &imported_only);
+                    try collectModuleForm(state, form, established_name, &runs, &active_run, &nested_modules, &module_scope, &imported_only, &kernel_aliases);
                 }
             } else {
-                try collectModuleForm(state, expr, established_name, &runs, &active_run, &nested_modules, &module_scope, &imported_only);
+                try collectModuleForm(state, expr, established_name, &runs, &active_run, &nested_modules, &module_scope, &imported_only, &kernel_aliases);
             }
         },
     }
     if (module_scope.untrusted_form == null) module_scope.untrusted_form = inherited_scope.untrusted_form;
     module_scope.imported_only = imported_only.items;
+    module_scope.kernel_aliases = kernel_aliases.items;
 
     // Emit definition entities for every clause run before walking calls so
     // forward and mutual calls within the module see every run's entity index.
@@ -650,6 +668,7 @@ fn collectModuleForm(
     nested_modules: *std.ArrayList(NestedModuleJob),
     module_scope: *CallScope,
     imported_only: *std.ArrayList(NameArity),
+    kernel_aliases: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     if (isComment(form)) return;
 
@@ -727,7 +746,7 @@ fn collectModuleForm(
 
     active_run.* = null;
     state.uncovered.note(uncoveredKind(form, state.source), .module_body);
-    try observeScopeForm(state.builder.gpa, form, state.source, module_scope, imported_only);
+    try observeScopeForm(state.builder.gpa, form, state.source, module_scope, imported_only, kernel_aliases);
 }
 
 fn observeScopeForm(
@@ -736,6 +755,7 @@ fn observeScopeForm(
     source: []const u8,
     scope: *CallScope,
     imported_only: *std.ArrayList(NameArity),
+    kernel_aliases: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     if (moduleAttributeName(node, source)) |attr_name| {
         if (std.mem.eql(u8, attr_name, "before_compile") and scope.untrusted_form == null) {
@@ -743,6 +763,7 @@ fn observeScopeForm(
         }
         return;
     }
+    defer scope.kernel_aliases = kernel_aliases.items;
     if (!std.mem.eql(u8, node.kind(), "call")) return;
 
     const target = node.childByFieldName("target") orelse {
@@ -761,16 +782,63 @@ fn observeScopeForm(
     }
     if (std.mem.eql(u8, name, "require")) {
         scope.has_require_or_import = true;
+        try observeAliasBinding(gpa, node, source, scope, kernel_aliases);
+        return;
+    }
+    if (std.mem.eql(u8, name, "alias")) {
+        try observeAliasBinding(gpa, node, source, scope, kernel_aliases);
         return;
     }
     if (std.mem.eql(u8, name, "import")) {
         scope.has_require_or_import = true;
-        try observeImportCall(gpa, node, source, scope, imported_only);
+        try observeImportCall(gpa, node, source, scope, imported_only, kernel_aliases.items);
         return;
     }
     if (!isKnownModuleLevelForm(name)) {
         if (scope.untrusted_form == null) scope.untrusted_form = name;
     }
+}
+
+/// Records the name an `alias X, as: N` or `require X, as: N` binds when `X`
+/// may be `Kernel`: a literal `Kernel`/`Elixir.Kernel`, a non-alias module
+/// expression (`:"Elixir.Kernel"`, `@mod`), or a name already recorded. A form
+/// without `as:` binds the last segment of its own target and cannot rename
+/// `Kernel`. An unreadable `as:` value marks every aliased import suspect.
+fn observeAliasBinding(
+    gpa: Allocator,
+    node: ts.Node,
+    source: []const u8,
+    scope: *CallScope,
+    kernel_aliases: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const arguments = findChildOfKind(node, "arguments") orelse return;
+    if (countNonCommentChildren(arguments) < 2) return;
+    const target = nthNonCommentChild(arguments, 0) orelse return;
+    const options = nthNonCommentChild(arguments, 1) orelse return;
+    if (!std.mem.eql(u8, options.kind(), "keywords")) {
+        scope.unknown_alias_binding = true;
+        return;
+    }
+    const as_value = keywordValue(options, source, "as") orelse return;
+    if (!std.mem.eql(u8, as_value.kind(), "alias")) {
+        scope.unknown_alias_binding = true;
+        return;
+    }
+    if (mayDenoteKernel(target, source, kernel_aliases.items)) {
+        try kernel_aliases.append(gpa, as_value.text(source));
+    }
+}
+
+/// Whether a module expression may denote `Kernel` given the alias names
+/// recorded so far. Any non-alias expression may.
+fn mayDenoteKernel(node: ts.Node, source: []const u8, kernel_aliases: []const []const u8) bool {
+    if (!std.mem.eql(u8, node.kind(), "alias")) return true;
+    const text = node.text(source);
+    if (std.mem.eql(u8, text, "Kernel") or std.mem.eql(u8, text, "Elixir.Kernel")) return true;
+    for (kernel_aliases) |bound| {
+        if (std.mem.eql(u8, bound, text)) return true;
+    }
+    return false;
 }
 
 fn observeImportCall(
@@ -779,6 +847,7 @@ fn observeImportCall(
     source: []const u8,
     scope: *CallScope,
     imported_only: *std.ArrayList(NameArity),
+    kernel_aliases: []const []const u8,
 ) Allocator.Error!void {
     const arguments = findChildOfKind(node, "arguments") orelse {
         scope.open_import = true;
@@ -794,13 +863,15 @@ fn observeImportCall(
         scope.open_import = true;
         return;
     };
-    if (std.mem.eql(u8, first.kind(), "alias")) {
-        const mod_name = first.text(source);
-        if ((std.mem.eql(u8, mod_name, "Kernel") or std.mem.eql(u8, mod_name, "Elixir.Kernel")) and arg_count > 1) {
-            if (scope.untrusted_form == null) scope.untrusted_form = "import Kernel";
-            scope.open_import = true;
-            return;
-        }
+    // `import` with options of a module that may be `Kernel` (written
+    // directly, through an atom or other non-alias expression, or through an
+    // alias bound to it) may remove `def`/`defp`/`defmacro` (ADR 016).
+    if (arg_count > 1 and (mayDenoteKernel(first, source, kernel_aliases) or
+        (scope.unknown_alias_binding and std.mem.eql(u8, first.kind(), "alias"))))
+    {
+        if (scope.untrusted_form == null) scope.untrusted_form = "import Kernel";
+        scope.open_import = true;
+        return;
     }
 
     if (arg_count < 2) {
@@ -898,7 +969,7 @@ fn walkClauseCalls(
         while (iter.next()) |param| {
             if (isBinaryOp(param, state.source, "\\\\")) {
                 if (param.childByFieldName("right")) |default_expr| {
-                    try collectInClauseDirectives(gpa, default_expr, state.source, &clause_scope, &clause_imported_only);
+                    try collectInClauseDirectives(gpa, runs, default_expr, state.source, &clause_scope, &clause_imported_only);
                     try walkCodeRoot(state, runs, clause_scope, clause_imported_only.items, caller_index, default_expr);
                 }
             }
@@ -922,7 +993,7 @@ fn walkClauseCalls(
     }
 
     for (roots[0..root_count]) |root_node| {
-        try collectInClauseDirectives(gpa, root_node, state.source, &clause_scope, &clause_imported_only);
+        try collectInClauseDirectives(gpa, runs, root_node, state.source, &clause_scope, &clause_imported_only);
     }
     clause_scope.imported_only = clause_imported_only.items;
 
@@ -931,18 +1002,28 @@ fn walkClauseCalls(
     }
 }
 
+/// Collects the lexical directives a clause can establish for itself (ADR 016
+/// rules 4 and 5). Besides direct `require` and `import` calls, a call whose
+/// expansion may add `require`/`import` directives withdraws rules 4 and 5 for
+/// the whole clause: `use`, a local macro, any local callee that is neither a
+/// special form, a `Kernel` function or allowlisted macro, nor a covered
+/// `def`/`defp` run (it can only be an imported macro), and a remote call
+/// through an alias or atom while a `require` or `import` is in scope.
 fn collectInClauseDirectives(
     gpa: Allocator,
+    runs: []const ClauseRun,
     root: ts.Node,
     source: []const u8,
     scope: *CallScope,
     imported_only: *std.ArrayList(NameArity),
 ) Allocator.Error!void {
-    var stack: std.ArrayList(ts.Node) = .empty;
+    var stack: std.ArrayList(WalkItem) = .empty;
     defer stack.deinit(gpa);
-    try stack.append(gpa, root);
+    try stack.append(gpa, .{ .node = root });
 
-    while (stack.pop()) |current| {
+    var may_add_directives = false;
+    while (stack.pop()) |item| {
+        const current = item.node;
         if (std.mem.eql(u8, current.kind(), "call")) {
             if (current.childByFieldName("target")) |target| {
                 if (std.mem.eql(u8, target.kind(), "identifier")) {
@@ -952,17 +1033,57 @@ fn collectInClauseDirectives(
                         scope.has_require_or_import = true;
                     } else if (std.mem.eql(u8, name, "import")) {
                         scope.has_require_or_import = true;
-                        try observeImportCall(gpa, current, source, scope, imported_only);
+                        try observeImportCall(gpa, current, source, scope, imported_only, scope.kernel_aliases);
+                    } else {
+                        var arity: u32 = if (item.piped) 1 else 0;
+                        if (findChildOfKind(current, "arguments")) |args| arity += countNonCommentChildren(args);
+                        if (findChildOfKind(current, "do_block") != null) arity += 1;
+                        if (!isExpansionFreeLocalCallee(runs, name, arity)) may_add_directives = true;
+                    }
+                } else if (std.mem.eql(u8, target.kind(), "dot")) {
+                    if (target.childByFieldName("left")) |left| {
+                        if (target.childByFieldName("right") != null and
+                            (std.mem.eql(u8, left.kind(), "alias") or std.mem.eql(u8, left.kind(), "atom")))
+                        {
+                            scope.remote_macro_candidate = true;
+                        }
                     }
                 }
             }
         }
+        if (isBinaryOp(current, source, "|>")) {
+            if (current.childByFieldName("right")) |r| try stack.append(gpa, .{ .node = r, .piped = true });
+            if (current.childByFieldName("left")) |l| try stack.append(gpa, .{ .node = l });
+            continue;
+        }
         var idx = current.namedChildCount();
         while (idx > 0) {
             idx -= 1;
-            if (current.namedChild(idx)) |child| try stack.append(gpa, child);
+            if (current.namedChild(idx)) |child| try stack.append(gpa, .{ .node = child });
         }
     }
+
+    if (may_add_directives or (scope.remote_macro_candidate and scope.has_require_or_import)) {
+        // Treat the clause as if an open import and a require were in scope.
+        scope.open_import = true;
+        scope.has_require_or_import = true;
+    }
+}
+
+/// A local callee whose call cannot expand into lexical directives: a special
+/// form, a `Kernel` function or allowlisted `Kernel` macro, or a covered
+/// `def`/`defp` run covering the arity. `use` and local macros are not.
+fn isExpansionFreeLocalCallee(runs: []const ClauseRun, name: []const u8, arity: u32) bool {
+    if (std.mem.eql(u8, name, "use")) return false;
+    if (classifySpecialForm(name, arity) != null) return true;
+    if (isKernelRule4Target(name, arity)) return true;
+    for (runs) |run| {
+        if (!run.construct.isFunction()) continue;
+        if (run.split_or_conflict) continue;
+        if (!std.mem.eql(u8, run.name, name)) continue;
+        if (arity >= run.min_arity and arity <= run.arity) return true;
+    }
+    return false;
 }
 
 fn walkCodeRoot(
