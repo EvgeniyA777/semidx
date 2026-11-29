@@ -156,8 +156,12 @@ targeting `T`'s covered method `m` **only when all of the following hold**:
    without a label, not `this@Outer.m`), and the call does not sit inside any
    `lambda_literal`, anonymous function, or local `function_declaration`. A
    local extension function (`fun Other.helper()`) makes `Other` the nearest
-   receiver. A local `context(...)` function adds receivers. The rule excludes
-   every local function body rather than tell those cases apart.
+   receiver. A local `context(...)` function adds receivers. The receiver is
+   already in scope for the declaration's default argument expressions, not
+   only its body: `fun Other.helper(x: String = this.m() + "|" + m()) = x`
+   selects `Other.m` too. The rule therefore excludes the whole local function
+   declaration, both default arguments and body, rather than tell those cases
+   apart.
 2. `T` declares no supertypes (`delegation_specifiers` absent), no
    `companion_object`, no `inner` or nested class/object, and no property,
    primary-constructor `val`/`var`, or extension method of name `m` inside `T`.
@@ -409,7 +413,11 @@ gaps that the shapes above did not cover:
   with `class Other { fun m() = "OTHER-MEMBER" }` in the other file,
   `o.helper()` printed `OTHER-MEMBER|OTHER-MEMBER`. A plain local
   `fun helper() = m() + "|" + this.m()` printed `T|T`. Condition 1 now
-  excludes every local function body, so neither shape yields a fact.
+  excludes every local function declaration, so neither shape yields a fact.
+  A corrective review then found the same gap one step earlier. In the default
+  argument `fun Other.helper(x: String = this.m() + "|" + m()) = x`, both calls
+  selected `Other.m` and printed `OTHER|OTHER`. The exclusion therefore starts
+  at the declaration, not at its body.
 - **Collided overload.** Two `m(...)` overloads that collide on signature
   become no definition. A zero-parameter `m()` beside them was then the only
   covered `m`, and condition 3 as first written admitted it. Condition 3 now
@@ -437,7 +445,9 @@ Plan 020 must add tests proving:
   unannotated member become facts in `public` and `private` types;
 - every negative case stays unresolved with its own reason:
   - calls inside lambdas and local functions, including the two-file
-    `fun Other.helper()` shape and a plain local `fun helper()`;
+    `fun Other.helper()` shape, the same receiver reached from a default
+    argument (`fun Other.helper(x: String = this.m() + "|" + m()) = x`), and
+    a plain local `fun helper()`;
   - a zero-parameter `m()` beside overloads of `m` that are uncovered or
     collided;
   - calls passing any value argument, type argument, or trailing lambda,

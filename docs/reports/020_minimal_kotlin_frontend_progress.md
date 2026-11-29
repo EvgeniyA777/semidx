@@ -83,3 +83,9 @@ followed by `return o.helper()` printed `OTHER|OTHER` with kotlinc, where
 `T.m()` returns `"T"` and another file declares `Other.m()` returning
 `"OTHER"`. Apply the exclusion on entry to the declaration and add this
 default-expression case to the Stage 2 negatives.
+
+**Addressed, 2026-11-29.** The finding was confirmed. A rerun with kotlinc-jvm 2.4.21 printed `OTHER|OTHER` for `fun Other.helper(x: String = this.m() + "|" + m()) = x` inside `T.run(o: Other)`. Plan 020 Stage 2 and the rationale sentence of ADR 017 condition 1 both still said "body". The changes:
+- ADR 017 condition 1 now excludes the whole local function declaration, default argument expressions included. Its evidence and planned checks record the default-argument probe.
+- Plan 020 Stage 2 sets the exclusion state on entry to a local `function_declaration`, before its parameters, and lists the default-argument shape among the negative tests and in the verification table.
+
+Stage 1 has still not started. Resume after the Plan Readiness Gate passes and the operator accepts ADR 017.

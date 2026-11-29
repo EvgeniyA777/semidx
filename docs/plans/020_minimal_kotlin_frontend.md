@@ -205,8 +205,10 @@ Outputs:
 - explicit-stack local-binding collector (`parameter`, `property_declaration`,
   `multi_variable_declaration`, `for_statement`, `catch_block`, `when_subject`,
   local `function_declaration`) and call walker tracking `in_lambda` state.
-  That state is also set inside local `function_declaration` bodies. The
-  walker does not enter object expressions or local class/object bodies;
+  That state is also set on entry to a local `function_declaration`, before
+  its parameters, so it covers default argument expressions as well as the
+  body. The walker does not enter object expressions or local class/object
+  bodies;
 - zero-argument member rule resolution, structured designators, distinct
   unresolved explanations, and updated `capabilities` declaring `.calls`;
 - tests covering every positive and negative case named in ADR 017:
@@ -215,7 +217,9 @@ Outputs:
     `interface`, and `object` types;
   - unresolved negatives, each with its own reason:
     - lambdas, and local functions: the two-file `fun Other.helper()` shape
-      that printed `OTHER-MEMBER`, and a plain local `fun helper()`;
+      that printed `OTHER-MEMBER`, the default-argument shape
+      `fun Other.helper(x: String = this.m() + "|" + m()) = x` that printed
+      `OTHER|OTHER`, and a plain local `fun helper()`;
     - any value argument, including the `private` arity-match shape
       `this.pick("x")` against `pick(Int)` that refuted Rule A;
     - type arguments (`this.ping<String>()`) and trailing lambdas;
@@ -290,7 +294,7 @@ DoD: `zig fmt --check build.zig src tests`, `zig build test-core
 | `class` vs `interface` vs `enum class` misclassified | keyword-token distinction tests in Stage 1 |
 | Extension function misrecorded as plain function | `fun String.ext()` unsupported-construct test |
 | Lambda receiver shadows enclosing method | `apply { helper() }` negative test in Stage 2 |
-| Local extension function's receiver shadows `T` | two-file `fun Other.helper()` negative test in Stage 2 |
+| Local extension function's receiver shadows `T` | two-file `fun Other.helper()` negative tests in Stage 2, in the body and in a default argument |
 | Collided overload hides a second `m` from condition 3 | collided-overload negative test in Stage 2 |
 | Cross-file same-package overload/extension produces false fact | argument, type-argument, annotation, and top-level call negative tests, plus two-file same-package index test in Stage 4 |
 | Member inapplicable despite matching arity | `private` `this.pick("x")` negative test; compiler run recorded before ADR acceptance |
