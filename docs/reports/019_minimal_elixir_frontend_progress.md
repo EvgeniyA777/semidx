@@ -381,3 +381,114 @@ compiled separately; the compiler warned about unavailable remote dependencies.
 
 The four-file sample covers 16 of 61 compiler positions. It measures current
 coverage across different module shapes, not the coverage delta of this fix.
+
+## Diagnosis of the zero-coverage files in the sample
+
+Revision f811b5a, producer `plan-019.2`, Elixir 1.19.5. No code changed. The
+two files that scored zero in the sample lose every call to one all-or-nothing
+module-level rule each. Neither loss requires a macro's expansion result.
+
+`semidx-dev` diagnostics name the form that withdraws `Kernel` meaning:
+
+- Jason `lib/formatter.ex`: `defrecordp :opts, [...]` on line 18. Calls and
+  every later declaration are withheld, so the graph holds only the
+  `defmodule`. A second blocker follows: the module-level
+  `for depth <- 1..16 do defp tab(...) end` on line 136. Removing
+  `defrecordp` alone still yields zero calls.
+- plug_crypto `lib/plug/crypto/key_generator.ex`: the module-level
+  `if Code.ensure_loaded?(:crypto) and ... do defp pbkdf2_hmac ... else ... end`
+  block.
+
+The blocking forms were replaced with blank lines so that line numbers stay
+put, and the comparison was repeated with the same tuples as the sample:
+
+| Variant | Compiler positions | Graph positions | Matched |
+| --- | ---: | ---: | ---: |
+| formatter.ex as published | 35 | 0 | 0 |
+| formatter.ex without `defrecordp` | 35 | 0 | 0 |
+| formatter.ex without `defrecordp` and the `for` block | 35 | 29 | 29 |
+| key_generator.ex as published | 3 | 0 | 0 |
+| key_generator.ex without the module-level `if` | 3 | 2 | 2 |
+
+No variant produced a graph-only position. In formatter.ex the six remaining
+positions all trace to the open `import Record`:
+
+- lines 53 and 98 sit in a pipe into `IO.iodata_to_binary`, and rule 5 is
+  withdrawn while any `require` or `import` is in scope;
+- lines 207, 211 (twice) and 213 sit in `if` arguments, and an open import
+  withdraws rule 4.
+
+In key_generator.ex the remaining position calls `pbkdf2_hmac/5`, which both
+branches of the module-level `if` define. Which branch exists is decided at
+compile time, so `unresolved` is the correct answer there.
+
+### Compiler probes for possible narrowings
+
+Each probe is a standalone `.exs` file run with `elixir`:
+
+| Probe | Observation | Consequence |
+| --- | --- | --- |
+| P1, P1b, P1c | `import Shadow` of a module exporting `if/2` (as a macro or a function) or `inspect/1`, then a local call: compile error "imported from both Shadow and Kernel, call is ambiguous" | An open import cannot silently take a name `Kernel` has in the compiling version |
+| P2, P3 | `import Lib` inside a module-level `if true do ... end` or `for _ <- [1] do ... end`; a later `drop(:kept)` is "undefined function drop/1" | Lexical directives do not leave a module-level `if` or `for` |
+| P5 | `use Prov` inside a module-level `if`, whose `__using__` imports Kernel without `def/2`; a later `def run` is still exported | `use`'s lexical effects do not leave the `if` either |
+| P6 | `@before_compile Hook` inside a module-level `if`; the hook's `defoverridable` plus `def helper` replaces the earlier `helper/0`, and `run/0` returns `:overridden` | Module-state effects do leave an `if` |
+| P4 | `import Other` in scope, then `Lib.drop(:kept)` without `require Lib`: UndefinedFunctionError, "Be sure to require Lib" | A `require` or `import` makes macros callable only through the module it names |
+| P7 | `def helper` and `def run, do: helper()`, then a later `Late.override_helper()` emitting `defoverridable helper: 0` and a new `def helper`; `run/0` returns `:overridden` | A later module-level macro can redirect a call written earlier |
+
+What these probes imply for each candidate narrowing:
+
+- **Trusting the module prefix before the first unknown form is unsafe** (P7).
+  The call fact would name the overridden clause run.
+- **A module-level `if` or `for` could become an isolated region**, but only
+  when its body holds nothing but `def`/`defp` clauses with literal names
+  (P2, P3, P5, P6). Definitions inside the region would be withheld, and calls
+  to their names and arities would stay unresolved. For `for`, the region's
+  clauses join a run defined outside it: the four `tab/2` positions in
+  formatter.ex stay unresolved. In key_generator.ex this recovers two of the
+  three positions. A module-level `if` is itself a `Kernel` macro, so it
+  carries the same open-import caveat as rule 4.
+- **Rule 5 could be withdrawn only for receivers that may denote a required
+  or imported module** (P4), with alias tracking like `kernel_aliases`. This is
+  a language rule. It recovers lines 53 and 98 in formatter.ex.
+- **Rule 4 under an open import** rests on ADR 016's version argument, not on
+  the ambiguity error itself (P1). A safe subset would be the `Kernel` names
+  present in the oldest Elixir version that can compile the project. Jason
+  declares `elixir: "~> 1.4"` and plug_crypto `elixir: "~> 1.11"`. It is not
+  yet checked since which version each name has been in `Kernel`, or since
+  which version the ambiguity error exists. This would recover three
+  positions; line 207 also calls `tab/2`.
+- **`defrecordp`** can be understood only by assuming the standard-library
+  semantics of `Record`. That is an assumption about a library, not the
+  language, and needs an ADR decision. Without it formatter.ex stays at zero
+  whatever else changes.
+
+Together, `defrecordp`, the `if`/`for` region and rule 5 are projected to give
+about 28 of 35 positions in formatter.ex, and about 31 with rule 4 as well.
+These are projections from the blank-line experiments, not measurements.
+
+### Frequency in a larger local corpus
+
+All 30 `lib/**/*.ex` files of Jason 1.4.4 and Sourceror 1.11.0 were indexed
+together. Calls were withheld in nine modules. The denominator is
+approximate, because withheld nested modules are not counted.
+
+| Form named by the diagnostic | Modules | Narrowing |
+| --- | ---: | --- |
+| `typedstruct` (third-party macro) | 3 | None from source; needs expansion results |
+| `import Kernel, except: [node: 1]` | 2 | A literal list without definition forms looks narrowable; not probed |
+| `defrecordp` | 2 | Needs the `Record` decision |
+| module-level `if` / `cond` | 2 | The isolated region rule above |
+
+Two packages show the shape of the problem, not its distribution.
+
+### Conclusion
+
+This diagnosis does not justify a compiler-derived data source; only the
+third-party macro case does. The narrowings that rest on language rules
+confirmed by the compiler are, in order of cost:
+
+1. rule 5 keyed to the modules actually required or imported;
+2. module-level `if`/`for` regions holding only literal `def`/`defp` clauses.
+
+The `Record` semantics and the rule 4 version subset go beyond the source and
+are an operator decision through ADR 016. None of this is implemented.
