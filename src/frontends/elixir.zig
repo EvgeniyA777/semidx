@@ -1074,9 +1074,17 @@ fn handleBinaryOp(
         return;
     }
 
+    // Bitstring segment `value::type_spec` (ADR 016 rule 2): the value and
+    // the arguments of `size(...)` / `unit(...)` are code positions; the
+    // modifier names themselves are type specifiers, never calls.
+    if (std.mem.eql(u8, op, "::")) {
+        if (right) |r| try pushBitstringModifierArgs(gpa, stack, r, state.source);
+        if (left) |l| try stack.append(gpa, .{ .node = l });
+        return;
+    }
+
     // Structural / special-form binary operators (ADR 016 rule 2).
     if (std.mem.eql(u8, op, "=") or
-        std.mem.eql(u8, op, "::") or
         std.mem.eql(u8, op, "|") or
         std.mem.eql(u8, op, "=>") or
         std.mem.eql(u8, op, "<-") or
@@ -1396,6 +1404,41 @@ fn pushNamedChildren(gpa: Allocator, stack: *std.ArrayList(WalkItem), node: ts.N
         index -= 1;
         if (node.namedChild(index)) |child| try stack.append(gpa, .{ .node = child });
     }
+}
+
+/// Pushes the code positions of a bitstring type specifier: the arguments of
+/// its `size(...)` and `unit(...)` modifiers. Every other part of the
+/// specifier (`integer`, `binary`, `little`, a bare size literal, the
+/// modifier names) is not code. The `-` chain is left-associative, so the
+/// walk descends `left` iteratively and inspects each `right` operand.
+fn pushBitstringModifierArgs(
+    gpa: Allocator,
+    stack: *std.ArrayList(WalkItem),
+    spec: ts.Node,
+    source: []const u8,
+) Allocator.Error!void {
+    var current = spec;
+    while (isBinaryOp(current, source, "-")) {
+        if (current.childByFieldName("right")) |modifier| {
+            try pushSizeOrUnitArgs(gpa, stack, modifier, source);
+        }
+        current = current.childByFieldName("left") orelse return;
+    }
+    try pushSizeOrUnitArgs(gpa, stack, current, source);
+}
+
+fn pushSizeOrUnitArgs(
+    gpa: Allocator,
+    stack: *std.ArrayList(WalkItem),
+    modifier: ts.Node,
+    source: []const u8,
+) Allocator.Error!void {
+    if (!std.mem.eql(u8, modifier.kind(), "call")) return;
+    const target = modifier.childByFieldName("target") orelse return;
+    if (!std.mem.eql(u8, target.kind(), "identifier")) return;
+    const name = target.text(source);
+    if (!std.mem.eql(u8, name, "size") and !std.mem.eql(u8, name, "unit")) return;
+    if (findChildOfKind(modifier, "arguments")) |args| try stack.append(gpa, .{ .node = args });
 }
 
 fn pushInterpolations(gpa: Allocator, stack: *std.ArrayList(WalkItem), node: ts.Node) Allocator.Error!void {

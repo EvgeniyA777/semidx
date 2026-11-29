@@ -4,7 +4,7 @@ doc_type: "adr"
 lifecycle: "accepted"
 status: "accepted"
 agent_action: "reference_for_context"
-updated: "2026-11-28"
+updated: "2026-11-29"
 ---
 
 # 016: Add A Minimal Elixir Frontend
@@ -140,10 +140,14 @@ evaluated code is established, and descends into nothing else:
 2. the arguments of a special form identified by name **and arity**, as
    `Macro.special_form?/2` does (`case/2` is a special form, `case/1` is not):
    `fn` and `&` capture bodies, `case`, `cond`, `with`, `for`, `try`, `receive`,
-   `super`, and the data constructors `{}`, `%{}`, `%`, `<<>>`, `=`, `^`, `::`;
+   `super`, and the data constructors `{}`, `%{}`, `%`, `<<>>`, `=`, `^`;
    except `quote`, whose body is not walked and is reported as an unsupported
    construct, and `alias`, `import`, and `require`, whose arguments are not
-   code;
+   code. In a bitstring segment `value::type_spec` only the value and the
+   arguments of `size(...)` and `unit(...)` are code: the type specifier's
+   names (`integer`, `binary`, `size`, `unit`, `little`, ...) are modifiers,
+   not calls, so `<<b::size(8)>>` never calls a local `size/1`, while
+   `<<b::size(helper())>>` evaluates `helper()`;
 3. the arguments of a local call that is a fact to a `def` or `defp` run, and of
    an anonymous call `f.(...)`, because a function evaluates its arguments;
 4. the arguments and operands of a `Kernel` function, or of a `Kernel` macro in
@@ -409,6 +413,13 @@ with one-module probe scripts:
 - after `use GenServer`, the module's own `child_spec/1` replaces the injected
   one and a local call reaches it.
 
+A post-acceptance probe on 2026-11-29 (Elixir 1.19.5) corrected rule 2 for
+`::`. The accepted text listed `::` among the data constructors whose children
+are all code. A module defining `size/1` and `unit/1` that builds
+`<<b::size(8)>>` and `<<b::integer-size(16)-unit(1)>>` never calls either
+function, so the frontend's `CALLS` facts to them were false. In the same probe,
+`<<b::size(helper())>>` called `helper`.
+
 A read-only estimate over one external Mix project (31 `.ex`/`.exs` files, 22
 modules, no dependencies, edited while it was measured), made by walking the
 Elixir AST:
@@ -460,6 +471,9 @@ Plan 019 must add tests proving:
   import stops it only for the names it lists;
 - `case(123)` with a local `case/1` is a fact, and `case(x, do: ...)` with a
   local `case/2` is not recorded;
+- bitstring modifiers (`size(8)`, `unit(1)`) never become calls to a local
+  `size/1` or `unit/1`, while a call inside `size(...)` and a call as the
+  segment value are recorded;
 - `quote` bodies are not walked; `super` is unresolved; other special forms are
   not recorded; remote, value, and anonymous callees stay unresolved with the
   designators above; `value.name` without parentheses, bracket access, and

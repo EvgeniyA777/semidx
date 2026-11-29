@@ -4,7 +4,7 @@ doc_type: "specification"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-11-28"
+updated: "2026-11-29"
 ---
 
 # Preview Capability Matrix
@@ -131,7 +131,7 @@ claim.
 | Unsupported | Forms in a module's `do` block other than covered definitions and nested modules (`use`, `import`, `alias`, `require`, `defstruct`, `defexception`, `defdelegate`, `defguard`, `defoverridable`, non-documentation module attributes, unknown macro calls), split/conflicting clauses, operator and `unquote` heads, top-level forms other than covered `defmodule` (`defprotocol`, `defimpl`, scripts), `quote` bodies inside clauses, and modules whose `Kernel` meaning is withdrawn by `use`, `import Kernel` with options, `@before_compile`, or an unknown module-level call (definitions kept, calls not analyzed, one diagnostic naming the form). `@moduledoc`, `@doc`, and `@typedoc` are skipped without a diagnostic. |
 | Analysis failed | A unit that does not parse cleanly. |
 | Confirmed absence | A unit that parses and declares no covered `defmodule`. |
-| Not recorded | Map field reads `value.name` without parens/args on non-aliases, bracket access `opts[:key]`, sigils, `&foo/1` captures, bare identifiers outside pipe RHS, arguments of macros and unknown/required calls, `alias`/`import`/`require`/`use` expansion, remote and cross-unit resolution, protocols, behaviours, templates (`.eex`/`.heex`/`.leex`), `mix.exs` as a build descriptor, and `.beam` files. |
+| Not recorded | Map field reads `value.name` without parens/args on non-aliases, bracket access `opts[:key]`, sigils, bitstring type specifiers after `::` (`integer`, `size`, `unit`, ...; only the segment value and the arguments of `size(...)`/`unit(...)` are walked), `&foo/1` captures, bare identifiers outside pipe RHS, arguments of macros and unknown/required calls, `alias`/`import`/`require`/`use` expansion, remote and cross-unit resolution, protocols, behaviours, templates (`.eex`/`.heex`/`.leex`), `mix.exs` as a build descriptor, and `.beam` files. |
 | Identity | Functions and macros carry `name/arity` in identity: body edits, clause additions, and `def`/`defp` switches keep identity; arity changes and renames lose it. Module identity is its written alias and enclosing modules' written names. |
 | Known false negatives | Every module with `use` (GenServer, Supervisor, ExUnit cases, Phoenix modules) records definitions without call analysis; every remote/aliased/imported/cross-unit call stays unresolved ([follow-up 023](../followups/023_elixir_cross_unit_and_macro_surface.md)). **Macro-expansion and reflection boundary:** calls inside macro arguments are withheld rather than guessed, and compile-time reflection through `Module` or `Code` APIs (`Module.eval_quoted`, `Code.eval_quoted`, `Module.put_attribute` for `:before_compile`) is outside what static reading of one unit observes. |
 

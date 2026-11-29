@@ -2339,6 +2339,61 @@ test "elixir walks arguments only in established code positions (negative and po
     }
 }
 
+test "elixir treats bitstring type specifiers as non-calls and walks only size and unit arguments" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    // Elixir 1.19.5 never calls a local `size/1` or `unit/1` for a segment
+    // modifier, but it does evaluate the expression inside `size(...)`.
+    const outcome = try indexElixir(&analyzer, &graph, "lib/bits.ex",
+        \\defmodule Bits do
+        \\  def size(x), do: x
+        \\  def unit(x), do: x
+        \\  defp helper, do: 8
+        \\  def sized(b), do: <<b::size(8)>>
+        \\  def chained(b), do: <<b::integer-size(16)-unit(1)>>
+        \\  def sized_expr(b), do: <<b::size(helper())>>
+        \\  def chained_expr(b), do: <<b::binary-size(helper())>>
+        \\  def value_call(b), do: <<helper()::size(8), b>>
+        \\  def matched(bin), do: (<<x::size(8), _::binary>> = bin; x)
+        \\  def plain(b), do: size(b)
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    const size = elixirDefinition(&snapshot, "size", "function", "size/1").?;
+    const unit = elixirDefinition(&snapshot, "unit", "function", "unit/1").?;
+    const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
+
+    // Negative: modifier names are type specifiers, so no CALLS at all.
+    for ([_][]const u8{ "sized/1", "chained/1", "matched/1" }) |label| {
+        const name = label[0..std.mem.indexOfScalar(u8, label, '/').?];
+        const caller = elixirDefinition(&snapshot, name, "function", label).?;
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, caller, size));
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, caller, unit));
+        try testing.expectEqual(@as(usize, 0), snapshot.countRelationships(.{ .kind = .calls, .source = caller.id }));
+    }
+
+    // Positive: the size expression and the segment value are code positions.
+    for ([_][]const u8{ "sized_expr/1", "chained_expr/1", "value_call/1" }) |label| {
+        const name = label[0..std.mem.indexOfScalar(u8, label, '/').?];
+        const caller = elixirDefinition(&snapshot, name, "function", label).?;
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, caller, helper));
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, caller, size));
+        try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{ .kind = .calls, .source = caller.id }));
+    }
+
+    // Twin: an ordinary call to the same local `size/1` is still a fact.
+    const plain = elixirDefinition(&snapshot, "plain", "function", "plain/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, plain, size));
+}
+
 test "elixir withdraws call analysis when Kernel meaning is not established and honors import scoping" {
     var analyzer = Analyzer.init(testing.allocator, null);
     defer analyzer.deinit();
