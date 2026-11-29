@@ -146,10 +146,11 @@ documents that own history, rationale, and evidence.
   over-approximated ([capability matrix](docs/spec/capability_matrix.md#python)).
 - Elixir covers `defmodule` and consecutive `def`/`defp`/`defmacro`/`defmacrop`
   clause runs (`name/arity`), plus same-module local calls in established code
-  positions when `Kernel` meaning is established. Untrusted definition macros
-  withhold declarations and containment. A literal atom may name a required
-  macro provider, so remote arguments through atoms use the same guard as aliases
-  ([capability matrix](docs/spec/capability_matrix.md#elixir)).
+  positions when `Kernel` meaning is established; untrusted definition macros
+  withhold declarations and required atoms guard remote arguments
+  ([capability matrix](docs/spec/capability_matrix.md#elixir); two post-closure
+  P1 review findings remain open in the
+  [Plan 019 log](docs/reports/019_minimal_elixir_frontend_progress.md#second-post-closure-review-2026-11-29)).
 - `Index.applyScan` registers every added unit before analyzing any, and
   `Upkeep` reanalyzes a unit that read a provider analyzed later in the same
   batch; scan renames and `Index.renameUnit` seed dependency propagation. So a
@@ -296,34 +297,28 @@ documents that own history, rationale, and evidence.
   [the adoption strategy](docs/design/002_product_adoption_strategy.md), not
   because it improves semidx's view of itself. Dogfood-only coverage such as
   [006](docs/followups/006_zig_cross_unit_and_member_calls.md) sits behind that.
-- [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python, 2026-10-20) and
-  [Plan 019](docs/plans/019_minimal_elixir_frontend.md) (Elixir, 2026-11-28)
-  completed ahead of Plan 017 by operator decision.
-- [Plan 020](docs/plans/020_minimal_kotlin_frontend.md) (minimal Kotlin) and
-  [Plan 021](docs/plans/021_minimal_swift_frontend.md) (minimal Swift) wait for
-  operator acceptance of proposed [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md)
-  and [ADR 018](docs/adr/018_add_minimal_swift_frontend.md).
-- The [roadmap adoption levels](docs/design/001_project_roadmap.md#adoption-levels)
-  now prioritize task value, context cost, useful Java relationships, installation,
-  and sustained local sessions. Memory screening happens early; measured blockers
-  can promote later levels.
+- [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python) and
+  [Plan 019](docs/plans/019_minimal_elixir_frontend.md) (Elixir) completed ahead
+  of Plan 017; two post-closure Elixir P1 findings await fixes
+  ([019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).
+- [Plan 020](docs/plans/020_minimal_kotlin_frontend.md) (Kotlin) and
+  [Plan 021](docs/plans/021_minimal_swift_frontend.md) (Swift, sequenced after
+  020) are `blocked` pending revision and operator acceptance of
+  [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md) and
+  [ADR 018](docs/adr/018_add_minimal_swift_frontend.md)
+  ([020 log](docs/reports/020_minimal_kotlin_frontend_progress.md),
+  [021 log](docs/reports/021_minimal_swift_frontend_progress.md)).
+- [Roadmap adoption levels](docs/design/001_project_roadmap.md#adoption-levels)
+  prioritize task value, context cost, Java relationships, installation, and
+  sustained local sessions, with early memory screening.
 - Active work: [Plan 015](docs/plans/015_optional_jev_ranking_projection.md)
-  Stages 4A-4C run before Plan 017 by operator decision (2026-09-29).
-- Next planned after that is
-  [Plan 017](docs/plans/017_adoption_baseline_and_priority_selection.md): required
-  driver, six distinct paired targets/24 sessions on Petclinic/Dubbo, Hadoop replay,
-  one Camel known-boundary probe outside priority ranking, client/memory evidence,
-  and explicit decision rules. Planned only; no runtime measurements exist yet.
+  Stages 4A-4C (loopback local models, rebuilt fixture, 3-model evaluation;
+  hosted 4D blocked; ADR 013 proposed; [Idea 003](docs/ideas/003_graph_decision_model.md)
+  keeps graph edges out), followed by
+  [Plan 017](docs/plans/017_adoption_baseline_and_priority_selection.md)
+  (paired evaluation on Petclinic/Dubbo, Hadoop replay, Camel boundary probe).
 - [Plan 016](docs/plans/016_trustworthy_working_copy_sync.md) delivered fail-closed
-  sync; every graph read scans the source state (~8-10 ms/call on 93 units); no
-  external real-task evaluation ([log](docs/reports/016_trustworthy_working_copy_sync_progress.md)).
-- [Plan 015](docs/plans/015_optional_jev_ranking_projection.md) is in progress:
-  Stages 0-3 built default-off consent, graph-only candidates, and the stdlib
-  HTTP adapter. The 2026-09-29 revision adds an IP-literal loopback class for
-  local System One models with attested weight digests (4A; ADR 013 D2 revised,
-  still proposed), rebuilds the fixture that could never show gain (4B), and
-  evaluates up to three local models (4C). Hosted Jev (4D) stays blocked; no
-  usefulness claim yet; graph edges by model stay out ([Idea 003](docs/ideas/003_graph_decision_model.md)).
+  sync (~8-10 ms/call on 93 units; [log](docs/reports/016_trustworthy_working_copy_sync_progress.md)).
 - Text fallback duplication is kept in `v0.1.0-preview.4` for compatibility.
   [Follow-up 010](docs/followups/010_mcp_text_fallback_client_measurement.md)
   remains open; proposed

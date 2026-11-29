@@ -247,3 +247,47 @@ call, and conditional respectively. The standalone MCP probes agreed.
 completed all 22 steps with 368 tests passing and two skipped.
 `zig build preview-gate --summary all` passed all three profiles
 (`repository-copy`, `fixture`, and `sync-trust`).
+
+## Second post-closure review, 2026-11-29
+
+Reviewed `1c78f12..6869477` against Elixir 1.19.5 (OTP 28) and the built
+`semidx-dev` and `semidx-mcp` binaries. All five fixes from `f2c407a` and
+`6869477` held under targeted probes, and four extra hypotheses were ruled out:
+
+- a local `defmacrop size(_ast)` inside a module does not intercept bitstring
+  `<<b::size(helper())>>` (Elixir warned `size/1` was unused and evaluated
+  `helper/0`), and `<<b::size(8)-unit(helper())>>` is a compile error (`unit`
+  accepts only integer literals);
+- `require __MODULE__` inside a module being defined is a compile error, and a
+  zero-arity macro identifier in receiver position (`target_mod.discard(...)`
+  without parentheses) fails as an undefined variable rather than expanding to a
+  required module.
+
+Two new P1 false-fact findings remain open on `6869477`:
+
+- **P1, false call (in-clause lexical `use` and macro calls).** Elixir scopes
+  `use`, `require`, and `import` lexically, including inside `def` bodies. In a
+  one-file probe on Elixir 1.19.5, a function calling `use Provider` (whose
+  `__using__/1` emitted `require DropMacro`, `import Kernel, except: [if: 2]`,
+  and `import DropMacro, only: [if: 2]`) and a sibling function calling a
+  same-module `defmacro install_macros` with the same `quote` body both compiled
+  and evaluated `{if(helper(), do: :ok), DropMacro.discard(helper())}` to
+  `{:dropped, :dropped}` without running `helper/0`. In
+  [elixir.zig](../../src/frontends/elixir.zig), `collectInClauseDirectives`
+  inspects only direct `require` and `import` calls inside a clause, leaving
+  `open_import` and `has_require_or_import` false, so `semidx-mcp` reported four
+  incoming `CALLS` facts to `helper`. Disable rules 4 and 5 in a clause when it
+  invokes `use`, a local macro, or a call that may expand to lexical directives,
+  and align [ADR 016](../adr/016_add_minimal_elixir_frontend.md).
+- **P1, false definition (atom or aliased `Kernel` import).** `observeImportCall`
+  in [elixir.zig](../../src/frontends/elixir.zig) sets `untrusted_form` only
+  when `import`'s first argument is a literal `alias` equal to `Kernel` or
+  `Elixir.Kernel`. On Elixir 1.19.5, both
+  `import :"Elixir.Kernel", except: [def: 2]` and
+  `alias Kernel, as: K; import K, except: [def: 2]` (followed by importing a
+  replacement `def/2` macro that drops its body) compiled with
+  `__info__(:functions) == []`, yet `semidx-dev` recorded `ghost` as a
+  `definition` fact in both modules and kept call analysis enabled. Withdraw
+  `Kernel` trust whenever `import` with options targets a non-alias expression
+  (such as an atom or module attribute) or when `Kernel` may have been aliased in
+  scope.

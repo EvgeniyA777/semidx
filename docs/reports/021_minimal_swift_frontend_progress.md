@@ -29,4 +29,14 @@ ADR 018 and Plan 021 were revised for the findings above and for an independent 
 - **Independent review, condition 6: addressed.** The hedged parenthetical was replaced by one rule: no call inside a closure becomes a fact.
 - **Independent review, sequencing: addressed.** Plan 020 runs first, and this plan starts after it is `completed` or `cancelled`.
 - **Added conservatively.** A freestanding macro expansion in a type body, or any attribute on the target member, withdraws the fact. Neither has been probed.
-- **Open.** Resume after the Plan Readiness Gate passes and the operator accepts ADR 018.
+
+## Second pre-implementation review, 2026-11-29
+
+Reviewed revised [ADR 018](../adr/018_add_minimal_swift_frontend.md) and [Plan 021](../plans/021_minimal_swift_frontend.md) at `6869477` with Apple Swift 6.4.2 (`swiftc`). One extra cross-file probe held on the member: `private class C { func pick(_ n: Int) -> String { "member" }; func run() -> String { self.pick("x") } }` paired with another file's `extension AnyObject { func pick(_ s: String) -> String { "anyobj-ext" } }` failed to typecheck (`cannot convert value of type 'String' to expected argument type 'Int'`), confirming `extension AnyObject` does not win even when the member's argument type mismatches.
+
+Two findings remain open and keep Stage 1 blocked before ADR 018 acceptance:
+
+- **P1, same-file `typealias` + `extension` (Stage 2).** In one `.swift` file, `private struct Box { func pick(_ n: Int) -> String { "member" }; func run() -> String { self.pick("x") + "|" + pick("y") } }` followed by `private typealias B = Box` and `extension B { func pick(_ s: String) -> String { "alias-ext" } }` compiled on `swiftc 6.4.2` and printed `alias-ext|alias-ext` (and an aliased `extension B: SomeProtocol` can likewise add conformances). Condition 2 ("unit contains no `extension` targeting `T`") and Plan 021 Stage 2 ("unit-level scan for `extension` targets") miss `extension B` without resolving `typealias` chains. Withdraw call facts in `T` when the unit contains an `extension` naming `T`, or contains both a `typealias` and an `extension` (or any `extension`), and add this negative test.
+- **P2, attributes on the enclosing method (Stage 2).** Conditions 2 and 5 forbid `@` attributes on `T` and on the target member `m`, but not on the enclosing caller method. In Swift 6, an `@attached(body)` function-body macro (SE-0415) on the caller method can replace or discard its body AST at compile time without calling `m()`. Forbid `@` attributes on the enclosing method as well.
+
+Stage 1 has not started. Revise ADR 018 and Plan 021 for the two findings above, pass the Plan Readiness Gate, and obtain operator acceptance of ADR 018 before starting Stage 1 (sequenced after Plan 020).

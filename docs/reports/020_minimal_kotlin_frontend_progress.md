@@ -49,4 +49,16 @@ This is the run required by ADR 017 "Required before acceptance". The operator i
 
 Every positive shape selected `T.m`. Every excluded shape the ADR requires went elsewhere or failed to compile. The aliased annotation and `data` stayed on the member. Both remain excluded, because a probe that shows an excluded shape to be safe does not widen the record. ADR 017 now records this run, and its annotation rationale is corrected to match the alias result.
 
-Stage 1 has still not started. Resume after the Plan Readiness Gate passes and the operator accepts ADR 017.
+## Second pre-implementation review, 2026-11-29
+
+Reviewed revised [ADR 017](../adr/017_add_minimal_kotlin_frontend.md) and [Plan 020](../plans/020_minimal_kotlin_frontend.md) at `6869477` with kotlinc-jvm 2.4.21 (JRE 25.0.4.1). Two extra probes held on `T.m`:
+
+- calling non-suspend `T.m()` as `this.m()` and `m()` from `suspend fun run()` against another file's `suspend fun T.m()`, `suspend fun Any.m()`, and `suspend fun m()` printed `T-member|T-member` (with kotlinc warning that `suspend fun T.m()` was shadowed by the member);
+- calling `this.m()` where `T.m(): Int` and the caller expected `String`, against another file's `fun T.m(): String`, `fun Any.m(): String`, and `fun m(): String`, failed to compile (`return type mismatch: expected 'String', actual 'Int'`) rather than selecting an extension or top-level function.
+
+Two findings remain open and keep Stage 1 blocked before ADR 017 acceptance:
+
+- **P1, local extension or context function (Stage 2).** Inside `class T { fun m(): String = "T"; fun run(o: Other): String { fun Other.helper(): String = this.m() + "|" + m(); return o.helper() } }`, with a second file in the same package declaring `class Other { fun m(): String = "OTHER-MEMBER" }`, kotlinc-jvm 2.4.21 compiled cleanly and printed `OTHER-MEMBER|OTHER-MEMBER`. Under ADR 017 as written, condition 1 excludes only `lambda_literal` and anonymous functions (`fun() { ... }`), not a named local `function_declaration` with an extension receiver (`fun Other.helper()`), and condition 4 checks `context(...)` only on `m` and the enclosing covered method, not on a nested local `fun`. Exclude calls inside any local `function_declaration` with a receiver type or `context(...)` clause (or treat all local `function_declaration` bodies as unresolved like lambdas), and add the two-file `fun Other.helper()` negative test.
+- **P2, collided or uncovered `fun m` in `T` (Stage 2).** When two overloaded `fun m(...)` declarations in `T` collide on normalized signature, neither becomes a covered definition. If `T` also declares a zero-parameter `fun m()`, condition 3 ("declares **exactly one** covered method named `m`") still holds even though `T` declares overloads of `m`. Require no other `function_declaration` (covered or uncovered) named `m` in `T`.
+
+Stage 1 has still not started. Revise ADR 017 and Plan 020 for the two findings above, record the `fun Other.helper()` negative probe, pass the Plan Readiness Gate, and obtain operator acceptance of ADR 017 before starting Stage 1.
