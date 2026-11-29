@@ -4,7 +4,7 @@ doc_type: "reference"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-09-28"
+updated: "2026-11-28"
 ---
 
 # Project Roadmap
@@ -35,15 +35,23 @@ semantic truth.
 
 ## Current Position
 
-As of 2026-09-28, the Zig dogfood frontend, its Plan 006 widening, and the
-local MCP preview are implemented and reviewed. The local MCP previews
-`v0.1.0-preview.1` through `v0.1.0-preview.4` are tagged and pushed to `origin`.
-`v0.1.0-preview.4` is the current source-built preview.
+As of 2026-11-28, the Zig dogfood frontend, its Plan 006 widening, the local
+MCP preview, and minimal Python and Elixir frontends are implemented and
+reviewed. The local MCP previews `v0.1.0-preview.1` through `v0.1.0-preview.4`
+are tagged and pushed to `origin`. `v0.1.0-preview.4` is the current
+source-built preview.
 
 On `dev`, [Plan 016](../plans/016_trustworthy_working_copy_sync.md) additionally
 delivered content-derived source-state identity, idempotent `semidx_sync`, and
-fail-closed read preflight. Every graph read now pays for source discovery;
-earlier graph-query timings do not establish current end-to-end MCP latency.
+fail-closed read preflight; [Plan 018](../plans/018_minimal_python_frontend.md)
+and [Plan 019](../plans/019_minimal_elixir_frontend.md) delivered the minimal
+Python and Elixir slices ahead of Plan 017, while
+[Plan 020](../plans/020_minimal_kotlin_frontend.md) (Kotlin) and
+[Plan 021](../plans/021_minimal_swift_frontend.md) (Swift) wait for operator
+acceptance of proposed [ADR 017](../adr/017_add_minimal_kotlin_frontend.md) and
+[ADR 018](../adr/018_add_minimal_swift_frontend.md). Every graph read now pays
+for source discovery; earlier graph-query timings do not establish current
+end-to-end MCP latency.
 [Plan 015](../plans/015_optional_jev_ranking_projection.md) is a default-off
 ranking experiment with no demonstrated usefulness. Its 2026-09-29 revision
 resumes it with open decision models served on the local machine; hosted Jev
@@ -100,6 +108,15 @@ Implemented:
   and published in `v0.1.0-preview.4`: Java visibility boundaries, Java-scale
   query indexes, class-qualified static calls, structured designators with
   unresolved mentions, and the Java hierarchy/value-receiver coverage slice.
+- [Plan 018](../plans/018_minimal_python_frontend.md)
+  ([ADR 015](../adr/015_add_minimal_python_frontend.md),
+  [evidence](../reports/018_minimal_python_frontend_progress.md)) and
+  [Plan 019](../plans/019_minimal_elixir_frontend.md)
+  ([ADR 016](../adr/016_add_minimal_elixir_frontend.md),
+  [evidence](../reports/019_minimal_elixir_frontend_progress.md)) are
+  implemented and reviewed on `dev`: minimal single-unit Python (`.py`) and
+  Elixir (`.ex`, `.exs`) frontends with conservative same-unit call facts and
+  environment/build directory exclusions.
 
 Tagged (annotated tags, pushed to `origin`):
 
