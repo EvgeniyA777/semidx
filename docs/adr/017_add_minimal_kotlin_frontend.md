@@ -4,7 +4,7 @@ doc_type: "adr"
 lifecycle: "active"
 status: "proposed"
 agent_action: "reference_for_context"
-updated: "2026-11-28"
+updated: "2026-11-29"
 ---
 
 # 017: Add A Minimal Kotlin Frontend
@@ -76,8 +76,15 @@ flattened into an ordinary function or method.
 parameter types. Following the Java frontend, every covered `function` and
 `method` carries a normalized parameter-type signature in `identity.signature`
 (`name(Type1,Type2)` from the written parameter type text, excluding parameter
-names and default expressions). Changing a parameter type or count is identity
-loss; editing a body, parameter name, or default expression preserves identity.
+names and default expressions). A `vararg` parameter is written with its
+modifier (`f(vararg Int)`), because `f(x: Int)` and `f(vararg x: Int)` compile
+side by side and are independently callable. Changing a parameter type, count,
+or `vararg` modifier is identity loss. Editing a body, parameter name, or
+default expression preserves identity. If two covered callables of one
+container still produce the same name and signature, neither becomes a
+definition. Both are reported in one `unsupported_construct` diagnostic that
+names the collision, so the graph never holds two entities with the same
+identity.
 Type identity (`class`, `interface`, `object`) carries no signature; renaming a
 type loses identity for the type and its direct methods via the existing
 same-slot/same-name-elsewhere reporting.
@@ -101,11 +108,16 @@ Relationships: `file DEFINES class|interface|object|function`, and
 
 Every `call_expression` inside the `function_body` (block body or `= expr`
 expression body) of a covered top-level function or direct method is recorded as
-a `CALLS` relationship, except calls inside nested `class_declaration`,
-`object_declaration`, or `companion_object` bodies inside a function, which are
-reported as unsupported constructs and not walked.
+a `CALLS` relationship, with two exceptions. Calls inside a nested
+`class_declaration`, `object_declaration`, or `companion_object` body inside a
+function are not recorded. Calls inside an object expression (`object : I { ... }`
+or `object { ... }`) are not recorded either. Each such body is reported as an
+unsupported construct and not walked. Inside an object expression, the object
+itself and its supertypes are the nearest implicit receiver, so no call there
+can be attributed to the enclosing type. Stage 1 pins the grammar's node name
+for object expressions with a parse test.
 
-Kotlin has three features that can make a naive single-unit bare-call rule
+Kotlin has four features that can make a naive single-unit bare-call rule
 unsound:
 
 1. **Implicit receivers in lambdas.** Any `lambda_literal` (`{ ... }`) or
@@ -122,14 +134,23 @@ unsound:
    parameter, or property may be invoked via `invoke`, and an extension
    function `fun T.foo(OtherType)` in another file of the same package can win
    overload resolution over a member `fun foo(Int)` when the call passes
-   `OtherType`. By contrast, the Kotlin Language Specification guarantees that
-   an applicable member function always beats an extension function of the same
-   applicable signature, and no other file can declare an extension on a
-   `private` top-level type.
+   `OtherType`. The Kotlin Language Specification guarantees that an applicable
+   member function beats an extension function, and that the members of an
+   implicit receiver beat top-level callables of the same package and the
+   default imports.
+4. **Applicability is not arity.** Overload resolution runs by levels. At
+   each level only applicable candidates compete, and when no candidate at a
+   level is applicable, resolution continues at the next level: extensions,
+   then top-level and imported callables. A member can be inapplicable even
+   when its parameter count matches the call: an argument type, an explicit
+   type argument, or a hidden deprecation can rule it out, and the call then
+   reaches a declaration in another file. A `private` type does not close this
+   gap, because an extension on `Any` applies to it.
 
-Under those rules, a call inside a covered method of a covered top-level type
-`T` is a `CALLS` **fact** targeting `T`'s covered method `m` **only when all of
-the following hold**:
+A single-unit frontend cannot decide argument-type applicability. A fact is
+therefore admitted only where the member is applicable by construction. A call
+inside a covered method of a covered top-level type `T` is a `CALLS` **fact**
+targeting `T`'s covered method `m` **only when all of the following hold**:
 
 1. The callee is either a bare identifier `m` or `this.m` (explicit `this`
    without a label, not `this@Outer.m`), and the call does not sit inside any
@@ -137,23 +158,44 @@ the following hold**:
 2. `T` declares no supertypes (`delegation_specifiers` absent), no
    `companion_object`, no `inner` or nested class/object, and no property,
    primary-constructor `val`/`var`, or extension method of name `m` inside `T`.
-3. `T` declares **exactly one** covered method named `m` (no overloads in `T`),
-   and that method is not `vararg`.
-4. For a bare call `m(...)`: no local binding anywhere in the enclosing method
-   (parameters, `val`/`var` properties, destructuring declarations, `for`
-   variables, `catch` parameters, `when` subject variables, or local `fun`
-   declarations) has name `m`, the unit has no wildcard import (`import a.*`),
-   no explicit or aliased import introduces `m`, and the unit declares no
-   top-level function, property, extension, class, or object named `m`.
-5. Either:
-   - **Rule A (`private` type):** `T` is declared `private` (so no other file
-     can declare an extension on `T`), and the call's positional argument count
-     falls within `m`'s parameter arity range (with no named arguments, no
-     spread `*`, and no trailing lambda), **or**
-   - **Rule B (zero-argument member call):** `m` declares zero parameters and
-     the call passes zero arguments (no trailing lambda), so Kotlin's
-     member-over-extension precedence guarantees `T.m()` is selected over any
-     external extension or outer-scope declaration.
+   `T` is not a `data class`: synthesized `copy` and `componentN` members are
+   outside this slice and unprobed.
+3. `T` declares **exactly one** covered method named `m` (no overloads in `T`).
+4. `m` declares no value parameters, no type parameters, and no annotations,
+   has no `context(...)` clause, and is not `suspend`. The enclosing method has
+   no `context(...)` clause.
+5. The call passes no value arguments, no type arguments (`m<X>()`), and no
+   trailing lambda.
+6. For a bare call `m()`, all of these hold:
+   - no local binding anywhere in the enclosing method is named `m`. This
+     covers parameters, `val`/`var` properties, destructuring declarations,
+     `for` variables, `catch` parameters, `when` subject variables, and local
+     `fun` declarations;
+   - the unit has no wildcard import (`import a.*`);
+   - no explicit or aliased import introduces `m`;
+   - the unit declares no top-level function, property, extension, class, or
+     object named `m`.
+
+Each condition removes a known way for the call to leave `T.m`:
+
+- Condition 4 makes the member applicable by construction. A call with no
+  arguments matches no parameters, and a member with no type parameters cannot
+  fail inference.
+- Annotations are rejected wholesale, not just `@Deprecated`, because an
+  aliased import (`import kotlin.Deprecated as D`) defeats name matching.
+- Context clauses add receivers or parameters whose precedence this slice does
+  not model.
+- `suspend` is excluded until a probe shows that a non-suspending caller still
+  selects the member.
+
+With the member applicable, members beat extensions and the implicit
+receiver's level comes before top-level callables. Static resolution therefore
+selects `T.m` against any declaration in any other file.
+
+A fact names the declaration selected by static resolution, as the Java
+frontend's call facts do (capability matrix, Java). Overriding in a subclass
+and runtime dispatch are not recorded: an `open` or interface `m` may be
+overridden in another file, and the fact makes no claim about which body runs.
 
 Every other call is recorded as an **unresolved** `CALLS` relationship with its
 structured designator ([ADR 010](010_designator_is_a_structured_name.md)) and
@@ -162,9 +204,13 @@ specific explanation:
 - a bare call in a top-level function (same-package cross-file overloads and
   default `kotlin.*` imports are outside this single-unit slice);
 - a bare or `this.` call inside a `lambda_literal` or anonymous function;
-- a bare or `this.` call in a non-private type with one or more arguments, a
-  type with supertypes or a `companion object`, an overloaded method name, a
-  `vararg`/spread/named-arg/trailing-lambda call, a locally shadowed name, or a
+- a bare or `this.` call that passes any value argument, type argument, or
+  trailing lambda, or whose callee has parameters, type parameters,
+  annotations, a context clause, or `suspend`. These calls stay unresolved
+  whatever `T`'s visibility, because argument-type applicability is not
+  decided;
+- a bare or `this.` call in a type with supertypes, a `companion object`, or
+  `data`, to an overloaded method name, to a locally shadowed name, or in a
   unit with a matching or wildcard import;
 - a navigation call `a.b(...)` or safe call `a?.b(...)` (other than covered
   `this.m`), recorded with `name = "b"` and `qualifier = null` because nothing
@@ -187,7 +233,7 @@ definition yields `confirmed_absence`.
 
 ### The boundary of exactness
 
-Every `CALLS` fact under Rules A and B is decided solely from one `.kt` unit
+Every `CALLS` fact under the rule above is decided solely from one `.kt` unit
 without assuming the absence of other files in the same package. What stays
 outside static single-unit observation is compiler plugins (such as Compose,
 AllOpen, or custom FIR/IR plugins) that rewrite call targets or synthesize
@@ -196,11 +242,14 @@ members at compile time; capability documentation must state that boundary.
 ## Rationale
 
 Kotlin's grammar is rich, and Kotlin repositories commonly split packages and
-extension functions across files. Resolving non-private 1+-argument member calls
-or top-level bare calls from a single file would risk false facts whenever
-another file in the same package declares an overload or extension function.
-Restricting single-unit facts to Rules A (`private` types) and B (zero-argument
-member calls on supertype-free types) makes every `.kt` file immediately
+extension functions across files. Resolving member calls with arguments, or
+top-level bare calls, from a single file would risk false facts whenever
+another file declares an overload or an extension. Arity alone cannot decide
+applicability, and an extension on `Any` reaches even a `private` type. The
+first proposal admitted `private`-type calls by positional arity. Review
+refuted it with a compiler counterexample (Evidence below), so this record
+keeps only zero-argument calls to zero-parameter, non-generic, unannotated
+members of supertype-free types. That makes every `.kt` file immediately
 navigable for definitions, outlines, and unresolved mentions while keeping
 Constitution §3 intact until a follow-up ADR adds Kotlin package-root and
 import resolution (mirroring Java's ADR 004 and ADR 008).
@@ -218,7 +267,7 @@ scanner with zero changes to `build.zig`'s scanner compilation rule.
 2. **Nodes as entities, not chunks.** Preserved. Types, functions, and methods
    are `definition` entities; source ranges are evidence, not identity.
 3. **Facts, unresolved, and approximate stay distinct.** Preserved. Only calls
-   satisfying Rules A or B become facts; every other call stays unresolved with
+   satisfying the zero-argument member rule become facts; every other call stays unresolved with
    its reason; uncovered forms become diagnostics; no approximate assertion is
    emitted.
 4. **Stable semantic identity.** Preserved. Identity uses unit scope, language,
@@ -244,12 +293,15 @@ scanner with zero changes to `build.zig`'s scanner compilation rule.
 - Adding `.gradle` and `build` to `default_excluded_directories` changes every
   `source_state_id` computed under the default policy once; pinned vectors are
   recomputed with Stage 3. Any non-Gradle directory named `build` is also
-  excluded under the default policy.
+  excluded under the default policy, for every language. Before the list
+  changes, Plan 020 Stage 3 counts the source units it would hide in each
+  external corpus behind a capability-matrix Evidence row. If any count is
+  nonzero, the stage stops for an operator decision.
 - `tree-sitter-kotlin/src/parser.c` is ~22.4 MB of generated C, which adds
   one-time cold C compilation time (cached thereafter by `zig build`).
-- Non-private multi-argument member calls, top-level calls, extension calls,
-  and cross-file package calls stay unresolved in this first slice; a follow-up
-  tracks Kotlin package-root and extension resolution.
+- Member calls with any argument, top-level calls, extension calls, and
+  cross-file package calls stay unresolved in this first slice. A follow-up
+  tracks Kotlin package-root, applicability, and extension resolution.
 - This decision does not admit `REFERENCES`, `module`, `IMPORTS`, `.kts`,
   Gradle/Maven descriptors, persistence, or a semantic contract version.
 
@@ -270,11 +322,41 @@ Checked on 2026-11-28 against `tree-sitter-grammars/tree-sitter-kotlin` tag
   `function_declaration` (with leading receiver type on extension functions),
   `function_value_parameters`, `function_body`, `call_expression`,
   `navigation_expression`, `property_declaration`.
-- **Environment limitation:** `kotlinc` is not installed on this machine, so
-  Rules A and B were verified against the Kotlin Language Specification's
-  overload-resolution precedence (members over extensions) rather than by local
-  `kotlinc` probe scripts. If `kotlinc` is available before acceptance, run
-  two-file same-package probes confirming Rules A and B.
+The first proposal checked its call rules only against the Kotlin Language
+Specification's member-over-extension precedence, because `kotlinc` was not
+installed. The pre-implementation review on 2026-11-29 used kotlinc-jvm 2.2.21
+with two-file same-package programs and refuted three of them
+([progress log](../reports/020_minimal_kotlin_frontend_progress.md)):
+
+- a `private` class with `pick(Int)` calling `this.pick("x")` selected an
+  extension `fun Any.pick(x: String)` declared in the other file, which refuted
+  the former arity-based Rule A;
+- with a non-generic member `ping()`, `this.ping<String>()` selected a generic
+  extension. This is why condition 5 forbids type arguments;
+- a member annotated `@Deprecated("compat", level = DeprecationLevel.HIDDEN)`
+  lost `this.hidden()` to an extension on `Any`. This is why condition 4
+  forbids annotations;
+- `f(x: Int)` and `f(vararg x: Int)` compiled side by side and were
+  independently callable, so the signature carries the `vararg` modifier.
+
+### Required before acceptance
+
+The operator does not accept this record until a `kotlinc` 2.2 or later run of
+two-file same-package programs has been recorded in the progress log. Each
+program prints which declaration ran. The run must show:
+
+- for each positive shape, the bare and the `this.` call select `T.m`. The
+  other file declares a top-level `fun m()`, an extension `fun T.m()`, and an
+  extension `fun Any.m()`. Run it for a `public` and a `private` `class`,
+  `interface`, and `object`;
+- with the other file unchanged, each excluded shape selects something other
+  than `T.m`, or is a compile error. The shapes are an argument, a type
+  argument, a hidden deprecation, a generic member, a `suspend` member called
+  from a non-suspending method, and an object expression.
+
+If a positive shape selects anything but `T.m`, the record is revised before
+acceptance. A probe that shows an excluded shape to be safe is evidence for a
+later widening, not a reason to widen this record.
 
 ### Planned checks
 
@@ -284,17 +366,30 @@ Plan 020 must add tests proving:
 - `tree-sitter-kotlin` loads at runtime ABI and parses external-scanner syntax
   (multiline strings, string templates, newline-terminated statements);
 - top-level `class`, `interface`, `object`, `function`, and direct `method`
-  definitions, roles, parameter-type signatures, `DEFINES`, and `kotlin.*`
-  labels; `enum class`, `annotation class`, `companion object`, and extension
-  functions reported as unsupported;
-- Rule A (`private` class/object method calls with positional arity match,
-  bare and `this.m`) and Rule B (zero-arg member calls in non-private types)
-  become facts;
-- every negative case stays unresolved with its own reason: calls inside
-  lambdas, non-private 1+-arg calls, top-level calls, types with supertypes or
-  companion objects, overloaded methods, `vararg`/named/spread/trailing-lambda
-  calls, local bindings/local `fun`, explicit/wildcard imports, navigation and
-  safe calls, computed callees;
-- body/parameter-name edits preserve identity, parameter-type/arity changes and
-  type renames lose identity, broken parses leave prior claims stale, and
-  two `.kt` files in the same package never resolve calls across each other.
+  definitions, roles, parameter-type signatures (including `vararg`),
+  `DEFINES`, and `kotlin.*` labels. `enum class`, `annotation class`,
+  `companion object`, and extension functions are reported as unsupported. Two
+  callables with one signature in one container produce one collision
+  diagnostic and no definition;
+- zero-argument bare and `this.m()` calls to a zero-parameter, non-generic,
+  unannotated member become facts in `public` and `private` types;
+- every negative case stays unresolved with its own reason:
+  - calls inside lambdas;
+  - calls passing any value argument, type argument, or trailing lambda,
+    including the `private` arity-match shape `this.pick("x")` that refuted
+    Rule A;
+  - members with parameters, type parameters, annotations, a context clause,
+    or `suspend`;
+  - top-level calls;
+  - types with supertypes, companion objects, or `data`;
+  - overloaded methods;
+  - local bindings and local `fun`;
+  - explicit and wildcard imports;
+  - navigation and safe calls;
+  - computed callees;
+- calls inside object expressions and local classes are reported as unsupported
+  and not walked;
+- body and parameter-name edits preserve identity. Parameter-type, arity, and
+  `vararg` changes and type renames lose identity. Broken parses leave prior
+  claims stale. Two `.kt` files in the same package never resolve calls across
+  each other.

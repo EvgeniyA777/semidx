@@ -18,3 +18,15 @@ Reviewed [Plan 020](../plans/020_minimal_kotlin_frontend.md) and proposed [ADR 0
 - **P1, identity (Stage 1).** Both `f(x: Int)` and `f(vararg x: Int)` compile and are independently callable. The proposed key gives both `f(Int)`. Encode vararg in the signature and verify distinct identities survive an independent body edit.
 
 Resume after the ADR and plan address these counterexamples, the readiness review passes, and the operator accepts the revised ADR.
+
+## ADR and plan revision, 2026-11-29
+
+ADR 017 and Plan 020 were revised for the findings above and for an independent review of the same revision. Stage 1 has not started, and the plan stays blocked until the operator accepts the revised ADR.
+
+- **P1, Rule A: addressed.** Rule A was removed. Every call with a value argument stays unresolved whatever the type's visibility, and the `this.pick("x")` shape is a required negative test.
+- **P1, Rule B: addressed.** The rule now also requires no type arguments, and a member with no type parameters, no annotations (an aliased import defeats name matching), no `context(...)` clause, and no `suspend`. It also rules out `data` types. Both counterexamples are named negative tests.
+- **P1, identity: addressed.** The signature carries `vararg`, and two same-signature callables in one container produce one collision diagnostic and no definition.
+- **Independent review, object expressions: addressed.** Calls inside `object : I { ... }` were walked, and the object's own members shadow the enclosing type's. Object expressions are now reported and not walked.
+- **Independent review, `build` exclusion: addressed.** Stage 3 first counts the source units the exclusion would hide in each locally available external corpus, and stops for an operator decision if any count is nonzero.
+- **Independent review, sequencing: addressed.** Plan 020 runs before Plan 021, which edits the same files.
+- **Open.** No `kotlinc` was available for this revision. ADR 017 now lists the compiler run required before acceptance. Resume after that run is recorded here, the Plan Readiness Gate passes, and the operator accepts ADR 017.
