@@ -4,7 +4,7 @@ doc_type: "adr"
 lifecycle: "active"
 status: "proposed"
 agent_action: "reference_for_context"
-updated: "2026-11-28"
+updated: "2026-11-29"
 ---
 
 # 018: Add A Minimal Swift Frontend
@@ -76,13 +76,32 @@ a new type — they augment an existing type that may live in another file or
 module — so they are reported as `unsupported_construct` rather than recorded as
 type definitions.
 
-**Identity and signatures.** Swift overloads functions and methods by external
-argument labels, parameter count, parameter types, and return type. Every
-covered `function` and `method` carries a normalized signature in
-`identity.signature` encoding the function name, external parameter labels, and
-written parameter types (for example `greet(to:String)`, `helper(_:String)`,
-`open()`). Editing a body or internal parameter name preserves identity;
-changing an argument label, parameter type, or count is identity loss. Type
+**Identity and signatures.** Swift overloads functions and methods by:
+- external argument labels;
+- parameter count and parameter types;
+- return type;
+- `async`;
+- `static`/`class` versus instance.
+
+`func decode() -> Int` and `func decode() -> String`, and `static func n()` and
+`func n()`, compile side by side in one type. Every covered `function` and
+`method` carries a normalized signature in `identity.signature` with these
+parts, in order:
+- a `static ` prefix for `static` and `class` methods;
+- the function name;
+- the external parameter labels and written parameter types;
+- ` async` when the function is `async`;
+- `->` and the written return type, omitted when there is none.
+
+Examples: `greet(to:String)->String`, `helper(_:String)`, `open()`,
+`static make()->Self`, `load() async->Data`. Editing a body or internal
+parameter name preserves identity. Changing an argument label, parameter type,
+count, return type, `async`, or `static` is identity loss. If two covered
+callables of one container still produce the same name and signature (for
+example overloads that differ only in generic constraints), neither becomes a
+definition. Both are reported in one `unsupported_construct` diagnostic that
+names the collision, so the graph never holds two entities with the same
+identity. Type
 identity (`class`, `struct`, `enum`, `actor`, `protocol`) carries no signature;
 renaming a type loses identity for the type and its direct methods via the
 existing same-slot/same-name-elsewhere reporting.
@@ -111,7 +130,7 @@ inside nested type declarations (`class_declaration`, `protocol_declaration`)
 inside a function body, which are reported as unsupported constructs and not
 walked.
 
-Swift has two language rules that make single-unit call resolution strictly
+Swift has three language rules that make single-unit call resolution strictly
 narrower than Python or Elixir (verified below with `swiftc 6.4.2`):
 
 1. **Module-wide extensions and return-type overloading.** All `.swift` files
@@ -125,20 +144,32 @@ narrower than Python or Elixir (verified below with `swiftc 6.4.2`):
 2. **Closed visibility of `private` / `fileprivate` types.** No other file can
    write `extension T` for a `private` or `fileprivate` top-level type `T`, and
    `swiftc` enforces that a member on `self` completely shadows module-level
-   global functions of the same name — even when the caller expects a different
-   return type.
+   global functions of the same name, even when the caller expects a different
+   return type or passes an argument the member cannot accept.
+3. **Implicit conformances.** Some types conform to a protocol that no
+   inheritance clause names. A payload-free `enum` conforms to `Equatable` and
+   `Hashable`, and every `actor` conforms to `Actor`. Another file can extend
+   those protocols, and the extension's members join the type's member lookup.
+   A `private` enum or actor is therefore not closed. The implicit conformances
+   of a `struct` or `class` are not a gap:
+   - `Sendable`, `Copyable`, `Escapable`, and `BitwiseCopyable` cannot be
+     extended;
+   - with an `extension AnyObject` in another file, the member still shadows
+     it.
 
 Under those rules, a `call_expression` inside a covered method of a covered
-top-level `class`, `struct`, `enum`, or `actor` `T` is a `CALLS` **fact**
-targeting `T`'s covered method `m` **only when all of the following hold**:
+top-level `class` or `struct` `T` is a `CALLS` **fact** targeting `T`'s covered
+method `m` **only when all of the following hold**:
 
-1. `T` is declared `private` or `fileprivate` (so no other file or module can
-   extend `T`).
+1. `T` is a `class` or `struct` declared `private` or `fileprivate` (so no other
+   file or module can extend `T`). Calls in an `enum` or `actor` are never facts
+   in this slice, because of rule 3 above.
 2. `T` declares no inheritance or protocol conformances
    (`inheritance_specifier` absent), carries no attributes (`@` attached macros,
-   `@dynamicMemberLookup`, `@dynamicCallable`, `@resultBuilder`), and the unit
-   contains no `extension` targeting `T` and no `#if` conditional compilation
-   directive.
+   `@dynamicMemberLookup`, `@dynamicCallable`, `@resultBuilder`), and its body
+   contains no freestanding macro expansion (`#name(...)`), which could add
+   members. The unit contains no `extension` targeting `T` and no `#if`
+   conditional compilation directive.
 3. The enclosing method and target method share the same instance vs type
    context (both instance methods, or both `static`/`class` methods).
 4. The callee is either:
@@ -147,17 +178,23 @@ targeting `T`'s covered method `m` **only when all of the following hold**:
 5. `T` declares **exactly one** covered method with base name `m` (no overloads
    of `m` in `T`, ruling out parameter-type, label, and return-type overload
    ambiguity inside `T`), and `T` declares no property, enum case, subscript,
-   nested type, or uncovered member of name `m`.
-6. For a bare call `m(...)`: no local binding anywhere in the enclosing method
-   (parameters, `let`/`var` bindings, `if let`/`guard let`/`while let`, `for`
-   patterns, `catch` bindings, `switch` value bindings, closure parameters, or
-   nested `func` declarations) has name `m`, and the call does not sit inside a
-   closure (`lambda_literal`) whose capture or builder context could introduce
-   a shadow (actually: local binding collection covers closure parameters, and
-   Swift closures do not carry implicit receiver `self` from external DSL types
-   except via `@resultBuilder`, which is excluded by condition 2 — still,
-   skipping calls inside closures that shadow `self` or tracking closure
-   parameters conservatively keeps this airtight).
+   nested type, or uncovered member of name `m`. `m` carries no attribute
+   (`@available`, `@objc`, `@_disfavoredOverload`, ...). This last exclusion is
+   conservative and unprobed.
+6. The call does not sit inside a closure (`lambda_literal`). For a bare call
+   `m(...)`, no local binding anywhere in the enclosing method is named `m`.
+   That covers parameters, `let`/`var` bindings, `if let`/`guard let`/
+   `while let`, `for` patterns, `catch` bindings, `switch` value bindings, and
+   nested `func` declarations.
+
+A call inside a closure is unresolved even when nothing in the unit seems to
+shadow `m`. A closure parameter or capture list can bind `m`, and a closure
+passed to a function from another file can be a result builder or carry another
+`self`. This slice does not model either case.
+
+A fact names the declaration selected by static resolution, as the Java
+frontend's call facts do. Overriding in a subclass and dynamic dispatch are not
+recorded.
 
 Every other call is recorded as an **unresolved** `CALLS` relationship with its
 structured designator ([ADR 010](010_designator_is_a_structured_name.md)) and
@@ -165,12 +202,16 @@ specific explanation:
 
 - a bare or `self.`/`Self.` call inside a non-private (`internal`, `public`,
   `open`, `package`) type (another file or module may extend the type);
+- a bare or `self.`/`Self.` call inside an `enum` or `actor` of any access level
+  (an implicit conformance may bring in members from another file's protocol
+  extension);
+- a bare or `self.`/`Self.` call inside a closure;
 - a bare call inside a top-level `func` (another file in the same module may
   declare or overload the function without `import`);
-- a call inside a type with inheritance/conformances, attributes, `#if`, or a
-  same-file `extension`;
-- an overloaded member base name in `T`, static/instance context mismatch, or
-  locally shadowed bare name;
+- a call inside a type with inheritance/conformances, attributes, a
+  freestanding macro expansion in its body, `#if`, or a same-file `extension`;
+- an overloaded member base name in `T`, an attributed target member,
+  static/instance context mismatch, or locally shadowed bare name;
 - a member call `receiver.m(...)` (other than covered `self.m`/`Self.m`),
   recorded with `name = "m"` and `qualifier = null` because nothing in one unit
   establishes whether `receiver` is a value, type, enum, or module;
@@ -193,10 +234,14 @@ yields `confirmed_absence`.
 ### The boundary of exactness
 
 Every `CALLS` fact under conditions 1–6 is decided solely from one `.swift`
-unit and proved airtight against Swift's compiler lookup rules. Any unit using
-Swift attached macros (`@Observable`, `@MainActor`, etc.) on a type or `#if`
-conditional compilation withdraws facts on that type rather than guessing macro
-expansions or active compilation conditions.
+unit. Its evidence is the compiler probe set below, which is not a proof of
+Swift's lookup rules. The first proposal of this record claimed airtightness.
+Review refuted that with implicit conformances, the one gap found so far, and
+this revision closes it by excluding `enum` and `actor`. A type that carries a
+Swift attached macro (`@Observable`, `@MainActor`, etc.) or contains a
+freestanding macro expansion has no facts. A unit with `#if` conditional
+compilation has none either. Neither macro expansions nor active compilation
+conditions are guessed.
 
 ## Rationale
 
@@ -205,8 +250,10 @@ without `import`, including `extension` declarations spread across files) plus
 return-type overloading. As `swiftc 6.4.2` Probes 1–4 demonstrated, resolving
 calls inside an `internal` or `public` type — or between top-level functions —
 from one `.swift` file alone can fabricate false facts whenever another file in
-the module adds an extension or overload. Keeping single-unit facts strictly
-within `private`/`fileprivate` closed types gives every Swift repository full
+the module adds an extension or overload. Probes C and D show that the same
+holds for a `private` enum or actor, through an extension of a protocol the type
+conforms to implicitly. Keeping single-unit facts strictly within
+`private`/`fileprivate` closed classes and structs gives every Swift repository full
 definition discovery, outlines, and unresolved-mention lookup immediately with
 zero false facts, while motivating a clean follow-up ADR for Swift
 target/module-scoped indexing (reading `Package.swift` target roots or explicit
@@ -224,11 +271,11 @@ requirement without adding Node.js or `tree-sitter generate` to the build.
 2. **Nodes as entities, not chunks.** Preserved. Types, protocols, functions,
    and methods are `definition` entities; ranges are evidence.
 3. **Facts, unresolved, and approximate stay distinct.** Preserved. Only
-   compiler-verified closed-type calls become facts; all open-world module and
+   calls in closed `private` classes and structs become facts; all open-world module and
    extension calls stay unresolved with explicit reasons; uncovered forms yield
    diagnostics; no approximate assertions are emitted.
 4. **Stable semantic identity.** Preserved. Identity uses unit scope, language,
-   role, name, normalized label+type signature (for callables), and
+   role, name, normalized signature (for callables), and
    containment, never ranges or parse node ids.
 5. **Incrementality and consistent observation.** Preserved. Every fact is
    decided from one unit with no declared dependencies; edits reanalyze one
@@ -253,8 +300,9 @@ requirement without adding Node.js or `tree-sitter generate` to the build.
   names are Swift/Xcode-specific.
 - `tree-sitter-swift/src/parser.c` is ~23.1 MB of generated C, adding one-time
   cold C compile cost (cached thereafter by `zig build`).
-- Calls inside `internal`/`public`/`open`/`package` types and top-level
-  functions stay unresolved in this first slice (still queryable as unresolved
+- Calls inside `internal`/`public`/`open`/`package` types, inside any `enum` or
+  `actor`, inside closures, and in top-level functions stay unresolved in this
+  first slice (still queryable as unresolved
   mentions via `semidx_references`); a follow-up tracks Swift module/target and
   extension resolution.
 - This decision does not admit `extension` merging, `init`/properties as
@@ -303,6 +351,32 @@ Checked on 2026-11-28 against:
      `extension Box { func helper() -> Int }` in another file failed with
      `invalid redeclaration of 'helper()'`.
 
+3. Pre-implementation review, 2026-11-29, same compiler. The first proposal
+   allowed `enum` and `actor` and called conditions 1–6 airtight; Probes C and
+   D refute that
+   ([progress log](../reports/021_minimal_swift_frontend_progress.md)):
+   - **Probe C:** `private enum E { case a; func m() -> Int; func run() -> String { m() } }`
+     with another file `extension Hashable { func m() -> String { "ext" } }`
+     compiled, and `E.a.run()` printed `ext`. The same holds for `Equatable`.
+     A second reviewer saw the same with `self.pick("x")` against a member
+     `pick(_ n: Int)` and `extension Hashable { func pick(_ s: String) }`.
+   - **Probe D:** `private actor A { func m() -> Int; func run() -> String { m() } }`
+     with another file `extension Actor { func m() -> String }` typechecked,
+     so the member did not shadow the extension.
+   - **Probe E:** For the same `private struct`, `extension Sendable`,
+     `extension Copyable`, `extension Escapable`, and
+     `extension BitwiseCopyable` in another file each failed with
+     `cannot extend protocol`. For a `private class`, `extension AnyObject` did
+     not shadow the member: the call still failed on the member's return type.
+   - **Probe F:** A `private struct` and a `private class` with
+     `pick(_ n: Int)` calling `pick("y")` and `self.pick("x")`, against another
+     file's `func pick(_ s: String)`, failed to typecheck. Unqualified and
+     `self.` lookup stop at the member even when the argument does not fit.
+   - **Probe G:** One type with `func decode() -> Int` and
+     `func decode() -> String`, and one with `static func n()` and `func n()`,
+     typechecked. Both pairs collided under the first proposal's signature, so
+     the signature now carries return type and `static`.
+
 ### Planned checks
 
 Plan 021 must add tests proving:
@@ -312,17 +386,29 @@ Plan 021 must add tests proving:
 - `tree-sitter-swift` loads at runtime ABI and parses external-scanner syntax
   (multiline strings, nested block comments, trailing closures, node shapes);
 - top-level `class`, `struct`, `enum`, `actor`, `protocol`, `function`, and
-  direct `method` definitions, roles, normalized label+type signatures,
-  `DEFINES`, and `swift.*` labels; `extension`, `init`, properties, and `#if`
-  reported as unsupported;
-- bare and `self.`/`Self.` calls inside a closed `private`/`fileprivate` type
-  resolve as `CALLS` facts;
-- every negative case stays unresolved with its own reason: non-private types,
-  top-level functions, types with inheritance/conformances, types with `@`
-  attributes, units with `#if` or a same-file `extension` of the type,
-  overloaded member base names, static/instance mismatch, local bindings and
-  nested `func`, arbitrary member calls (`receiver.m()` with `qualifier = null`),
-  and computed callees (empty name);
-- body and internal parameter-name edits preserve identity, label/parameter-type
-  changes and type renames lose identity, broken parses leave prior claims
-  stale, and two `.swift` files never resolve calls across each other.
+  direct `method` definitions, roles, normalized signatures (labels, types,
+  `static`, `async`, return type), `DEFINES`, and `swift.*` labels.
+  `extension`, `init`, properties, and `#if` are reported as unsupported.
+  `decode()->Int` and `decode()->String`, and `static n()` and `n()`, are
+  distinct entities. A same-signature pair produces one collision diagnostic
+  and no definition;
+- bare and `self.`/`Self.` calls inside a closed `private`/`fileprivate`
+  `class` or `struct` resolve as `CALLS` facts, including calls with
+  arguments;
+- every negative case stays unresolved with its own reason:
+  - non-private types;
+  - `private` `enum` and `actor` types, including the Probe C shape;
+  - calls inside closures;
+  - top-level functions;
+  - types with inheritance or conformances, `@` attributes, or a freestanding
+    macro expansion in the body;
+  - units with `#if` or a same-file `extension` of the type;
+  - overloaded member base names and attributed target members;
+  - static/instance mismatch;
+  - local bindings and nested `func`;
+  - arbitrary member calls (`receiver.m()` with `qualifier = null`);
+  - computed callees (empty name);
+- body and internal parameter-name edits preserve identity. Label,
+  parameter-type, return-type, `async`, and `static` changes and type renames
+  lose identity. Broken parses leave prior claims stale. Two `.swift` files
+  never resolve calls across each other.

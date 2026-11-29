@@ -13,7 +13,7 @@ updated: "2026-11-29"
 
 Make Swift source in an indexed repository visible to the graph: `.swift` files
 become source units, top-level types/protocols/functions and direct methods
-become definitions with argument-label and parameter-type signatures, and
+become definitions with normalized signatures (labels, parameter types, `static`, `async`, return type), and
 single-unit closed-type calls become `CALLS` facts only where
 [ADR 018](../adr/018_add_minimal_swift_frontend.md) guarantees one target.
 Everything else is reported as unsupported or unresolved, never approximated.
@@ -29,10 +29,19 @@ The operator requested Swift planning on 2026-11-28.
   review changes any rule (for example widening call resolution via module
   indexing or covering `extension` declarations), revise ADR 018 and this plan
   first and reapply the Plan Readiness Gate.
-- This plan runs independently of Plans 015, 017, and 020 and touches none of
-  their files (except that if Plan 020 and Plan 021 both modify
-  `default_excluded_directories`, whichever runs second recomputes the pinned
-  source-state identity vectors against the combined exclusion list).
+- This plan touches none of Plan 015's or Plan 017's files.
+- **Sequencing with Plan 020.** This plan and Plan 020 edit the same files:
+  - `scripts/setup-tree-sitter-grammars.sh` and `build.zig`;
+  - `model.Language`, `src/designator_shape.zig`, and `src/claim_sample.zig`;
+  - `src/frontends/root.zig` and `tests/vertical_slice_test.zig`;
+  - `default_excluded_directories` and the pinned identity vectors;
+  - the capability matrix, `SPEC.md`, `MEMORY.md`, `RULES.md`, `README.md`,
+    and `docs/mcp/local_preview.md`.
+
+  They run in sequence, Plan 020 first. Stage 1 of this plan starts only after
+  Plan 020 is `completed` or `cancelled`. Stage 3 then recomputes the pinned
+  vectors against the combined exclusion list. If the operator reverses the
+  order, swap this rule here and in Plan 020.
 
 ## Scope
 
@@ -42,7 +51,7 @@ The operator requested Swift planning on 2026-11-28.
   per-checkout `scanner.c` rule compiles its external scanner.
 - `model.Language.swift`, `tree_sitter.Grammar.swift`, the `.swift` mapping,
   and Swift arms in every exhaustive language switch.
-- `src/frontends/swift.zig`: definitions, label+type signatures, `DEFINES`,
+- `src/frontends/swift.zig`: definitions, normalized signatures, `DEFINES`,
   `swift.*` labels, uncovered-form diagnostics, and ADR 018 closed-type call
   resolution.
 - `.build`, `.swiftpm`, and `DerivedData` in `default_excluded_directories`,
@@ -105,7 +114,14 @@ The operator requested Swift planning on 2026-11-28.
   and internal `name`; calls are `call_expression` wrapping `simple_identifier`
   or `navigation_expression` (`target`, `suffix` -> `navigation_suffix` ->
   `simple_identifier`) and `call_suffix`. Stage 1 pins each shape with an
-  adapter parse test.
+  adapter parse test. It also pins the shapes this table does not name yet:
+  the return type, `async`, and `static`/`class` modifiers on functions,
+  attributes on functions and types, freestanding macro expansions in a type
+  body, and `lambda_literal`.
+- **Signatures and collisions.** The signature is `[static ]name(label:Type,...)`,
+  followed by ` async` and `->Return` when present (ADR 018). Two covered
+  callables with one name and signature in one container produce one collision
+  diagnostic and no definition.
 - **Explicit stack walks.** All binding and call walks use an explicit stack
   with no recursion depth cutoff.
 - **Designator shape.** `src/designator_shape.zig` gains a Swift arm: ASCII
@@ -130,6 +146,17 @@ Readiness check, 2026-11-28:
 - Capability matrix, `MEMORY.md`, `RULES.md`, `docs/mcp/local_preview.md`,
   `README.md`, follow-ups: aligned at Stage 4 closure.
 
+Revision, 2026-11-29: ADR 018 and this plan now answer the pre-implementation
+review findings recorded in the progress log:
+- `enum` and `actor` calls are never facts (implicit conformances);
+- the signature carries `static`, `async`, and return type, and collisions are
+  diagnosed;
+- condition 6 is decided: no fact inside a closure;
+- freestanding macros in a type body and attributed members withdraw facts;
+- sequencing with Plan 020 is explicit.
+
+The Plan Readiness Gate must be reapplied before Stage 1.
+
 ## Stages
 
 ### Stage 1: Grammar And Swift Definitions
@@ -147,7 +174,7 @@ Outputs:
   `tests/vertical_slice_test.zig`;
 - `src/frontends/swift.zig` recording top-level `class`, `struct`, `enum`,
   `actor`, `protocol`, `function`, and direct `method` definitions with
-  normalized argument-label and parameter-type signatures, `DEFINES`,
+  normalized signatures (ADR 018), `DEFINES`,
   `swift.*` labels, uncovered-form diagnostics per kind (`extension`, `init`,
   properties, `#if`, nested types, etc.), `analysis_failed`,
   `confirmed_absence`, and a Stage 1 diagnostic noting bodies are not analyzed
@@ -159,7 +186,11 @@ Outputs:
   `extension`, `init`, properties, and `#if` reported as unsupported; broken
   parse stale; script/manifest-only unit `confirmed_absence`; identity
   preserved on body and internal-parameter-name edits and lost on argument
-  label change, parameter-type change, or type rename.
+  label, parameter-type, return-type, `async`, or `static` change or type
+  rename. Two pairs are distinct entities that keep their identities across a
+  body edit to either member: `decode()->Int` and `decode()->String`, and
+  `static n()` and `n()`. A same-signature pair (generic-constraint-only
+  overloads) produces one collision diagnostic and no definition.
 
 DoD: `zig fmt --check build.zig src tests`, `zig build test-core
 -Dgrammars-dir=/nonexistent --summary all`, and `zig build test --summary all`
@@ -172,25 +203,44 @@ under ADR 018 conditions 1–6.
 
 Outputs:
 
-- unit-level scan for `extension` targets and `#if` directives, plus per-type
-  scan for access level (`private`/`fileprivate`), `inheritance_specifier`, `@`
-  attributes, and member names (properties, enum cases, nested types, methods);
+- unit-level scan for `extension` targets and `#if` directives;
+- per-type scan for:
+  - the declaration keyword (only `class` and `struct` can yield facts);
+  - access level (`private`/`fileprivate`);
+  - `inheritance_specifier` and `@` attributes;
+  - freestanding macro expansions in the body;
+  - member names (properties, enum cases, nested types, methods);
+  - attributes on methods;
 - explicit-stack local-binding collector (`parameter`, `property_declaration`,
   `for_statement`, `if_statement`/`guard_statement` optional bindings,
-  `catch_block`, `switch_entry`, `lambda_literal` parameters, nested
-  `function_declaration`) and call walker;
+  `catch_block`, `switch_entry`, nested `function_declaration`). The call
+  walker tracks `in_closure` state, and no call inside a `lambda_literal`
+  becomes a fact;
 - ADR 018 conditions 1–6 resolution, structured designators, distinct
   unresolved explanations, and updated `capabilities` declaring `.calls`;
-- tests covering every positive and negative case named in ADR 018: `private`
-  and `fileprivate` closed `class`/`struct`/`enum`/`actor` bare and
-  `self.`/`Self.` calls resolving as facts; negatives for `internal`/`public`/
-  `open`/`package` types, top-level functions, types with inheritance or
-  protocol conformances, types with `@` attributes, units with `#if` or a
-  same-file `extension` targeting the type, overloaded member base names,
-  static/instance context mismatch, local bindings and nested `func`, arbitrary
-  receiver calls (`obj.m()` -> `name = "m"`, `qualifier = null`), implicit
-  member expressions, computed callees (empty name), and nested local types
-  reported and not walked.
+- tests covering every positive and negative case named in ADR 018:
+  - positives: bare and `self.`/`Self.` calls in `private` and `fileprivate`
+    closed `class`/`struct` types resolve as facts, including calls with
+    arguments;
+  - unresolved negatives, each with its own reason:
+    - `private` and `fileprivate` `enum` and `actor` types (the Probe C and D
+      shapes);
+    - calls inside closures;
+    - `internal`/`public`/`open`/`package` types;
+    - top-level functions;
+    - types with inheritance or protocol conformances, `@` attributes, or a
+      freestanding macro expansion in the body;
+    - units with `#if` or a same-file `extension` targeting the type;
+    - overloaded member base names, including return-type-only and
+      static/instance pairs;
+    - attributed target members;
+    - static/instance context mismatch;
+    - local bindings and nested `func`;
+    - arbitrary receiver calls (`obj.m()` -> `name = "m"`,
+      `qualifier = null`);
+    - implicit member expressions;
+    - computed callees (empty name);
+  - nested local types reported and not walked.
 
 DoD: Stage 1 verification commands pass with every ADR 018 call case tested.
 
@@ -243,6 +293,9 @@ DoD: `zig fmt --check build.zig src tests`, `zig build test-core
 | `class`/`struct`/`enum`/`actor`/`extension` misclassified | keyword-token distinction tests and `extension` unsupported test in Stage 1 |
 | `function_declaration` `name` field picks return type | return-typed function and method parse/definition tests in Stage 1 |
 | Argument-label overload collides in identity | `greet(to:String)` vs `greet(from:String)` distinct-entity test |
+| Return-type or static/instance overload collides in identity | `decode()->Int` vs `decode()->String` and `static n()` vs `n()` distinct-entity tests, plus collision diagnostic test in Stage 1 |
+| Implicit conformance brings in another file's protocol extension | `private enum` and `private actor` negative tests in Stage 2 (ADR 018 Probes C and D) |
+| Closure binds or rebinds the callee | call-inside-closure negative test in Stage 2 |
 | Non-private type extended in another file yields false fact | `internal`/`public` type negative test + two-file index test in Stage 4 |
 | Top-level call overloaded in another file yields false fact | top-level call negative test (matching `swiftc` Probes 3–4) |
 | Attached macro (`@Observable`) or `#if` alters members | attribute and `#if` negative tests in Stage 2 |
