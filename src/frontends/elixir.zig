@@ -19,7 +19,7 @@ const contract = core.contract;
 
 pub const grammar: ts.Grammar = .elixir;
 
-pub const version = std.fmt.comptimePrint("plan-019.1+ts-abi{d}", .{ts.runtime_abi_version});
+pub const version = std.fmt.comptimePrint("plan-019.2+ts-abi{d}", .{ts.runtime_abi_version});
 
 pub const capabilities: contract.Capabilities = .{
     .language = .elixir,
@@ -325,7 +325,7 @@ const CallScope = struct {
     /// An `as:` binding whose name could not be read is in scope, so any
     /// aliased `import` with options may target `Kernel`.
     unknown_alias_binding: bool = false,
-    /// A remote call through an alias or atom was seen in this clause; with a
+    /// A remote call through a non-variable receiver was seen in this clause; with a
     /// `require` or `import` in scope it may be a macro that adds directives.
     remote_macro_candidate: bool = false,
 
@@ -1008,7 +1008,7 @@ fn walkClauseCalls(
 /// the whole clause: `use`, a local macro, any local callee that is neither a
 /// special form, a `Kernel` function or allowlisted macro, nor a covered
 /// `def`/`defp` run (it can only be an imported macro), and a remote call
-/// through an alias or atom while a `require` or `import` is in scope.
+/// through a non-variable receiver while a `require` or `import` is in scope.
 fn collectInClauseDirectives(
     gpa: Allocator,
     runs: []const ClauseRun,
@@ -1050,7 +1050,7 @@ fn collectInClauseDirectives(
                 } else if (std.mem.eql(u8, target.kind(), "dot")) {
                     if (target.childByFieldName("left")) |left| {
                         if (target.childByFieldName("right")) |right| {
-                            if (std.mem.eql(u8, left.kind(), "alias") or std.mem.eql(u8, left.kind(), "atom")) {
+                            if (!std.mem.eql(u8, left.kind(), "identifier")) {
                                 scope.remote_macro_candidate = true;
                             }
                             // `Kernel` is always required, so a qualified
@@ -1097,15 +1097,15 @@ fn hasAsOption(call: ts.Node, source: []const u8) bool {
     return keywordValue(options, source, "as") != null;
 }
 
-/// Whether the receiver of a remote call may be `Kernel`: `Kernel` or
-/// `Elixir.Kernel`, an alias bound to it, any alias when an `as:` binding is
-/// unreadable, or a quoted atom such as `:"Elixir.Kernel"`. Plain atoms
-/// (`:erlang`) and runtime receivers (variables) are not.
+/// Only a known non-Kernel alias, a plain atom, or a runtime variable
+/// rules out Kernel here. Other expressions may expand to a module at
+/// compile time, including module attributes and quoted atoms.
 fn mayQualifyKernel(left: ts.Node, source: []const u8, scope: CallScope) bool {
     const kind = left.kind();
-    if (std.mem.eql(u8, kind, "quoted_atom")) return true;
-    if (!std.mem.eql(u8, kind, "alias")) return false;
-    return scope.unknown_alias_binding or mayDenoteKernel(left, source, scope.kernel_aliases);
+    if (std.mem.eql(u8, kind, "alias")) {
+        return scope.unknown_alias_binding or mayDenoteKernel(left, source, scope.kernel_aliases);
+    }
+    return !std.mem.eql(u8, kind, "atom") and !std.mem.eql(u8, kind, "identifier");
 }
 
 /// A local callee whose call cannot expand into lexical directives: a special

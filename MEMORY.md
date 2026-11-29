@@ -149,7 +149,7 @@ documents that own history, rationale, and evidence.
   positions when `Kernel` meaning is established; untrusted definition macros
   withhold declarations (including `Kernel` imported through an atom or alias),
   required atoms guard remote arguments, and in-clause macro expansion withdraws
-  `Kernel`/remote argument walking for that clause
+  `Kernel`/remote argument walking for that clause, including when an unresolved receiver may expand to `Kernel`
   ([capability matrix](docs/spec/capability_matrix.md#elixir); post-closure
   review findings are fixed in the
   [Plan 019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).

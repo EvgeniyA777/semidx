@@ -217,12 +217,12 @@ add such directives:
 - a local callee that is not a special form, not a `Kernel` function or
   allowlisted macro, and not a covered `def` or `defp` run for its arity. Such
   a callee can only be an imported macro;
-- a remote call through an alias or atom while a `require` or `import` is in
+- a remote call through a non-variable receiver while a `require` or `import` is in
   scope;
 - a remote call through a module that may be `Kernel` to anything other than a
   `Kernel` function or allowlisted macro, whether or not anything is required.
   That module may be `Kernel` or `Elixir.Kernel`, an alias bound to `Kernel`,
-  or a quoted atom such as `:"Elixir.Kernel"`. An `alias ..., as:` or
+  or an unresolved receiver expression such as a module attribute or quoted atom. An `alias ..., as:` or
   `require ..., as:` inside the clause is not tracked by name, so with one
   present this covers every alias-qualified call.
 

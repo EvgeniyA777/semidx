@@ -353,3 +353,31 @@ incoming fact, from the attribute form. The direct form passed.
 Treat unresolved compile-time receiver expressions conservatively and retain
 the direct/attribute pair as a regression. The full Zig lane passed 370 tests
 with two skipped on this revision.
+
+## Receiver trust correction and coverage sample
+
+The attribute-receiver P1 is fixed. An unclassified receiver may expand to
+Kernel; a remote call through a non-variable receiver may also expand when a
+require/import is present. The producer version is now plan-019.2.
+Run `elixir fixtures/elixir/receiver_trust.exs` to check argument evaluation
+with mailbox evidence and `zig build test --summary all` to check the exact
+same source against the graph. The new test failed before the fix (one false
+edge) and passed afterward (zero edges for the two macro paths, one for the
+ordinary function). The full lane passed 371 tests with two skipped.
+
+A small source-only sample compared incoming factual calls from the rebuilt
+MCP server with Elixir compiler tracer `:local_function` events carrying a
+source line and enclosing function. Counts below are distinct tuples of file,
+line, caller name, and target name. This comparison does not distinguish
+arities or multiple calls to the same name on the same line. Files were
+compiled separately; the compiler warned about unavailable remote dependencies.
+
+| Revision and source file | Compiler positions | Graph positions | Matched |
+| --- | ---: | ---: | ---: |
+| Jason v1.4.4 (926d2ac), lib/codegen.ex | 19 | 12 | 12 |
+| Jason v1.4.4, lib/formatter.ex | 35 | 0 | 0 |
+| plug_crypto v2.1.1 (70af9d8), lib/plug/crypto/key_generator.ex | 3 | 0 | 0 |
+| plug_crypto v2.1.1, lib/plug/crypto/message_verifier.ex | 4 | 4 | 4 |
+
+The four-file sample covers 16 of 61 compiler positions. It measures current
+coverage across different module shapes, not the coverage delta of this fix.

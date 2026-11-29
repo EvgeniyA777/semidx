@@ -2875,3 +2875,24 @@ test "elixir withdraws rules 4 and 5 in a clause whose calls may expand into dir
     const kernel_if = elixirDefinition(&snapshot, "with_kernel_if", "function", "with_kernel_if/0").?;
     try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, kernel_if, helper));
 }
+
+test "elixir receiver trust agrees with executable macro fixture" {
+    const path = "fixtures/elixir/receiver_trust.exs";
+    const source = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(source);
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+    const outcome = try indexElixir(&analyzer, &graph, path, source);
+    try testing.expect(outcome.applied);
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+    const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
+    for ([_][]const u8{ "direct", "attribute", "ordinary" }, [_]usize{ 0, 0, 1 }) |name, expected| {
+        const signature = try std.fmt.allocPrint(testing.allocator, "{s}/0", .{name});
+        defer testing.allocator.free(signature);
+        const caller = elixirDefinition(&snapshot, name, "function", signature).?;
+        try testing.expectEqual(expected, countElixirCallFacts(&snapshot, caller, helper));
+    }
+}
