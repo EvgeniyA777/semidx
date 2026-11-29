@@ -139,7 +139,7 @@ evaluated code is established, and descends into nothing else:
    module whose `Kernel` meaning is established (below);
 2. the arguments of a special form identified by name **and arity**, as
    `Macro.special_form?/2` does (`case/2` is a special form, `case/1` is not):
-   `fn` and `&` capture bodies, `case`, `cond`, `with`, `for`, `try`, `receive`,
+   `fn` and `&` capture bodies, `case`, `cond` (including each branch predicate), `with`, `for`, `try`, `receive`,
    `super`, and the data constructors `{}`, `%{}`, `%`, `<<>>`, `=`, `^`;
    except `quote`, whose body is not walked and is reported as an unsupported
    construct, and `alias`, `import`, and `require`, whose arguments are not
@@ -155,8 +155,8 @@ evaluated code is established, and descends into nothing else:
    `||`, `!`, `and`, `or`, `in`, `|>`, `..`, `<>`, `raise`, `reraise`, `then`,
    `tap`, `to_string`, `to_charlist`), matched by name and arity, only when no
    open `import` is in scope (below);
-5. the arguments of a remote call through an Erlang module atom, a variable, or
-   `__MODULE__`, and of a remote call through an alias when no `require` and no
+5. the arguments of a remote call through a variable or `__MODULE__`, and
+   of a remote call through a literal atom or alias when no `require` and no
    `import` is in scope: a remote macro call needs one of them, and without it
    Elixir compiles the call as a function call.
 
@@ -175,9 +175,12 @@ require, or replace anything), `import Kernel` with any options,
 level (`defmodule`, the four definition forms, `alias`, `require`, `import`,
 module attributes, `defstruct`, `defexception`, `defdelegate`, `defguard`,
 `defguardp`, `defoverridable`), because such a call may be a macro that does the
-same. A module without established `Kernel` meaning keeps its definitions and
-gets one `unsupported_construct` diagnostic saying that its calls were not
-analyzed and naming the first form responsible.
+same. Withhold clause runs, nested modules and their `DEFINES` edges in a scope
+where the defining macros have lost their established meaning. Preserve declarations
+already established before the directive. Skip call analysis throughout the
+affected module and diagnose the first form responsible. A top-level module
+declaration in an untrusted scope is unsupported; its omission cannot establish
+confirmed absence.
 
 **Open imports.** An `import` cannot shadow a `Kernel` name that exists in the
 Elixir version compiling the project: the call is a compile error for ambiguity.
@@ -360,7 +363,7 @@ repository's own units.
 - Capability documentation states the Elixir subset, its unresolved cases, the
   modules whose calls are not analyzed and why, and the reflection boundary.
 - A module with `use` (every GenServer, Supervisor, Application, and ExUnit
-  case) records its definitions but no calls in this slice.
+  case) omits subsequent declarations and all calls in this slice.
 - This decision does not admit aliases, imports, `use` expansion, remote or
   cross-unit calls, protocols, behaviours, `REFERENCES`, `module`, `IMPORTS`,
   templates, persistence, stable schemas, or a semantic contract version.
@@ -466,7 +469,7 @@ Plan 019 must add tests proving:
   function's or allowlisted macro's arguments, and an unrequired remote call's
   arguments are recorded;
 - a module with `use`, `import Kernel`, `@before_compile`, or an unknown
-  module-level call, or nested in one, records definitions, no calls, and one
+  module-level call omits subsequent declarations, records no calls, and emits one
   diagnostic naming the form; an open `import` stops rule 4 while an `only:`
   import stops it only for the names it lists;
 - `case(123)` with a local `case/1` is a fact, and `case(x, do: ...)` with a

@@ -4,7 +4,7 @@ doc_type: "specification"
 lifecycle: "active"
 status: "draft"
 agent_action: "reference_for_context"
-updated: "2026-11-28"
+updated: "2026-11-29"
 ---
 
 # semidx Requirements
@@ -191,7 +191,7 @@ A minimal Elixir frontend exists
 ([ADR 016](docs/adr/016_add_minimal_elixir_frontend.md),
 [plan](docs/plans/019_minimal_elixir_frontend.md),
 [evidence](docs/reports/019_minimal_elixir_frontend_progress.md)). It records
-covered `defmodule` definitions and consecutive clause runs of `def`, `defp`,
+covered `defmodule` definitions and, where defining macros are established, consecutive clause runs of `def`, `defp`,
 `defmacro`, and `defmacrop` identified by `name/arity`, plus same-module local
 calls in established code positions where the module's `Kernel` meaning is
 established and one non-split run covers the arity. Aliases, imports, `use`

@@ -19,7 +19,7 @@ const contract = core.contract;
 
 pub const grammar: ts.Grammar = .elixir;
 
-pub const version = std.fmt.comptimePrint("plan-019+ts-abi{d}", .{ts.runtime_abi_version});
+pub const version = std.fmt.comptimePrint("plan-019.1+ts-abi{d}", .{ts.runtime_abi_version});
 
 pub const capabilities: contract.Capabilities = .{
     .language = .elixir,
@@ -35,7 +35,7 @@ pub const capabilities: contract.Capabilities = .{
         "non-split clause run covering its arity; remote, dynamic, anonymous, " ++
         "`super`, and unmatched local calls stay unresolved, modules with " ++
         "`use`, `import Kernel` with options, `@before_compile`, or unknown " ++
-        "module-level calls record definitions without call analysis, and " ++
+        "module-level calls withhold subsequent definitions and skip call analysis, and " ++
         "every other form is unsupported",
 };
 
@@ -247,6 +247,7 @@ const SpecialFormKind = enum {
     non_code_directive,
     super_call,
     code_form,
+    cond_form,
 };
 
 fn classifySpecialForm(name: []const u8, arity: u32) ?SpecialFormKind {
@@ -260,7 +261,7 @@ fn classifySpecialForm(name: []const u8, arity: u32) ?SpecialFormKind {
     if (std.mem.eql(u8, name, "super")) return .super_call;
 
     if (std.mem.eql(u8, name, "case") and arity == 2) return .code_form;
-    if (std.mem.eql(u8, name, "cond") and arity == 1) return .code_form;
+    if (std.mem.eql(u8, name, "cond") and arity == 1) return .cond_form;
     if (std.mem.eql(u8, name, "receive") and arity == 1) return .code_form;
     if (std.mem.eql(u8, name, "try") and arity == 1) return .code_form;
     if (std.mem.eql(u8, name, "unquote") and arity == 1) return .code_form;
@@ -404,6 +405,7 @@ pub fn analyze(
     };
 
     var top_level_alias_tainted = false;
+    var withheld_module = false;
     var top_scope: CallScope = .{};
     var top_imported_only: std.ArrayList(NameArity) = .empty;
     defer top_imported_only.deinit(builder.gpa);
@@ -412,6 +414,14 @@ pub fn analyze(
     while (forms.next()) |node| {
         if (isComment(node)) continue;
         if (parseModule(node, source)) |parsed| {
+            if (top_scope.untrusted_form) |reason| {
+                withheld_module = true;
+                try builder.addDiagnostic(.unsupported_construct, try builder.print(
+                    "module declaration withheld because `{s}` may change defmodule meaning",
+                    .{reason},
+                ));
+                continue;
+            }
             const established = try establishModuleName(parsed.written_alias, false, null, top_level_alias_tainted, builder);
             top_scope.imported_only = top_imported_only.items;
             try analyzeModule(
@@ -431,7 +441,7 @@ pub fn analyze(
     }
 
     try state.uncovered.report(builder);
-    if (state.definitions == 0) {
+    if (state.definitions == 0 and !withheld_module) {
         try builder.addDiagnostic(
             .confirmed_absence,
             "the source unit parsed and declares no covered Elixir module",
@@ -512,7 +522,8 @@ fn analyzeModule(
     defer nested_modules.deinit(gpa);
 
     var module_scope: CallScope = .{
-        .untrusted_form = inherited_scope.untrusted_form,
+        // This declaration was collected before any loss of definition trust
+        // in its parent. A later parent directive can still disable call analysis.
         .open_import = inherited_scope.open_import,
         .has_require_or_import = inherited_scope.has_require_or_import,
     };
@@ -543,6 +554,7 @@ fn analyzeModule(
             }
         },
     }
+    if (module_scope.untrusted_form == null) module_scope.untrusted_form = inherited_scope.untrusted_form;
     module_scope.imported_only = imported_only.items;
 
     // Emit definition entities for every clause run before walking calls so
@@ -604,7 +616,7 @@ fn analyzeModule(
     // established; otherwise report one diagnostic naming the form responsible.
     if (module_scope.untrusted_form) |reason| {
         try builder.addDiagnostic(.unsupported_construct, try builder.print(
-            "calls in module `{s}` were not analyzed because `{s}` may change Kernel or definition meanings",
+            "calls in module `{s}` were not analyzed and definitions in untrusted scope were withheld because `{s}` may change Kernel or definition meanings",
             .{ written, reason },
         ));
     } else {
@@ -651,7 +663,10 @@ fn collectModuleForm(
         return;
     }
 
+    // Observe directives in source order. Once the defining macros may
+    // have changed, later declarations cannot establish entities or edges.
     if (parseModule(form, state.source)) |nested| {
+        if (module_scope.untrusted_form != null) return;
         active_run.* = null;
         const nested_established = try establishModuleName(
             nested.written_alias,
@@ -669,6 +684,7 @@ fn collectModuleForm(
     }
 
     if (parseClause(form, state.source)) |clause| {
+        if (module_scope.untrusted_form != null) return;
         if (active_run.*) |idx| {
             const current = &runs.items[idx];
             if (current.construct == clause.construct and
@@ -702,6 +718,7 @@ fn collectModuleForm(
             .first_node = clause.node,
             .last_node = clause.node,
         };
+        errdefer run.clauses.deinit(state.builder.gpa);
         try run.clauses.append(state.builder.gpa, clause);
         try runs.append(state.builder.gpa, run);
         active_run.* = runs.items.len - 1;
@@ -1193,6 +1210,20 @@ fn handleCall(
                     try pushCallArgs(gpa, stack, arguments, do_block);
                     return;
                 },
+                .cond_form => {
+                    const branches = do_block orelse blk: {
+                        const args = arguments orelse return;
+                        const keywords = findChildOfKind(args, "keywords") orelse return;
+                        break :blk keywordValue(keywords, state.source, "do") orelse return;
+                    };
+                    var children = branches.namedChildren();
+                    while (children.next()) |branch| {
+                        if (!std.mem.eql(u8, branch.kind(), "stab_clause")) continue;
+                        if (branch.childByFieldName("left")) |predicate| try stack.append(gpa, .{ .node = predicate });
+                        if (branch.childByFieldName("right")) |body| try stack.append(gpa, .{ .node = body });
+                    }
+                    return;
+                },
                 .code_form => {
                     try pushCallArgs(gpa, stack, arguments, do_block);
                     return;
@@ -1253,13 +1284,13 @@ fn handleCall(
 
         try emitUnresolvedCall(state, caller_index, call, written, designator, explanation);
 
-        // Rule 5: walk arguments of a remote call through an Erlang atom,
-        // variable, or `__MODULE__`, and through an alias only when no
+        // Rule 5: walk arguments through a variable or `__MODULE__`,
+        // and through a literal atom or alias only when no
         // `require` and no `import` is in scope.
         const walk_args = if (left) |l| blk: {
             const lk = l.kind();
-            if (std.mem.eql(u8, lk, "atom") or std.mem.eql(u8, lk, "identifier")) break :blk true;
-            if (left_is_alias and !scope.has_require_or_import) break :blk true;
+            if (std.mem.eql(u8, lk, "identifier")) break :blk true;
+            if (left_is_alias or std.mem.eql(u8, lk, "atom")) break :blk !scope.has_require_or_import;
             break :blk false;
         } else false;
 

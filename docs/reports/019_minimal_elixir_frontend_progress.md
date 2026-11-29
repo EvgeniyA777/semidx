@@ -204,8 +204,9 @@ Self-review findings and disposition:
 
 ## Residual Risk
 
-- Modules with `use` (`GenServer`, `Supervisor`, `ExUnit.Case`, Phoenix) record
-  definitions without call analysis; tracked in Follow-up 023.
+- In modules with `use` (`GenServer`, `Supervisor`, `ExUnit.Case`, Phoenix),
+  only declarations preceding the directive remain eligible for indexing and
+  call analysis is skipped throughout the module. Follow-up 023 tracks this limit.
 - Every `source_state_id` under the default policy changed once (Stage 3).
 - `deps` exclusion by directory name also skips a non-Mix directory named
   `deps`, documented in ADR 016 and the capability matrix.
@@ -214,10 +215,35 @@ Self-review findings and disposition:
 
 ## Post-closure implementation review, 2026-11-29
 
-Reviewed `12264dc` with Elixir 1.19.5 and the local MCP server. The first four findings remain open. The full Zig lane passed 364 tests with two skipped on that revision.
+Reviewed `12264dc` with Elixir 1.19.5 and the local MCP server. The four findings below were open at review time. Their fixes and verification are recorded below. The full Zig lane passed 364 tests with two skipped on that revision.
 
 - **P1, false definition.** Excluding Kernel's `def/2` and importing a replacement macro that discards its arguments made `def ghost(), do: 42` compile with an empty exported function list. MCP reported `ghost` as a fact. In [analyzeModule](../../src/frontends/elixir.zig), definition publication precedes the scope check. Revise ADR 016 and withhold the definition and its DEFINES edge when the meaning of the defining macro is unknown.
 - **P1, false call.** After `require :drop_ast`, `:drop_ast.discard(helper())` returned `:ok` without evaluating its argument, yet MCP reported a CALLS fact to `helper`. In `handleCall`, atom receivers unconditionally permit argument traversal. Preserve the unresolved outer call and skip arguments when a remote macro can consume them as syntax.
 - **P2, missing call.** In `cond do helper() -> :ok end`, Elixir evaluates the predicate but MCP returned no outgoing call. In `walkCodeRoot`, distinguish a cond clause's condition from a case or fn pattern. Verify the helper edge and retain the negative pattern cases.
 - **P2, allocation failure.** In `collectModuleForm`, if appending to `runs` fails after allocating the first clause, the list owning that allocation has not been transferred and goes out of scope. Confirmed by ownership inspection; no allocation failure was injected. Add error-path cleanup before transfer and exercise the failing allocation with a leak-checking allocator.
 - **P1, false call, fixed.** Elixir 1.19.5 never calls a local `size/1` or `unit/1` for `<<b::size(8)>>` or `<<b::integer-size(16)-unit(1)>>`, yet MCP reported both as CALLS facts. `handleBinaryOp` walked both sides of `::`, and ADR 016 rule 2 listed `::` among the data constructors whose children are all code. Fixed in `handleBinaryOp` (`pushBitstringModifierArgs`): only the segment value and the arguments of `size(...)`/`unit(...)` are walked. The probe also showed that `size(helper())` calls `helper`. ADR 016 rule 2, its evidence, its planned checks, and the capability matrix were revised. The test `elixir treats bitstring type specifiers as non-calls and walks only size and unit arguments` failed before the fix. Verification: `zig fmt --check build.zig src tests` clean. `zig build test --summary all` reports 22/22 steps and 365/367 tests, two skipped. The MCP probe now returns only the `DEFINES` edge for `size`.
+
+## Corrective verification, 2026-11-29
+
+All four post-closure findings are fixed. Before the implementation change,
+the frontend lane failed the four regression checks, including an allocator
+leak in the clause-run collection path.
+
+- **False definition:** declarations encountered after definition trust is lost
+  produce neither an entity nor a containment edge. The rebuilt MCP server
+  returned no definition for `GhostProbe.ghost` on the original probe.
+- **False call:** the original required-atom probe now reports only the
+  unresolved outer `discard` call. The tests retain a positive unrequired
+  atom receiver and a runtime receiver under a directive.
+- **Missing call:** the original `cond` probe now reports one factual edge to
+  `helper`. Tests cover block and keyword syntax and nested case/fn patterns.
+- **Allocation failure:** the temporary clause list releases its buffer on
+  error before transfer. The same frontend input passes
+  `checkAllAllocationFailures` with the leak-checking test allocator.
+
+Elixir 1.19.5 returned `{[], :ok, :ok}` for the ghost export list, macro
+call, and conditional respectively. The standalone MCP probes agreed.
+`zig fmt --check build.zig src tests` passed. `zig build test --summary all`
+completed all 22 steps with 368 tests passing and two skipped.
+`zig build preview-gate --summary all` passed all three profiles
+(`repository-copy`, `fixture`, and `sync-trust`).

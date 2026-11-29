@@ -2259,6 +2259,7 @@ test "elixir walks arguments only in established code positions (negative and po
             \\  def custom_op_arg, do: 1 ~> helper()
             \\  def kernel_and_arg, do: true && helper()
             \\  def unrequired_remote_arg, do: External.run(helper())
+            \\  def unrequired_atom_arg, do: :erlang.abs(helper())
             \\end
             \\
         );
@@ -2302,12 +2303,14 @@ test "elixir walks arguments only in established code positions (negative and po
         const unreq = elixirDefinition(&snapshot, "unrequired_remote_arg", "function", "unrequired_remote_arg/0").?;
         try expectElixirCallUnresolved(&snapshot, unreq, "run", "remote call through an alias");
         try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, unreq, helper));
+        const atom = snapshot.findDefinition("lib/twins.ex", "unrequired_atom_arg").?;
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, atom, helper));
     }
 
     // Remote call through an alias with `require` or `import` in scope does NOT walk args,
-    // while Erlang atom, variable, and `__MODULE__` remotes still walk their args.
+    // and the same restriction applies to literal atom receivers.
     for ([_][]const u8{
-        "  require External\n",
+        "  require :drop_ast\n",
         "  import Other, only: [z: 0]\n",
     }) |directive| {
         var graph = try core.Graph.init(testing.allocator, "fixtures");
@@ -2316,7 +2319,7 @@ test "elixir walks arguments only in established code positions (negative and po
             \\defmodule Guarded do
             \\{s}  defp helper, do: 1
             \\  def alias_remote, do: External.run(helper())
-            \\  def atom_remote, do: :erlang.run(helper())
+            \\  def atom_remote, do: :drop_ast.discard(helper())
             \\  def var_remote(mod), do: mod.run(helper())
             \\  def self_remote, do: __MODULE__.run(helper())
             \\end
@@ -2333,7 +2336,9 @@ test "elixir walks arguments only in established code positions (negative and po
         try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, alias_remote, helper));
         try expectElixirCallUnresolved(&snapshot, alias_remote, "run", "remote call through an alias");
 
-        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "atom_remote", "function", "atom_remote/0").?, helper));
+        const atom_remote = elixirDefinition(&snapshot, "atom_remote", "function", "atom_remote/0").?;
+        try expectElixirCallUnresolved(&snapshot, atom_remote, "discard", "remote call");
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, atom_remote, helper));
         try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "var_remote", "function", "var_remote/1").?, helper));
         try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "self_remote", "function", "self_remote/0").?, helper));
     }
@@ -2399,6 +2404,7 @@ test "elixir withdraws call analysis when Kernel meaning is not established and 
     defer analyzer.deinit();
 
     const cases = [_]struct { form: []const u8, expected: []const u8 }{
+        .{ .form = "import Kernel, except: [def: 2]\n  import OtherDef, only: [def: 2]", .expected = "`import Kernel`" },
         .{ .form = "use GenServer", .expected = "`use`" },
         .{ .form = "import Kernel, except: [if: 2]", .expected = "`import Kernel`" },
         .{ .form = "@before_compile Hooks", .expected = "`@before_compile`" },
@@ -2425,10 +2431,11 @@ test "elixir withdraws call analysis when Kernel meaning is not established and 
 
         var snapshot = try graph.publish();
         defer snapshot.deinit();
-        try testing.expectEqual(@as(usize, 6), snapshot.countEntities(.{ .kind = .definition }));
+        try testing.expectEqual(@as(usize, 1), snapshot.countEntities(.{ .kind = .definition }));
+        try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{ .kind = .defines }));
         try testing.expectEqual(@as(usize, 0), snapshot.countRelationships(.{ .kind = .calls }));
         try testing.expect(hasDiagnostic(&snapshot, case.expected));
-        try testing.expect(hasDiagnostic(&snapshot, "calls in module `Nested` were not analyzed"));
+        try testing.expect(snapshot.findDefinition("lib/untrusted.ex", "Untrusted") != null);
     }
 
     // Open import disables rule 4 completely; `only:` import disables rule 4
@@ -2635,4 +2642,86 @@ test "elixir records unresolved reasons, designators, nested scoping, and non-ca
     try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, call_both, outer_same));
     try expectElixirCallUnresolved(&snapshot, call_both, "outer_only", "no covered clause run");
     try testing.expectEqual(@as(usize, 0), snapshot.countApproximateAssertions());
+}
+
+fn analyzeElixirWithAllocator(gpa: std.mem.Allocator, input: contract.FrontendInput, tree: ts.Tree) !void {
+    var builder = contract.BatchBuilder.init(gpa, input.unit.id, elixir.capabilities);
+    defer builder.deinit();
+    try elixir.analyze(&builder, input, tree);
+}
+
+test "elixir releases partially collected clause runs on allocation failure" {
+    const input: contract.FrontendInput = .{ .unit = .{
+        .id = @enumFromInt(0),
+        .language = .elixir,
+        .path = "probe.ex",
+        .bytes = "defmodule Probe do\n  def run(), do: :ok\nend\n",
+    } };
+    var parser = try ts.Parser.init(.elixir);
+    defer parser.deinit();
+    var tree = try parser.parse(input.unit.bytes, null);
+    defer tree.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, analyzeElixirWithAllocator, .{ input, tree });
+}
+
+test "elixir distinguishes cond predicates from case and fn patterns" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+    _ = try indexElixir(&analyzer, &graph, "cond.ex",
+        \\defmodule Probe do
+        \\  def helper(), do: true
+        \\  defmacrop pat(), do: quote(do: _)
+        \\  def run(x) do
+        \\    cond do
+        \\      helper() -> case x do
+        \\        pat() -> fn pat() -> :ok end
+        \\      end
+        \\    end
+        \\  end
+        \\  def short(), do: cond(do: (helper() -> :ok))
+        \\end
+    );
+    var snap = try graph.publish();
+    defer snap.deinit();
+    const helper = snap.findDefinition("cond.ex", "helper").?;
+    const run = snap.findDefinition("cond.ex", "run").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, run, helper));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, run, snap.findDefinition("cond.ex", "pat").?));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, snap.findDefinition("cond.ex", "short").?, helper));
+}
+
+test "elixir withholds declarations after the defining form loses its meaning" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+    _ = try indexElixir(&analyzer, &graph, "rebound.ex",
+        \\defmodule Probe do
+        \\  def real(), do: :ok
+        \\  defmodule Early do
+        \\    def early(), do: :ok
+        \\  end
+        \\  import Kernel, except: [def: 2]
+        \\  import Replacement, only: [def: 2]
+        \\  def ghost(), do: :ok
+        \\end
+    );
+    _ = try indexElixir(&analyzer, &graph, "rebound_module.ex",
+        \\import Kernel, except: [defmodule: 2]
+        \\import Replacement, only: [defmodule: 2]
+        \\defmodule Phantom do
+        \\  def ghost(), do: :ok
+        \\end
+    );
+    var snap = try graph.publish();
+    defer snap.deinit();
+    try testing.expect(snap.findDefinition("rebound.ex", "real") != null);
+    try testing.expect(snap.findDefinition("rebound.ex", "early") != null);
+    try testing.expect(snap.findDefinition("rebound.ex", "ghost") == null);
+    try testing.expect(snap.findDefinition("rebound_module.ex", "Phantom") == null);
+    try testing.expectEqual(@as(usize, 4), snap.countRelationships(.{ .kind = .defines }));
+    try testing.expectEqual(@as(usize, 0), snap.countDiagnostics(.confirmed_absence));
+    try testing.expect(hasDiagnostic(&snap, "module declaration withheld"));
 }

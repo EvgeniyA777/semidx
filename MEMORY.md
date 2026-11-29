@@ -146,7 +146,9 @@ documents that own history, rationale, and evidence.
   over-approximated ([capability matrix](docs/spec/capability_matrix.md#python)).
 - Elixir covers `defmodule` and consecutive `def`/`defp`/`defmacro`/`defmacrop`
   clause runs (`name/arity`), plus same-module local calls in established code
-  positions when `Kernel` meaning is established
+  positions when `Kernel` meaning is established. Untrusted definition macros
+  withhold declarations and containment. A literal atom may name a required
+  macro provider, so remote arguments through atoms use the same guard as aliases
   ([capability matrix](docs/spec/capability_matrix.md#elixir)).
 - `Index.applyScan` registers every added unit before analyzing any, and
   `Upkeep` reanalyzes a unit that read a provider analyzed later in the same

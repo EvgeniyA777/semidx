@@ -4,7 +4,7 @@ doc_type: "follow_up"
 lifecycle: "active"
 status: "open"
 agent_action: "use_as_input_for_future_plan_only"
-updated: "2026-11-28"
+updated: "2026-11-29"
 ---
 
 # Elixir Cross-Unit, Alias, Import, And Macro-Expansion Coverage
@@ -27,7 +27,7 @@ positions of modules whose `Kernel` meaning is established. Honest but
 incomplete:
 
 - Any module containing `use` (every `GenServer`, `Supervisor`, `Application`,
-  `ExUnit.Case`, and Phoenix module) records its definitions, zero `CALLS`, and
+  `ExUnit.Case`, and Phoenix module) withholds subsequent declarations, records zero `CALLS`, and emits
   one `unsupported_construct` diagnostic, because `use` invokes an external
   macro that may alter `Kernel`, imports, or definitions.
 - Every remote call `Alias.fun(...)` stays unresolved with `qualifier = Alias`
