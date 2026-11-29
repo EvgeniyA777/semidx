@@ -48,6 +48,15 @@ focused repro.
 8. Check whether tests prove behavior at the lowest sufficient level and whether
    higher-level checks add distinct evidence.
 
+For changes to hooks, MCP launchers, or agent permissions, trace the changed
+entry from its trigger to the executable and arguments. Check which directory
+and environment it inherits, which files it can read or write, and where its
+output goes. Compare any new permission or data destination with the task that
+needs it. For a guard, inspect what the caller observes if the command fails.
+For example, piping a failing check through a successful output filter can
+make a hook allow the commit. Use a harmless failing input when a runtime
+check is needed.
+
 ## Response Shape
 
 1. Findings, highest severity first.

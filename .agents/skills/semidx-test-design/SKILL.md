@@ -31,6 +31,12 @@ contract, fixture, or progress log that owns the behavior.
    identity stability, contract shape, diagnostics, fallback, and failure risk.
 5. Run focused checks first, then required lanes. Retain exact command evidence
    and disclose environment limitations.
+   For a reproducible defect, run the smallest regression case before fixing
+   it. Check which assertion failed, then repeat the same case after the fix.
+   For example, if an edit incorrectly preserves a resolved call, assert the
+   call's resolution after the edit. A parser setup failure tells you nothing
+   about that regression. If the original behavior cannot be reproduced,
+   identify which side of the comparison you actually observed.
 6. Update the progress log with the matrix, commands, results, omissions, and
    residual risk when the task is plan-driven.
 
