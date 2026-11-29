@@ -37,6 +37,11 @@ contract, fixture, or progress log that owns the behavior.
    call's resolution after the edit. A parser setup failure tells you nothing
    about that regression. If the original behavior cannot be reproduced,
    identify which side of the comparison you actually observed.
+   For an incremental discrepancy, reduce both the files and the ordered
+   edits while preserving the mismatch. Replay that history, then index the
+   same final bytes from scratch. Identify each call by source location and
+   destination path/name or unresolved designator, and compare its resolution.
+   Look up entities separately in each index because their numeric IDs are local.
 6. Update the progress log with the matrix, commands, results, omissions, and
    residual risk when the task is plan-driven.
 

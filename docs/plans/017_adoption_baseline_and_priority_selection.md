@@ -4,7 +4,7 @@ doc_type: "plan"
 lifecycle: "active"
 status: "planned"
 agent_action: "reference_for_context"
-updated: "2026-09-28"
+updated: "2026-11-28"
 ---
 
 # 017: Adoption Baseline And Priority Selection
@@ -661,6 +661,17 @@ shape admission. JUnit/Spring enter only for a named question current corpora do
 not exercise; JabRef needs a distinct task. Pin their commits and expected
 answers before use. They are not extra work in this plan. Large external runs
 remain stage evidence, not mandatory network-dependent build gates.
+
+If the measurements select a performance successor, name the slow operation,
+the proposed cause, the metric that should move, and the result that would
+disprove the hypothesis. In that successor, vary one mechanism at a time.
+Repeat the baseline and variant using the same corpus revision, edit sequence,
+build mode, and process lifetime. Record the commands, measurements and spread
+alongside the correctness check. For a sync optimization, edit a file between
+two graph reads and verify the stale read fails closed and the post-sync
+answer agrees with the fresh index on the affected claim. Keep a variant
+only when the gain repeats against the selected target and the correctness
+check passes.
 
 Closure: update report, roadmap and MEMORY with one supported next action; mark
 plan completed/historical only when its evidence lanes have valid outcomes.

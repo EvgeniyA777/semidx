@@ -4,7 +4,7 @@ doc_type: "plan"
 lifecycle: "active"
 status: "in_progress"
 agent_action: "reference_for_context"
-updated: "2026-09-29"
+updated: "2026-11-28"
 ---
 
 # 015: Optional Decision-Model Ranking Projection
@@ -670,8 +670,11 @@ The evaluator is built here: a developer-only Zig step, `zig build
 ranking-eval`, that no lane, hook, or launcher depends on. It starts the built
 server over the fixture root with a given consent, calls `semidx_rank_context`
 per case, and computes the metrics for graph order and, when a provider
-answers, for the model order. Its metric arithmetic is unit-tested on
-hand-computed cases. Add it to the developer-tools row of
+answers, for the model order. Use [ranking_metrics.zig](../../src/ranking_metrics.zig)
+for NDCG and recall. Run `zig test src/ranking_metrics.zig` before collecting
+baseline scores. Report an undefined metric explicitly if its denominator is
+zero. Cover the remaining top-1 and reciprocal-rank calculations with
+hand-computed cases when wiring up the evaluator. Add it to the developer-tools row of
 [tooling.md](../agent-policy/tooling.md) and to the command list in
 `MEMORY.md`.
 

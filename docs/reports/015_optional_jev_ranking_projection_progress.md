@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "active"
 status: "in_progress"
 agent_action: "reference_for_context"
-updated: "2026-09-29"
+updated: "2026-11-28"
 ---
 
 # 015: Optional Jev Ranking Projection Progress
@@ -18,6 +18,12 @@ Companion log for
 [Plan Revision 2026-09-29](#plan-revision-2026-09-29)); Stage 4A is next.**
 Hosted Jev (Stage 4D) stays blocked on direct TypeSafe onboarding. The
 integration remains default-off, and no ranking usefulness claim is justified.
+
+Preparatory work for 4B (2026-11-28): `zig test src/ranking_metrics.zig`
+passed both offline arithmetic tests. Moving the only answer from sixth to
+first raised NDCG@5 from 0 to 1 and preserved Recall@10 at 1. A graded case
+also checked partial recall and linear gain with a discounted second rank. The evaluator
+driver, frozen cases, and baseline measurement remain pending.
 
 ## Stage 0: Accept The Boundary And Freeze The Testable Contract
 

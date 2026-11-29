@@ -3891,6 +3891,26 @@ test "a zig provider added after its importer is not noticed until the importer 
     try testing.expectEqual(@as(usize, 0), added.invalidated);
     try testing.expectEqual(@as(usize, 0), declaredDependencies(&tree.index, "a/importer.zig"));
 
+    // Compare the call itself across the two histories at identical final bytes.
+    {
+        var incremental = try tree.index.publish();
+        defer incremental.deinit();
+        const run = incremental.findDefinition("a/importer.zig", "run").?;
+        try expectUnresolvedCall(&incremental, run, .{ .qualifier = "provider", .name = "go" }, "no indexed Zig source unit");
+        try testing.expectEqual(@as(usize, 0), incremental.countRelationships(.{ .kind = .calls, .source = run.id, .resolution = .fact }));
+
+        var clean = try Tree.init(testing.allocator);
+        defer clean.deinit();
+        try clean.write("a/importer.zig", importer_zig);
+        try clean.write("b/provider.zig", provider_zig);
+        _ = try clean.rescan();
+        var fresh = try clean.index.publish();
+        defer fresh.deinit();
+        const fresh_run = fresh.findDefinition("a/importer.zig", "run").?;
+        const fresh_go = fresh.findDefinition("b/provider.zig", "go").?;
+        try testing.expectEqual(@as(usize, 1), callFacts(&fresh, fresh_run, fresh_go));
+    }
+
     try tree.write("a/importer.zig", importer_zig ++ "\n");
     _ = try tree.rescan();
     try testing.expect(dependsOn(&tree.index, "a/importer.zig", "b/provider.zig"));
