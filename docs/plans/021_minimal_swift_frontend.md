@@ -2,9 +2,9 @@
 title: "Minimal Swift frontend"
 doc_type: "plan"
 lifecycle: "active"
-status: "planned"
+status: "blocked"
 agent_action: "reference_for_context"
-updated: "2026-11-28"
+updated: "2026-11-29"
 ---
 
 # 021: Minimal Swift Frontend
@@ -18,8 +18,7 @@ single-unit closed-type calls become `CALLS` facts only where
 [ADR 018](../adr/018_add_minimal_swift_frontend.md) guarantees one target.
 Everything else is reported as unsupported or unresolved, never approximated.
 
-Progress log: created at Stage 1 as
-`docs/reports/021_minimal_swift_frontend_progress.md`.
+Pre-implementation review blocked Stage 1. See the [progress log](../reports/021_minimal_swift_frontend_progress.md).
 
 ## Start Rule
 

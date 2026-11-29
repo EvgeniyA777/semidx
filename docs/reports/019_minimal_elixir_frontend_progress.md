@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "completed"
 status: "completed"
 agent_action: "historical_reference_only"
-updated: "2026-11-28"
+updated: "2026-11-29"
 ---
 
 # 019: Minimal Elixir Frontend Progress
@@ -211,3 +211,12 @@ Self-review findings and disposition:
   `deps`, documented in ADR 016 and the capability matrix.
 - The `Kernel` function/macro lists are pinned to Elixir 1.19.5 (OTP 28); they
   govern only rule 4 argument walking, never fact creation.
+
+## Post-closure implementation review, 2026-11-29
+
+Reviewed `12264dc` with Elixir 1.19.5 and the local MCP server. All four findings remain open. The full Zig lane passed 364 tests with two skipped on that revision.
+
+- **P1, false definition.** Excluding Kernel's `def/2` and importing a replacement macro that discards its arguments made `def ghost(), do: 42` compile with an empty exported function list. MCP reported `ghost` as a fact. In [analyzeModule](../../src/frontends/elixir.zig), definition publication precedes the scope check. Revise ADR 016 and withhold the definition and its DEFINES edge when the meaning of the defining macro is unknown.
+- **P1, false call.** After `require :drop_ast`, `:drop_ast.discard(helper())` returned `:ok` without evaluating its argument, yet MCP reported a CALLS fact to `helper`. In `handleCall`, atom receivers unconditionally permit argument traversal. Preserve the unresolved outer call and skip arguments when a remote macro can consume them as syntax.
+- **P2, missing call.** In `cond do helper() -> :ok end`, Elixir evaluates the predicate but MCP returned no outgoing call. In `walkCodeRoot`, distinguish a cond clause's condition from a case or fn pattern. Verify the helper edge and retain the negative pattern cases.
+- **P2, allocation failure.** In `collectModuleForm`, if appending to `runs` fails after allocating the first clause, the list owning that allocation has not been transferred and goes out of scope. Confirmed by ownership inspection; no allocation failure was injected. Add error-path cleanup before transfer and exercise the failing allocation with a leak-checking allocator.
