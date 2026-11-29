@@ -1,9 +1,9 @@
 ---
 title: "Minimal Elixir frontend progress"
 doc_type: "progress_log"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
 updated: "2026-11-28"
 ---
 
@@ -15,8 +15,10 @@ implementing [ADR 016](../adr/016_add_minimal_elixir_frontend.md).
 
 ## Current Status
 
-Operator accepted ADR 016 on 2026-11-28 and authorized execution of Plan 019.
-Stages 1-3 are complete; Stage 4 is next.
+Plan 019 is complete. Stages 1-4 are implemented and verified; the closure lane
+and `zig build preview-gate` pass. Residual risks are recorded below and the
+deferred coverage in
+[Follow-up 023](../followups/023_elixir_cross_unit_and_macro_surface.md).
 
 ## Stage Log
 
@@ -25,7 +27,7 @@ Stages 1-3 are complete; Stage 4 is next.
 | Stage 1: Grammar and Elixir definitions | Completed | `tree-sitter-elixir` v0.3.5 (`e2d9e6e0e76b0c436fa48a0b8c32a031d0cbdf49`, ABI 14) pinned and compiled with its external scanner; `.ex`/`.exs` units record modules, clause runs with `name/arity`, `DEFINES`, `elixir.*` labels, split/conflicting diagnostics, and uncovered-form diagnostics. Clause bodies report not analyzed for calls yet. |
 | Stage 2: Local call facts | Completed | Per-module `Kernel`-meaning and `import`/`require` scope analysis, explicit-stack code-position walk, special forms by name and arity, Elixir 1.19.5 `Kernel` tables, arity counting, innermost-module resolution, and designator shapes implemented and tested against every ADR 016 positive and negative check. |
 | Stage 3: Scan policy for Mix projects | Completed | `deps` and `_build` added to `default_excluded_directories`; pinned source-state identity vectors recomputed and committed; discovery test added. |
-| Stage 4: End-to-end proof, documentation, closure | Pending | — |
+| Stage 4: End-to-end proof, documentation, closure | Completed | Index-level Elixir test in `tests/vertical_slice_test.zig` and manual `semidx-mcp` run over a Mix-shaped temporary tree prove the slice end to end; capability matrix, `SPEC.md`, `MEMORY.md`, `RULES.md`, `README.md`, `docs/mcp/local_preview.md`, and Follow-up 023 are aligned. |
 
 ## Plan Readiness Gate
 
@@ -121,3 +123,91 @@ Verification:
 
 New test: `lib/x.ex` and `mix.exs` are Elixir units; `lib/x.heex` is not;
 `deps/x/lib/x.ex` and `_build/dev/lib/x.ex` are skipped without diagnostics.
+
+Commit: `0f14695`.
+
+## Stage 4: End-To-End Proof, Documentation, Closure
+
+Changed: `tests/vertical_slice_test.zig` (index-level Elixir test),
+`docs/spec/capability_matrix.md`, `SPEC.md`, `MEMORY.md`, `RULES.md` (language
+list, 171 lines), `README.md` (language list), `docs/mcp/local_preview.md`,
+`docs/followups/023_elixir_cross_unit_and_macro_surface.md`,
+`docs/followups/README.md`, `docs/plans/019_minimal_elixir_frontend.md`
+(completed), and this progress log.
+
+Index-level test (`tests/vertical_slice_test.zig`): three Elixir units
+(`lib/demo.ex`, `lib/demo_other.ex` redefining `Demo`, `lib/helper.ex`) plus
+excluded `deps/plug/lib/plug.ex` and `_build/dev/lib/demo.ex`; scan adds 3
+units; `Demo.run/1 -> Demo.local/1` is a fact; `other_unit/1` (defined in
+another unit with the same module name) and `Demo.Helper.compute/1` stay
+unresolved with zero approximate claims; editing `lib/helper.ex` is 1 frontend
+invocation with identities preserved; breaking syntax yields `analysis_failed`
+and marks prior definitions stale.
+
+Manual MCP run (`zig-out/bin/semidx-mcp --root <tmp>`, legacy initialized
+shape) over `lib/demo.ex`, `lib/helper.ex`, `test/demo_test.exs` (with
+`use ExUnit.Case`), `config/config.exs` (no module), and
+`deps/plug/lib/plug.ex`:
+
+- `semidx_sync`: `units.total = 4`, `by_language.elixir = 4`,
+  `unsupported_construct = 4`, `confirmed_absence = 1`; `deps/` is excluded.
+- `semidx_outline`: lists `config/` (1 unit, `confirmed_absence: 1`), `lib/`
+  (2 units, 2 top-level / 3 nested definitions), and `test/` (1 unit, 1
+  top-level / 1 nested definition, 2 `unsupported_construct`).
+- `semidx_repo_map {"language": "elixir"}`: lists all 4 units with `Demo`,
+  `Demo.Helper`, and `DemoTest` (`role: "defmodule"`), and empty definitions for
+  `config/config.exs`.
+- `semidx_references {"name": "local", "language": "elixir", "direction": "both"}`:
+  target `local` (`lib/demo.ex:6`, `container_path: ["Demo"]`), incoming `fact`
+  `CALLS` from `run` (`lib/demo.ex:3`). No error.
+
+Closure verification:
+
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6 steps,
+  111/112 passed, 1 skipped.
+- `zig build test --summary all`: 22/22 steps, 364/366 passed, 2 skipped.
+- `zig build test-mcp --summary all`: 11/11 steps, 85/86 passed, 1 skipped.
+- `zig build preview-gate`: success across all 3 profiles (`repository-copy`,
+  `fixture`, `sync-trust`), each reporting `parsers_available: 5 languages`.
+- `wc -l RULES.md`: 171 lines (within 200-line budget).
+- `./scripts/check-readme-stewardship.sh --all`: clean.
+- `./scripts/check-plan-status.sh`: no drift.
+
+## Drift Control
+
+Checked against `ARCHITECTURE_CONSTITUTION.md` (§3, §4, §6 unchanged; no edit),
+ADR 003 (proven by same-module-name cross-unit test), ADR 010 (structured
+designators with qualifier only on alias remotes), `CORE.md` (`module` and
+`IMPORTS` stay blocked; `defmodule` is a `definition` role), `CONFORMANCE.md`
+(unchanged), and `GLOSSARY.md` (no new durable term; "clause run" is owned by
+ADR 016). Aligned: capability matrix, `SPEC.md`, `MEMORY.md`, `RULES.md`,
+`README.md`, `docs/mcp/local_preview.md`, `docs/followups/README.md`, and
+Follow-up 023. No document claims Elixir support beyond ADR 016.
+
+## Review
+
+Self-review findings and disposition:
+
+- **Hardcoded `[3]` language array size in `src/designator_shape.zig` (fixed in
+  Stage 1).** Sizing by `std.enums.values(model.Language).len` prevents
+  out-of-bounds indexing when inspecting Python or Elixir roots.
+- **`def unquote(name) do ... end` parsed as `call` with target identifier
+  `unquote` (fixed in Stage 1).** Explicitly rejected as an unsupported head so
+  it never registers as a function named `unquote/1`.
+- **In-clause `import`/`require` directives (handled in Stage 2).** Pre-scanned
+  per clause before walking calls so a local `require Logger` still disables
+  rule 5 on alias remotes in that clause.
+- **Reflection boundary (accepted, documented).** Compile-time `Module` / `Code`
+  reflection is outside static single-unit reading; stated in ADR 016 and the
+  capability matrix.
+
+## Residual Risk
+
+- Modules with `use` (`GenServer`, `Supervisor`, `ExUnit.Case`, Phoenix) record
+  definitions without call analysis; tracked in Follow-up 023.
+- Every `source_state_id` under the default policy changed once (Stage 3).
+- `deps` exclusion by directory name also skips a non-Mix directory named
+  `deps`, documented in ADR 016 and the capability matrix.
+- The `Kernel` function/macro lists are pinned to Elixir 1.19.5 (OTP 28); they
+  govern only rule 4 argument walking, never fact creation.

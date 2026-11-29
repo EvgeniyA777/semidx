@@ -4,7 +4,7 @@ doc_type: "specification"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-10-20"
+updated: "2026-11-28"
 ---
 
 # Preview Capability Matrix
@@ -43,9 +43,9 @@ Producer `source-ingestion`.
 
 | Aspect | Current behavior |
 | --- | --- |
-| Source units | Files under `--root` ending in `.java`, `.clj`, `.cljc`, `.zig`, or `.py`. Python stubs (`.pyi`) are not source units. Other files are not source units and produce no diagnostic. |
+| Source units | Files under `--root` ending in `.java`, `.clj`, `.cljc`, `.zig`, `.py`, `.ex`, or `.exs`. Python stubs (`.pyi`) and Elixir templates (`.eex`, `.heex`, `.leex`) are not source units. Other files are not source units and produce no diagnostic. |
 | Facts | The repository entity, one `file` entity per unit, and `repository CONTAINS file`. |
-| Excluded directories (policy, no diagnostic) | `.git`, `.zig-cache`, `zig-out`, `.cache`, `.cpcache`, `node_modules`, `target`, `.tree-sitter-grammars`, `.jdtls-toolchain`, `.lsp-toolchain`, `.scip-toolchain`, `.scip-java-toolchain`, and the Python environment directories `.venv`, `venv`, `.tox`, `.nox`. Ignore files such as `.gitignore` are not read. |
+| Excluded directories (policy, no diagnostic) | `.git`, `.zig-cache`, `zig-out`, `.cache`, `.cpcache`, `node_modules`, `target`, `.tree-sitter-grammars`, `.jdtls-toolchain`, `.lsp-toolchain`, `.scip-toolchain`, `.scip-java-toolchain`, the Python environment directories `.venv`, `venv`, `.tox`, `.nox`, and Mix's `deps` and `_build`. Ignore files such as `.gitignore` are not read. |
 | Unsupported | Symbolic links are reported and never followed. |
 | Unavailable | A file at or above 4 MiB, a directory deeper than 64 levels, units beyond 20,000, and unreadable files or directories are reported and not ingested. |
 | Identity | A unit's identity is not its path. A path present in two scans is the same unit; a unit that disappeared corresponds to exactly one new unit with identical content and language (a move). A file that moved and changed in one rescan is a removal plus an addition; ambiguous moves are reported, not resolved. |
@@ -116,6 +116,24 @@ claim.
 | Not recorded | Calls in module-level code and class bodies, and in the decorators, default values, and base-class lists of covered definitions, which run at module level; imports and every cross-unit name; inheritance and dispatch. |
 | Identity | No signature in identity: a parameter edit keeps the definition; a rename is identity loss. A method's identity includes its class's name. Two definitions with the same identity (a property getter and setter) correspond in source order. |
 | Known false negatives | Every call to another module (`from x import f; f()` and `x.f()`), every method call through `self` or a value, every call to a decorated function, and everything at module level. **Run-time rebinding boundary:** a fact means the analyzed unit's source binds the name once; another module's `mod.name = ...`, `globals()[...]`, `exec`, or `setattr` on the module can rebind it at run time, and no static reading of one unit observes that. |
+
+## Elixir
+
+Producer `frontend.elixir`. The minimal slice of
+[ADR 016](../adr/016_add_minimal_elixir_frontend.md), not an Elixir support
+claim.
+
+| Aspect | Current behavior |
+| --- | --- |
+| Definitions (facts) | `defmodule` calls with an alias head directly at top level or directly in a covered module's `do` block (role `defmodule`), and consecutive clause runs of `def`/`defp` (role `function`) and `defmacro`/`defmacrop` (role `macro`) with identifier heads directly in a covered module's `do` block (`signature` = `name/arity`, range spanning the first to last clause; only comments and module attributes may sit between clauses). Labels in `elixir`: `elixir.construct`, `elixir.module` (present only where established by the unit's source: `Elixir.`-prefixed aliases absolutely, nested modules under an established parent, and top-level modules with no prior aliasing top-level form), and `elixir.min_arity` when defaults exist. |
+| Relationships (facts) | `file DEFINES defmodule`, `defmodule DEFINES defmodule`, `defmodule DEFINES function\|macro`. In modules whose `Kernel` meaning is established, local calls in established code positions (clause guards, default expressions, bodies, special-form arguments other than `quote`/`alias`/`import`/`require`, `fn`/`&` capture bodies, local function arguments, `Kernel` function and allowlisted macro arguments when not blocked by an open or matching `only:` `import`, and remote calls through an Erlang atom, variable, `__MODULE__`, or unrequired/unimported alias) become `CALLS` facts when the innermost covered module has exactly one non-split clause run covering the call's arity (including `|>`, keyword lists, `do` blocks, and default ranges). No `REFERENCES` are emitted. |
+| Unresolved | Local calls with no covering run in the innermost module (including `Kernel` calls such as `is_nil/1`, imported calls, and `defdelegate`), calls to a split/conflicting run or overlapping default ranges, `super(...)`, remote calls through an alias (qualified by the written alias), remote calls through a variable/atom/`__MODULE__` with parens/args (no qualifier), anonymous calls `f.(x)` and non-identifier callees (empty name). |
+| Unsupported | Forms in a module's `do` block other than covered definitions and nested modules (`use`, `import`, `alias`, `require`, `defstruct`, `defexception`, `defdelegate`, `defguard`, `defoverridable`, non-documentation module attributes, unknown macro calls), split/conflicting clauses, operator and `unquote` heads, top-level forms other than covered `defmodule` (`defprotocol`, `defimpl`, scripts), `quote` bodies inside clauses, and modules whose `Kernel` meaning is withdrawn by `use`, `import Kernel` with options, `@before_compile`, or an unknown module-level call (definitions kept, calls not analyzed, one diagnostic naming the form). `@moduledoc`, `@doc`, and `@typedoc` are skipped without a diagnostic. |
+| Analysis failed | A unit that does not parse cleanly. |
+| Confirmed absence | A unit that parses and declares no covered `defmodule`. |
+| Not recorded | Map field reads `value.name` without parens/args on non-aliases, bracket access `opts[:key]`, sigils, `&foo/1` captures, bare identifiers outside pipe RHS, arguments of macros and unknown/required calls, `alias`/`import`/`require`/`use` expansion, remote and cross-unit resolution, protocols, behaviours, templates (`.eex`/`.heex`/`.leex`), `mix.exs` as a build descriptor, and `.beam` files. |
+| Identity | Functions and macros carry `name/arity` in identity: body edits, clause additions, and `def`/`defp` switches keep identity; arity changes and renames lose it. Module identity is its written alias and enclosing modules' written names. |
+| Known false negatives | Every module with `use` (GenServer, Supervisor, ExUnit cases, Phoenix modules) records definitions without call analysis; every remote/aliased/imported/cross-unit call stays unresolved ([follow-up 023](../followups/023_elixir_cross_unit_and_macro_surface.md)). **Macro-expansion and reflection boundary:** calls inside macro arguments are withheld rather than guessed, and compile-time reflection through `Module` or `Code` APIs (`Module.eval_quoted`, `Code.eval_quoted`, `Module.put_attribute` for `:before_compile`) is outside what static reading of one unit observes. |
 
 ## MCP Output (`semidx-mcp`)
 

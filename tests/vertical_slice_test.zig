@@ -6042,3 +6042,93 @@ test "a python tree is indexed per unit, edited incrementally, and never resolve
     try testing.expect(broken.findDefinition("app/other.py", "Other") == null);
     try testing.expectEqual(model.Freshness.stale, broken.entityFreshness(broken.entityById(other.id).?));
 }
+
+test "an elixir tree is indexed per unit, edited incrementally, and never resolves across units" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("lib/demo.ex",
+        \\defmodule Demo do
+        \\  def run(x) do
+        \\    local(x)
+        \\    other_unit(x)
+        \\    Demo.Helper.compute(x)
+        \\  end
+        \\
+        \\  defp local(x), do: x
+        \\end
+        \\
+    );
+    // A second unit declaring the same module name `Demo` must never resolve
+    // calls across units (ADR 003, ADR 016).
+    try tree.write("lib/demo_other.ex",
+        \\defmodule Demo do
+        \\  def other_unit(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("lib/helper.ex",
+        \\defmodule Demo.Helper do
+        \\  def compute(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("deps/plug/lib/plug.ex", "defmodule Plug do\n  def call(c), do: c\nend\n");
+    try tree.write("_build/dev/lib/demo.ex", "defmodule Built do\n  def f, do: :ok\nend\n");
+
+    const first = try tree.rescan();
+    try testing.expectEqual(@as(usize, 3), first.added);
+    const baseline = tree.invocations();
+    try testing.expectEqual(@as(usize, 3), baseline);
+
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const run = before.findDefinition("lib/demo.ex", "run").?;
+    const local = before.findDefinition("lib/demo.ex", "local").?;
+    const other_unit = before.findDefinition("lib/demo_other.ex", "other_unit").?;
+    const compute = before.findDefinition("lib/helper.ex", "compute").?;
+    const helper_mod = before.findDefinition("lib/helper.ex", "Demo.Helper").?;
+
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = local.id,
+        .resolution = .fact,
+    }));
+    // Neither the same-named module in another unit nor the remote module
+    // resolves across units.
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = other_unit.id }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = compute.id }));
+    var other_calls = before.relationships(.{ .kind = .calls, .source = run.id, .designator = "other_unit" });
+    try testing.expect(!other_calls.next().?.resolution.isFact());
+    var remote_calls = before.relationships(.{ .kind = .calls, .source = run.id, .designator = "compute" });
+    const remote = remote_calls.next().?;
+    try testing.expect(!remote.resolution.isFact());
+    try testing.expectEqualStrings("Demo.Helper", remote.claim.relationship.target.designator.qualifier.?);
+    try testing.expectEqual(@as(usize, 0), before.countApproximateAssertions());
+
+    // One edited unit is one frontend invocation, with identities preserved.
+    try tree.write("lib/helper.ex",
+        \\defmodule Demo.Helper do
+        \\  def compute(x), do: x + 1
+        \\end
+        \\
+    );
+    const second = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), second.changed);
+    try testing.expectEqual(@as(usize, 2), second.unchanged);
+    try testing.expectEqual(baseline + 1, tree.invocations());
+
+    var after = try tree.index.publish();
+    defer after.deinit();
+    try testing.expectEqual(compute.id, after.findDefinition("lib/helper.ex", "compute").?.id);
+    try testing.expectEqual(run.id, after.findDefinition("lib/demo.ex", "run").?.id);
+
+    // A broken parse leaves previous claims stale rather than withdrawn.
+    try tree.write("lib/helper.ex", "defmodule Demo.Helper do\n  def compute(x\n");
+    _ = try tree.rescan();
+    var broken = try tree.index.publish();
+    defer broken.deinit();
+    try testing.expectEqual(@as(usize, 1), broken.countDiagnostics(.analysis_failed));
+    try testing.expect(broken.findDefinition("lib/helper.ex", "Demo.Helper") == null);
+    try testing.expectEqual(model.Freshness.stale, broken.entityFreshness(broken.entityById(helper_mod.id).?));
+}

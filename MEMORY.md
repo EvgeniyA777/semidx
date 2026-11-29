@@ -42,12 +42,14 @@ documents that own history, rationale, and evidence.
   not general member lookup, dispatch, package imports, or shared-core imports.
 - [ADR 015](docs/adr/015_add_minimal_python_frontend.md) admits a minimal Python
   frontend (Plan 018) and excludes `.venv`, `venv`, `.tox`, `.nox` from scans.
+- [ADR 016](docs/adr/016_add_minimal_elixir_frontend.md) admits a minimal Elixir
+  frontend (Plan 019) and excludes Mix's `deps` and `_build` from scans.
 
 ## Implementation Reality
 
 - The source tree contains the rebuilt first vertical slice: an in-memory graph
-  over Java, Clojure, Zig, and Python source units under `src/`, `tests/`, and
-  `fixtures/`.
+  over Java, Clojure, Zig, Python, and Elixir source units under `src/`, `tests/`,
+  and `fixtures/`.
 - Main commands: `zig build test-core`, `zig build test`,
   `zig fmt --check build.zig src tests`, `zig build run -- <files>`,
   `zig build mcp -- --root <dir>`, `zig build test-mcp`, `zig build dogfood`,
@@ -71,8 +73,8 @@ documents that own history, rationale, and evidence.
   frontend contract, graph, dependencies, reconcile, and index orchestration.
   `zig build test-core` must pass with `-Dgrammars-dir=/nonexistent`.
 - `src/frontend/tree_sitter.zig` is the only C ABI adapter.
-  `src/frontends/{java,clojure,zig,python}.zig` translate language syntax into shared
-  core assertions plus extension payloads.
+  `src/frontends/{java,clojure,zig,python,elixir}.zig` translate language syntax
+  into shared core assertions plus extension payloads.
 - `src/root.zig` assembles the `Index`; `src/main.zig` is a developer inspection
   command whose output is not a contract.
 - Source-unit identity is not path identity. The source registry preserves a
@@ -142,6 +144,10 @@ documents that own history, rationale, and evidence.
 - Python covers module-level `def`/`class` and their direct methods; a bare call
   is a fact only under ADR 015's four scoping rules, with bindings
   over-approximated ([capability matrix](docs/spec/capability_matrix.md#python)).
+- Elixir covers `defmodule` and consecutive `def`/`defp`/`defmacro`/`defmacrop`
+  clause runs (`name/arity`), plus same-module local calls in established code
+  positions when `Kernel` meaning is established
+  ([capability matrix](docs/spec/capability_matrix.md#elixir)).
 - `Index.applyScan` registers every added unit before analyzing any, and
   `Upkeep` reanalyzes a unit that read a provider analyzed later in the same
   batch; scan renames and `Index.renameUnit` seed dependency propagation. So a
@@ -207,10 +213,12 @@ documents that own history, rationale, and evidence.
 - No published semantic contract version. Current core admissions are
   unversioned implementation guidance only.
 - No admitted shared-core `module` or `IMPORTS`.
-- No complete language support. Java, Clojure, Zig, and Python fixtures prove
-  current slice behavior; they are not a supported-language roster.
+- No complete language support. Java, Clojure, Zig, Python, and Elixir fixtures
+  prove current slice behavior; they are not a supported-language roster.
 - No Python imports, cross-unit names, attribute or `self` calls, decorator
   semantics, or module-level call analysis ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
+- No Elixir `use` expansion, aliases, imports, remote/cross-unit calls,
+  `defdelegate`, protocols, behaviours, or templates ([Follow-up 023](docs/followups/023_elixir_cross_unit_and_macro_surface.md)).
 - No Java on-demand or static import resolution, qualified names, nested classes,
   inherited target selection, classpath symbols, enum/record/annotation targets,
   interface constants, or build descriptors: cross-module visibility a build
@@ -251,29 +259,17 @@ documents that own history, rationale, and evidence.
   `scripts/constitution.freeze.sha256`.
 - Pre-push enforces memory freshness (`scripts/check-memory-freshness.sh`) and
   plan/progress-log status agreement (`scripts/check-plan-status.sh`).
-- External Java measurement has two harnesses, both developer tools no lane
-  depends on: `zig build claim-sample` (`src/claim_sample.zig`), which samples by
-  `sha256(seed + key)` rank and counts any unclassified reason rather than
-  dropping it, and `zig build designator-shape` (`src/designator_shape.zig`),
-  which reports what unresolved designators hold and how `DesignatorAdjacency`
-  buckets them. Tooling is `sh` or Zig ([tooling.md](docs/agent-policy/tooling.md));
-  Plan 012's numbers predate them ([017](docs/followups/017_plan_012_external_evidence_reproducibility.md)).
-  Current external baseline, apache/dubbo at `df9c5e1`: 92,637 facts, 138,222
-  unresolved, 118,471 unresolved calls, and 83.6% of their designators are
-  expression text rather than names
+- External Java measurement has two developer-only harnesses:
+  `zig build claim-sample` (`src/claim_sample.zig`) and `zig build designator-shape`
+  (`src/designator_shape.zig`), written in Zig ([tooling.md](docs/agent-policy/tooling.md);
+  [017](docs/followups/017_plan_012_external_evidence_reproducibility.md)).
+  External baseline on apache/dubbo `df9c5e1`: 92,637 facts, 138,222 unresolved
   ([Plan 013 Stage 0](docs/reports/013_unresolved_mentions_from_the_callee_anchor_progress.md)).
-- A snapshot revision orders one running server's refreshes and identifies no
-  content by itself; it is not evidence that two observations, or two
-  servers, saw the same indexed state.
-  [Follow-up 021](docs/followups/021_snapshot_revision_is_not_a_content_identity.md)
-  is fixed: `snapshot.source_state_id`, published beside `revision` in every
-  normal MCP result, is the value that is comparable across processes
-  (Plan 016).
-- `current` is snapshot-relative analysis state, not evidence that the
-  working copy still has the indexed bytes; `working_copy.status` is that
-  evidence, and every graph-reading tool fails closed rather than answering
-  from a working copy it has not just confirmed matches (ADR 014, Plan 016 —
-  see the tool list above).
+- `snapshot.source_state_id` (Plan 016, closing
+  [021](docs/followups/021_snapshot_revision_is_not_a_content_identity.md)) is
+  comparable across processes; `current` is snapshot-relative while
+  `working_copy.status` reflects the live working copy, and every graph read
+  fails closed on mismatch (ADR 014).
 - Known implementation risks live in progress-log residual-risk sections and
   [docs/followups/README.md](docs/followups/README.md). The load-bearing ones:
   Java coverage, not its boundary, is what limits it — receiver-qualified and
@@ -298,10 +294,9 @@ documents that own history, rationale, and evidence.
   [the adoption strategy](docs/design/002_product_adoption_strategy.md), not
   because it improves semidx's view of itself. Dogfood-only coverage such as
   [006](docs/followups/006_zig_cross_unit_and_member_calls.md) sits behind that.
-- [Plan 018](docs/plans/018_minimal_python_frontend.md) (minimal Python
-  frontend) was run on 2026-10-20 by operator decision, ahead of Plan 017.
-- [Plan 019](docs/plans/019_minimal_elixir_frontend.md) (minimal Elixir, ahead of
-  017) waits for the operator to accept proposed [ADR 016](docs/adr/016_add_minimal_elixir_frontend.md).
+- [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python, 2026-10-20) and
+  [Plan 019](docs/plans/019_minimal_elixir_frontend.md) (Elixir, 2026-11-28)
+  completed ahead of Plan 017 by operator decision.
 - The [roadmap adoption levels](docs/design/001_project_roadmap.md#adoption-levels)
   now prioritize task value, context cost, useful Java relationships, installation,
   and sustained local sessions. Memory screening happens early; measured blockers
