@@ -181,8 +181,11 @@ Each condition removes a known way for the call to leave `T.m`:
 - Condition 4 makes the member applicable by construction. A call with no
   arguments matches no parameters, and a member with no type parameters cannot
   fail inference.
-- Annotations are rejected wholesale, not just `@Deprecated`, because an
-  aliased import (`import kotlin.Deprecated as D`) defeats name matching.
+- Annotations are rejected wholesale, not just `@Deprecated`. Matching
+  annotation names cannot tell which annotation an aliased import
+  (`import kotlin.Deprecated as D`) denotes. How the compiler treats such an
+  alias is not something this slice depends on: kotlinc 2.4.21 did not apply
+  `HIDDEN` through one.
 - Context clauses add receivers or parameters whose precedence this slice does
   not model.
 - `suspend` is excluded until a probe shows that a non-suspending caller still
@@ -346,8 +349,9 @@ two-file same-package programs has been recorded in the progress log. Each
 program prints which declaration ran. The run must show:
 
 - for each positive shape, the bare and the `this.` call select `T.m`. The
-  other file declares a top-level `fun m()`, an extension `fun T.m()`, and an
-  extension `fun Any.m()`. Run it for a `public` and a `private` `class`,
+  other file declares a top-level `fun m()`, an extension `fun Any.m()`, and,
+  for a `public` `T`, an extension `fun T.m()`. A `private` `T` is not visible
+  to the other file. Run it for a `public` and a `private` `class`,
   `interface`, and `object`;
 - with the other file unchanged, each excluded shape selects something other
   than `T.m`, or is a compile error. The shapes are an argument, a type
@@ -357,6 +361,39 @@ program prints which declaration ran. The run must show:
 If a positive shape selects anything but `T.m`, the record is revised before
 acceptance. A probe that shows an excluded shape to be safe is evidence for a
 later widening, not a reason to widen this record.
+
+**Acceptance run, 2026-11-29.** kotlinc-jvm 2.4.21 (JRE 25.0.4.1) ran two-file
+same-package programs
+([progress log](../reports/020_minimal_kotlin_frontend_progress.md)):
+
+- **Positive shapes.** All six positive shapes printed `member|member` for the
+  bare and the `this.` call. The shapes were `public` and `private` `class`,
+  `interface`, and `object`. For each public `T`, kotlinc warned that the
+  extension `fun T.m()` was shadowed by the member.
+- **Excluded shapes, against another file's `fun Any.m(...)` or top-level
+  `fun m(...)`:**
+  - a `private` class's `m(Int)` called with `"x"` and `"y"` printed
+    `ext-any|ext-any`;
+  - a public class's bare `m("y")` printed `toplevel`;
+  - `this.m<String>()` and `m<String>()` printed `ext-any|ext-any`;
+  - a member with `@Deprecated(level = HIDDEN)` printed `ext-any|ext-any`;
+  - `fun <X> m()` called as `m()` failed with "cannot infer type for type
+    parameter";
+  - a `suspend` member called from a non-suspending method failed with "can
+    only be called from a coroutine or another suspend function";
+  - `m()` inside `object : I { ... }` selected `I.m`.
+- **Identity.** `f(x: Int)` and `f(vararg x: Int)` printed
+  `plain|vararg|vararg` for `f(1)`, `f(1, 2)`, and `f()`.
+- **Not in the required list.** Two more shapes stayed on the member:
+  - A `HIDDEN` deprecation written through `import kotlin.Deprecated as D`
+    printed `member|member`, so kotlinc did not apply the hidden level
+    through the alias. Condition 4 rejects any annotation, so this changes
+    nothing here.
+  - A `data class` member printed `member|member`. It stays excluded until a
+    later record widens the rule.
+
+No positive shape selected anything but `T.m`, and every excluded shape behaved
+as required.
 
 ### Planned checks
 
