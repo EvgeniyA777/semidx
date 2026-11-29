@@ -16,14 +16,14 @@ implementing [ADR 016](../adr/016_add_minimal_elixir_frontend.md).
 ## Current Status
 
 Operator accepted ADR 016 on 2026-11-28 and authorized execution of Plan 019.
-Stage 1 is complete; Stage 2 is next.
+Stages 1-2 are complete; Stage 3 is next.
 
 ## Stage Log
 
 | Stage | Status | Outcome |
 | --- | --- | --- |
 | Stage 1: Grammar and Elixir definitions | Completed | `tree-sitter-elixir` v0.3.5 (`e2d9e6e0e76b0c436fa48a0b8c32a031d0cbdf49`, ABI 14) pinned and compiled with its external scanner; `.ex`/`.exs` units record modules, clause runs with `name/arity`, `DEFINES`, `elixir.*` labels, split/conflicting diagnostics, and uncovered-form diagnostics. Clause bodies report not analyzed for calls yet. |
-| Stage 2: Local call facts | Pending | — |
+| Stage 2: Local call facts | Completed | Per-module `Kernel`-meaning and `import`/`require` scope analysis, explicit-stack code-position walk, special forms by name and arity, Elixir 1.19.5 `Kernel` tables, arity counting, innermost-module resolution, and designator shapes implemented and tested against every ADR 016 positive and negative check. |
 | Stage 3: Scan policy for Mix projects | Pending | — |
 | Stage 4: End-to-end proof, documentation, closure | Pending | — |
 
@@ -58,3 +58,39 @@ Verification:
 - `zig build run -- <tmp>/demo.ex`: reported `Demo`, `greet`, `helper` and the
   "2 function and macro bodies were not analyzed for calls" diagnostic; also
   compiled `semidx-designator-shape` and `semidx-claim-sample`.
+
+Commit: `c41fe61`.
+
+## Stage 2: Local Call Facts
+
+Changed: `src/frontends/elixir.zig` (per-module `Kernel`-meaning, open-import,
+`only:` import, and `require`/`import` scoping; explicit-stack code-position
+walk; special forms by name and arity; Elixir 1.19.5 `Kernel` function and
+allowlisted macro tables; local call resolution and unresolved reasons;
+capabilities now declare `CALLS`), `src/frontends/root.zig` (Stage 2 tests).
+
+The pinned `kernel_functions` table (84 entries, Elixir 1.19.5 / OTP 28) was
+produced with:
+
+```sh
+elixir -e 'Kernel.__info__(:functions) |> Enum.sort() |> Enum.each(fn {f, a} -> IO.puts("#{f}/#{a}") end)'
+```
+
+Verification:
+
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6 steps,
+  110/111 passed, 1 skipped.
+- `zig build test --summary all`: 22/22 steps, 362/364 passed, 2 skipped.
+
+New tests cover every ADR 016 Stage 2 check: negative/positive code-position
+twins (local macro vs local function, unknown callee vs `if`, custom operator
+vs `&&`, alias remote with `require`/`import` vs unrequired alias remote, plus
+atom/variable/`__MODULE__` remotes); untrusted `Kernel` meaning (`use`,
+`import Kernel, except: ...`, `@before_compile`, unknown module-level call,
+and modules nested in them); open `import` vs `only:` `import`; `case/1` vs
+`case/2`; all arity forms (parens, no-parens, keyword list, `do` block, pipe
+into call and bare identifier, `fn`, `&`, guards, defaults, default range);
+all unresolved reasons and designator shapes; nested-module scoping; `quote`,
+special forms, bare identifiers, `state.field`, `opts[:key]`, sigils, and
+`&foo/0` exclusions.

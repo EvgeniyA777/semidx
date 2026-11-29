@@ -2191,3 +2191,393 @@ test "elixir broken parse leaves previous claims stale, and identity tracks edit
     const mod = elixirDefinition(&snapshot, "Renamed", "defmodule", null).?;
     try testing.expectEqual(model.Freshness.stale, snapshot.entityFreshness(mod));
 }
+
+fn elixirDefinitionInContainer(
+    snapshot: *const core.Snapshot,
+    container: []const u8,
+    name: []const u8,
+    role: []const u8,
+    signature: []const u8,
+) ?model.Entity {
+    for (snapshot.entities) |entity| {
+        if (!entity.isLive() or entity.kind != .definition) continue;
+        if (entity.identity.language != .elixir) continue;
+        if (!std.mem.eql(u8, entity.identity.role, role)) continue;
+        const entity_name = entity.identity.name orelse continue;
+        if (!std.mem.eql(u8, entity_name, name)) continue;
+        const got_sig = entity.identity.signature orelse continue;
+        if (!std.mem.eql(u8, got_sig, signature)) continue;
+        if (entity.identity.container_path.len == 0) continue;
+        const last = entity.identity.container_path[entity.identity.container_path.len - 1];
+        if (!std.mem.eql(u8, last, container)) continue;
+        return entity;
+    }
+    return null;
+}
+
+fn countElixirCallFacts(snapshot: *const core.Snapshot, from: model.Entity, to: model.Entity) usize {
+    return snapshot.countRelationships(.{ .kind = .calls, .source = from.id, .target = to.id, .resolution = .fact });
+}
+
+fn elixirUnresolvedCall(snapshot: *const core.Snapshot, from: model.Entity, designator: []const u8) ?model.Assertion {
+    var calls = snapshot.relationships(.{ .kind = .calls, .source = from.id, .designator = designator });
+    while (calls.next()) |call| {
+        if (!call.resolution.isFact()) return call;
+    }
+    return null;
+}
+
+fn expectElixirCallUnresolved(snapshot: *const core.Snapshot, from: model.Entity, designator: []const u8, fragment: []const u8) !void {
+    const call = elixirUnresolvedCall(snapshot, from, designator) orelse {
+        std.debug.print("expected unresolved call `{s}` from `{s}`\n", .{ designator, from.identity.name orelse "?" });
+        return error.TestExpectedCall;
+    };
+    if (std.mem.indexOf(u8, call.resolution.unresolved.explanation, fragment) == null) {
+        std.debug.print("call {s}: unexpected explanation: {s}\n", .{ designator, call.resolution.unresolved.explanation });
+        return error.TestUnexpectedExplanation;
+    }
+}
+
+test "elixir walks arguments only in established code positions (negative and positive twins)" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+
+    // Positive twins + local-macro, unknown-callee, and custom-operator negatives.
+    {
+        var graph = try core.Graph.init(testing.allocator, "fixtures");
+        defer graph.deinit();
+        const outcome = try indexElixir(&analyzer, &graph, "lib/twins.ex",
+            \\defmodule Twins do
+            \\  defp helper, do: 1
+            \\  defp apply_fn(x), do: x
+            \\  defmacro render(ast), do: ast
+            \\
+            \\  def macro_arg, do: render(helper())
+            \\  def fn_arg, do: apply_fn(helper())
+            \\  def unknown_arg, do: unknown(helper())
+            \\  def kernel_if_arg, do: if(helper(), do: :ok)
+            \\  def custom_op_arg, do: 1 ~> helper()
+            \\  def kernel_and_arg, do: true && helper()
+            \\  def unrequired_remote_arg, do: External.run(helper())
+            \\end
+            \\
+        );
+        try testing.expect(outcome.applied);
+
+        var snapshot = try graph.publish();
+        defer snapshot.deinit();
+
+        const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
+        const apply_fn = elixirDefinition(&snapshot, "apply_fn", "function", "apply_fn/1").?;
+        const render = elixirDefinition(&snapshot, "render", "macro", "render/1").?;
+
+        // Calls to `defmacro` and `defp` both resolve; only `defp` walks its args.
+        const macro_arg = elixirDefinition(&snapshot, "macro_arg", "function", "macro_arg/0").?;
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, macro_arg, render));
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, macro_arg, helper));
+        try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{ .kind = .calls, .source = macro_arg.id }));
+
+        const fn_arg = elixirDefinition(&snapshot, "fn_arg", "function", "fn_arg/0").?;
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, fn_arg, apply_fn));
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, fn_arg, helper));
+
+        // Unknown local callee does not walk args; `if` does.
+        const unknown_arg = elixirDefinition(&snapshot, "unknown_arg", "function", "unknown_arg/0").?;
+        try expectElixirCallUnresolved(&snapshot, unknown_arg, "unknown", "no covered clause run");
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, unknown_arg, helper));
+        try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{ .kind = .calls, .source = unknown_arg.id }));
+
+        const kernel_if_arg = elixirDefinition(&snapshot, "kernel_if_arg", "function", "kernel_if_arg/0").?;
+        try expectElixirCallUnresolved(&snapshot, kernel_if_arg, "if", "no covered clause run");
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, kernel_if_arg, helper));
+
+        // Custom operator `~>` does not walk operands; `&&` does.
+        const custom_op_arg = elixirDefinition(&snapshot, "custom_op_arg", "function", "custom_op_arg/0").?;
+        try testing.expectEqual(@as(usize, 0), snapshot.countRelationships(.{ .kind = .calls, .source = custom_op_arg.id }));
+
+        const kernel_and_arg = elixirDefinition(&snapshot, "kernel_and_arg", "function", "kernel_and_arg/0").?;
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, kernel_and_arg, helper));
+
+        // Unrequired remote call through an alias walks its args.
+        const unreq = elixirDefinition(&snapshot, "unrequired_remote_arg", "function", "unrequired_remote_arg/0").?;
+        try expectElixirCallUnresolved(&snapshot, unreq, "run", "remote call through an alias");
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, unreq, helper));
+    }
+
+    // Remote call through an alias with `require` or `import` in scope does NOT walk args,
+    // while Erlang atom, variable, and `__MODULE__` remotes still walk their args.
+    for ([_][]const u8{
+        "  require External\n",
+        "  import Other, only: [z: 0]\n",
+    }) |directive| {
+        var graph = try core.Graph.init(testing.allocator, "fixtures");
+        defer graph.deinit();
+        const source = try std.fmt.allocPrint(testing.allocator,
+            \\defmodule Guarded do
+            \\{s}  defp helper, do: 1
+            \\  def alias_remote, do: External.run(helper())
+            \\  def atom_remote, do: :erlang.run(helper())
+            \\  def var_remote(mod), do: mod.run(helper())
+            \\  def self_remote, do: __MODULE__.run(helper())
+            \\end
+            \\
+        , .{directive});
+        defer testing.allocator.free(source);
+        const outcome = try indexElixir(&analyzer, &graph, "lib/guarded.ex", source);
+        try testing.expect(outcome.applied);
+
+        var snapshot = try graph.publish();
+        defer snapshot.deinit();
+        const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
+        const alias_remote = elixirDefinition(&snapshot, "alias_remote", "function", "alias_remote/0").?;
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, alias_remote, helper));
+        try expectElixirCallUnresolved(&snapshot, alias_remote, "run", "remote call through an alias");
+
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "atom_remote", "function", "atom_remote/0").?, helper));
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "var_remote", "function", "var_remote/1").?, helper));
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "self_remote", "function", "self_remote/0").?, helper));
+    }
+}
+
+test "elixir withdraws call analysis when Kernel meaning is not established and honors import scoping" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+
+    const cases = [_]struct { form: []const u8, expected: []const u8 }{
+        .{ .form = "use GenServer", .expected = "`use`" },
+        .{ .form = "import Kernel, except: [if: 2]", .expected = "`import Kernel`" },
+        .{ .form = "@before_compile Hooks", .expected = "`@before_compile`" },
+        .{ .form = "plug :auth", .expected = "`plug`" },
+    };
+    for (cases) |case| {
+        var graph = try core.Graph.init(testing.allocator, "fixtures");
+        defer graph.deinit();
+        const source = try std.fmt.allocPrint(testing.allocator,
+            \\defmodule Untrusted do
+            \\  {s}
+            \\  def helper, do: :ok
+            \\  def run, do: helper()
+            \\  defmodule Nested do
+            \\    def inner, do: :ok
+            \\    def go, do: inner()
+            \\  end
+            \\end
+            \\
+        , .{case.form});
+        defer testing.allocator.free(source);
+        const outcome = try indexElixir(&analyzer, &graph, "lib/untrusted.ex", source);
+        try testing.expect(outcome.applied);
+
+        var snapshot = try graph.publish();
+        defer snapshot.deinit();
+        try testing.expectEqual(@as(usize, 6), snapshot.countEntities(.{ .kind = .definition }));
+        try testing.expectEqual(@as(usize, 0), snapshot.countRelationships(.{ .kind = .calls }));
+        try testing.expect(hasDiagnostic(&snapshot, case.expected));
+        try testing.expect(hasDiagnostic(&snapshot, "calls in module `Nested` were not analyzed"));
+    }
+
+    // Open import disables rule 4 completely; `only:` import disables rule 4
+    // only for the named functions/arities.
+    {
+        var graph = try core.Graph.init(testing.allocator, "fixtures");
+        defer graph.deinit();
+        _ = try indexElixir(&analyzer, &graph, "lib/open_import.ex",
+            \\defmodule OpenImp do
+            \\  import Helpers
+            \\  def helper, do: 1
+            \\  def run, do: if(helper(), do: :ok)
+            \\end
+            \\
+        );
+        var snapshot = try graph.publish();
+        defer snapshot.deinit();
+        const run = elixirDefinition(&snapshot, "run", "function", "run/0").?;
+        const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, run, helper));
+        try expectElixirCallUnresolved(&snapshot, run, "if", "no covered clause run");
+    }
+
+    {
+        var graph = try core.Graph.init(testing.allocator, "fixtures");
+        defer graph.deinit();
+        _ = try indexElixir(&analyzer, &graph, "lib/only_import.ex",
+            \\defmodule OnlyImp do
+            \\  import Helpers, only: [if: 2]
+            \\  def helper, do: 1
+            \\  def blocked, do: if(helper(), do: :ok)
+            \\  def allowed, do: unless(helper(), do: :ok)
+            \\end
+            \\
+        );
+        var snapshot = try graph.publish();
+        defer snapshot.deinit();
+        const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "blocked", "function", "blocked/0").?, helper));
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "allowed", "function", "allowed/0").?, helper));
+    }
+}
+
+test "elixir resolves every arity form and special form by name and arity" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/arities.ex",
+        \\defmodule Arities do
+        \\  def f(a), do: a
+        \\  def f(a, b), do: {a, b}
+        \\  def inc(x), do: x
+        \\  def guard_fn(x), do: x
+        \\  def default_fn, do: 1
+        \\  def greet(name, greeting \\ "hi"), do: {greeting, name}
+        \\  def case(x), do: x
+        \\  def case(x, y), do: {x, y}
+        \\
+        \\  def caller(x \\ default_fn()) when guard_fn(x) do
+        \\    f(x)
+        \\    f x
+        \\    f(x, k: 1)
+        \\    f x do
+        \\      :ok
+        \\    end
+        \\    x |> f(2)
+        \\    x |> inc
+        \\    _ = fn -> inc(x) end
+        \\    _ = &f(&1, 2)
+        \\    greet("world")
+        \\    case(123)
+        \\    case(x, do: (1 -> inc(x)))
+        \\    with {:ok, v} <- f(x), do: inc(v)
+        \\    for y <- [1], do: inc(y)
+        \\  end
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    const caller = elixirDefinition(&snapshot, "caller", "function", "caller/1").?;
+    const f1 = elixirDefinition(&snapshot, "f", "function", "f/1").?;
+    const f2 = elixirDefinition(&snapshot, "f", "function", "f/2").?;
+    const inc = elixirDefinition(&snapshot, "inc", "function", "inc/1").?;
+    const guard_fn = elixirDefinition(&snapshot, "guard_fn", "function", "guard_fn/1").?;
+    const default_fn = elixirDefinition(&snapshot, "default_fn", "function", "default_fn/0").?;
+    const greet = elixirDefinition(&snapshot, "greet", "function", "greet/2").?;
+    const case1 = elixirDefinition(&snapshot, "case", "function", "case/1").?;
+    const case2 = elixirDefinition(&snapshot, "case", "function", "case/2").?;
+
+    // f(x), f x, and `with` generator f(x) => 3 calls to f/1.
+    try testing.expectEqual(@as(usize, 3), countElixirCallFacts(&snapshot, caller, f1));
+    // f(x, k: 1), f x do :ok end, x |> f(2), &f(&1, 2) => 4 calls to f/2.
+    try testing.expectEqual(@as(usize, 4), countElixirCallFacts(&snapshot, caller, f2));
+    // x |> inc, fn -> inc(x), case branch inc(x), with do inc(v), for do inc(y) => 5 calls to inc/1.
+    try testing.expectEqual(@as(usize, 5), countElixirCallFacts(&snapshot, caller, inc));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, caller, guard_fn));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, caller, default_fn));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, caller, greet));
+    // `case(123)` resolves to `case/1`, while `case(x, do: ...)` is the special form.
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, caller, case1));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, caller, case2));
+    // None of `case/2`, `with`, or `for` were recorded as unresolved calls.
+    try testing.expectEqual(@as(usize, 0), snapshot.countUnresolvedAssertions());
+}
+
+test "elixir records unresolved reasons, designators, nested scoping, and non-call exclusions" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/unresolved.ex",
+        \\defmodule Outer do
+        \\  def outer_only, do: :ok
+        \\  def same, do: :outer
+        \\  def split(1), do: :a
+        \\  def overlap(a, b \\ 1), do: {a, b}
+        \\  def overlap(a), do: a
+        \\  def split(2), do: :b
+        \\
+        \\  def exercise(state, mod, f, opts) do
+        \\    _ = is_nil(state)
+        \\    _ = split(1)
+        \\    _ = overlap(1)
+        \\    _ = super(1)
+        \\    _ = Mod.fun(1)
+        \\    _ = Mod.bare
+        \\    _ = mod.dyn()
+        \\    _ = :erlang.term_to_binary(state)
+        \\    _ = __MODULE__.self_call()
+        \\    _ = f.(state)
+        \\    _ = Mod."quoted"()
+        \\    _ = state.field
+        \\    _ = opts[:key]
+        \\    _ = ~c"abc"
+        \\    _ = &outer_only/0
+        \\    _ = outer_only
+        \\    _ = quote do outer_only() end
+        \\  end
+        \\
+        \\  defmodule Inner do
+        \\    def same, do: :inner
+        \\    def call_both do
+        \\      same()
+        \\      outer_only()
+        \\    end
+        \\  end
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    const exercise = elixirDefinitionInContainer(&snapshot, "Outer", "exercise", "function", "exercise/4").?;
+    try expectElixirCallUnresolved(&snapshot, exercise, "is_nil", "no covered clause run");
+    try expectElixirCallUnresolved(&snapshot, exercise, "split", "split or conflicting");
+    try expectElixirCallUnresolved(&snapshot, exercise, "overlap", "more than one clause run");
+    try expectElixirCallUnresolved(&snapshot, exercise, "super", "special form `super`");
+
+    const mod_fun = elixirUnresolvedCall(&snapshot, exercise, "fun").?;
+    try testing.expectEqualStrings("Mod", mod_fun.claim.relationship.target.designator.qualifier.?);
+    const mod_bare = elixirUnresolvedCall(&snapshot, exercise, "bare").?;
+    try testing.expectEqualStrings("Mod", mod_bare.claim.relationship.target.designator.qualifier.?);
+
+    for ([_][]const u8{ "dyn", "term_to_binary", "self_call" }) |name| {
+        const call = elixirUnresolvedCall(&snapshot, exercise, name).?;
+        try testing.expect(call.claim.relationship.target.designator.qualifier == null);
+    }
+
+    // Anonymous `f.(state)` and non-identifier `Mod."quoted"()` record empty designator names.
+    var empty_name_calls: usize = 0;
+    var all_ex_calls = snapshot.relationships(.{ .kind = .calls, .source = exercise.id });
+    while (all_ex_calls.next()) |call| {
+        switch (call.claim.relationship.target) {
+            .designator => |d| if (d.name.len == 0) {
+                empty_name_calls += 1;
+            },
+            .entity => {},
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), empty_name_calls);
+
+    // Non-calls (`state.field`, `opts[:key]`, `~c"abc"`, `&outer_only/0`, bare
+    // `outer_only`, and `quote do outer_only() end`) produced no call or ref.
+    try testing.expect(elixirUnresolvedCall(&snapshot, exercise, "field") == null);
+    const outer_only = elixirDefinitionInContainer(&snapshot, "Outer", "outer_only", "function", "outer_only/0").?;
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, exercise, outer_only));
+    try testing.expectEqual(@as(usize, 0), snapshot.countRelationships(.{ .kind = .references }));
+    try testing.expect(hasDiagnostic(&snapshot, "1 `quote` inside a clause body"));
+
+    // Nested module resolves `same()` to `Inner.same/0` and leaves `outer_only()` unresolved.
+    const inner_same = elixirDefinitionInContainer(&snapshot, "Inner", "same", "function", "same/0").?;
+    const outer_same = elixirDefinitionInContainer(&snapshot, "Outer", "same", "function", "same/0").?;
+    const call_both = elixirDefinitionInContainer(&snapshot, "Inner", "call_both", "function", "call_both/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, call_both, inner_same));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, call_both, outer_same));
+    try expectElixirCallUnresolved(&snapshot, call_both, "outer_only", "no covered clause run");
+    try testing.expectEqual(@as(usize, 0), snapshot.countApproximateAssertions());
+}
