@@ -40,3 +40,12 @@ Two findings remain open and keep Stage 1 blocked before ADR 018 acceptance:
 - **P2, attributes on the enclosing method (Stage 2).** Conditions 2 and 5 forbid `@` attributes on `T` and on the target member `m`, but not on the enclosing caller method. In Swift 6, an `@attached(body)` function-body macro (SE-0415) on the caller method can replace or discard its body AST at compile time without calling `m()`. Forbid `@` attributes on the enclosing method as well.
 
 Stage 1 has not started. Revise ADR 018 and Plan 021 for the two findings above, pass the Plan Readiness Gate, and obtain operator acceptance of ADR 018 before starting Stage 1 (sequenced after Plan 020).
+
+## Second review revision, 2026-11-29
+
+ADR 018 and Plan 021 were revised for both open findings of the second review.
+
+- **P1, same-file `typealias` plus `extension`: addressed.** Condition 2 now withdraws facts in `T` in two cases: when the unit contains an `extension` naming `T`, and when the unit declares any `typealias` together with any `extension`. Alias chains are not resolved. A rerun with swiftc 6.4.2 reproduced the finding, printing `alias-ext|alias-ext` for `private typealias B = Box` with `extension B`. ADR 018 records this as Probe H. A top-level freestanding macro expansion also withdraws facts; that exclusion is conservative and unprobed. Plan 021 Stage 2 scans for `typealias` and adds the Probe H negative test.
+- **P2, attributes on the enclosing method: addressed.** Condition 5 now forbids attributes on the caller method as well as on `m`, because an `@attached(body)` macro (SE-0415) can replace the caller's body. No body-macro probe was run. Stage 2 adds an attributed-caller negative test.
+
+ADR 018 also records the review's `extension AnyObject` argument-mismatch probe (Probe I). Stage 1 has not started. Resume after Plan 020 is `completed` or `cancelled`, the Plan Readiness Gate passes, and the operator accepts ADR 018.

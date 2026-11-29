@@ -203,14 +203,15 @@ under ADR 018 conditions 1–6.
 
 Outputs:
 
-- unit-level scan for `extension` targets and `#if` directives;
+- unit-level scan for `extension` targets, any `typealias` (top-level or
+  nested), top-level freestanding macro expansions, and `#if` directives;
 - per-type scan for:
   - the declaration keyword (only `class` and `struct` can yield facts);
   - access level (`private`/`fileprivate`);
   - `inheritance_specifier` and `@` attributes;
   - freestanding macro expansions in the body;
   - member names (properties, enum cases, nested types, methods);
-  - attributes on methods;
+  - attributes on methods, read for both the target and the caller;
 - explicit-stack local-binding collector (`parameter`, `property_declaration`,
   `for_statement`, `if_statement`/`guard_statement` optional bindings,
   `catch_block`, `switch_entry`, nested `function_declaration`). The call
@@ -233,7 +234,9 @@ Outputs:
     - units with `#if` or a same-file `extension` targeting the type;
     - overloaded member base names, including return-type-only and
       static/instance pairs;
-    - attributed target members;
+    - attributed target members and attributed caller methods;
+    - the Probe H shape (`private typealias B = Box` plus `extension B`),
+      and any `extension` in a unit that declares a `typealias`;
     - static/instance context mismatch;
     - local bindings and nested `func`;
     - arbitrary receiver calls (`obj.m()` -> `name = "m"`,
@@ -299,6 +302,8 @@ DoD: `zig fmt --check build.zig src tests`, `zig build test-core
 | Non-private type extended in another file yields false fact | `internal`/`public` type negative test + two-file index test in Stage 4 |
 | Top-level call overloaded in another file yields false fact | top-level call negative test (matching `swiftc` Probes 3–4) |
 | Attached macro (`@Observable`) or `#if` alters members | attribute and `#if` negative tests in Stage 2 |
+| `typealias` hides an `extension` of `T` | Probe H negative test in Stage 2 |
+| Body macro on the caller replaces the call | attributed-caller negative test in Stage 2 |
 | `static` vs instance call mismatch | static/instance context mismatch test in Stage 2 |
 | External scanner not linked | nested block comments and multiline strings parse test in `tree_sitter.zig` |
 | Core gains parser dependency | `zig build test-core -Dgrammars-dir=/nonexistent` |

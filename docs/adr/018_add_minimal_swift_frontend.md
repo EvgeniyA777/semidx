@@ -168,8 +168,13 @@ method `m` **only when all of the following hold**:
    (`inheritance_specifier` absent), carries no attributes (`@` attached macros,
    `@dynamicMemberLookup`, `@dynamicCallable`, `@resultBuilder`), and its body
    contains no freestanding macro expansion (`#name(...)`), which could add
-   members. The unit contains no `extension` targeting `T` and no `#if`
-   conditional compilation directive.
+   members. The unit contains no `extension` naming `T` and no `#if`
+   conditional compilation directive. If the unit declares any `typealias`, at
+   top level or nested, the unit contains no `extension` at all. An
+   `extension B` of a `typealias B = T` extends `T` itself (Probe H), and
+   this slice does not resolve alias chains. The unit contains no top-level
+   freestanding macro expansion either. That exclusion is conservative and
+   unprobed.
 3. The enclosing method and target method share the same instance vs type
    context (both instance methods, or both `static`/`class` methods).
 4. The callee is either:
@@ -178,8 +183,11 @@ method `m` **only when all of the following hold**:
 5. `T` declares **exactly one** covered method with base name `m` (no overloads
    of `m` in `T`, ruling out parameter-type, label, and return-type overload
    ambiguity inside `T`), and `T` declares no property, enum case, subscript,
-   nested type, or uncovered member of name `m`. `m` carries no attribute
-   (`@available`, `@objc`, `@_disfavoredOverload`, ...). This last exclusion is
+   nested type, or uncovered member of name `m` (including callables dropped
+   for a signature collision). Neither `m` nor the enclosing caller method
+   carries an attribute (`@available`, `@objc`, `@_disfavoredOverload`, ...).
+   On the caller, an `@attached(body)` function-body macro (SE-0415) can
+   replace the body that contains the call. On `m`, the exclusion is
    conservative and unprobed.
 6. The call does not sit inside a closure (`lambda_literal`). For a bare call
    `m(...)`, no local binding anywhere in the enclosing method is named `m`.
@@ -209,8 +217,11 @@ specific explanation:
 - a bare call inside a top-level `func` (another file in the same module may
   declare or overload the function without `import`);
 - a call inside a type with inheritance/conformances, attributes, a
-  freestanding macro expansion in its body, `#if`, or a same-file `extension`;
-- an overloaded member base name in `T`, an attributed target member,
+  freestanding macro expansion in its body, `#if`, a same-file `extension`
+  naming it, or any same-file `extension` when the unit declares a
+  `typealias`;
+- an overloaded member base name in `T`, an attributed target member or caller
+  method,
   static/instance context mismatch, or locally shadowed bare name;
 - a member call `receiver.m(...)` (other than covered `self.m`/`Self.m`),
   recorded with `name = "m"` and `qualifier = null` because nothing in one unit
@@ -377,6 +388,23 @@ Checked on 2026-11-28 against:
      typechecked. Both pairs collided under the first proposal's signature, so
      the signature now carries return type and `static`.
 
+4. Second pre-implementation review, 2026-11-29, same compiler
+   ([progress log](../reports/021_minimal_swift_frontend_progress.md)):
+   - **Probe H:** One file declared
+     `private struct Box { func pick(_ n: Int) -> String; func run() -> String { self.pick("x") + "|" + pick("y") } }`,
+     `private typealias B = Box`, and
+     `extension B { func pick(_ s: String) -> String { "alias-ext" } }`. It
+     compiled and printed `alias-ext|alias-ext`, and a rerun reproduced it.
+     Condition 2 as first written looked only for `extension Box`, so it
+     missed this case.
+   - **Probe I:** A `private class C` calling `self.pick("x")` against
+     another file's `extension AnyObject { func pick(_ s: String) }` failed
+     to typecheck. `extension AnyObject` does not win even when the member's
+     argument does not fit.
+   - The review also noted that condition 5 checked attributes on `m` but not
+     on the caller. An `@attached(body)` macro on the caller can replace its
+     body. Condition 5 now covers the caller. No body-macro probe was run.
+
 ### Planned checks
 
 Plan 021 must add tests proving:
@@ -403,7 +431,11 @@ Plan 021 must add tests proving:
   - types with inheritance or conformances, `@` attributes, or a freestanding
     macro expansion in the body;
   - units with `#if` or a same-file `extension` of the type;
-  - overloaded member base names and attributed target members;
+  - the Probe H shape (`typealias B = Box` plus `extension B`), and any
+    `extension` in a unit that declares a `typealias`;
+  - overloaded member base names, including a callable dropped for a
+    signature collision;
+  - attributed target members and attributed caller methods;
   - static/instance mismatch;
   - local bindings and nested `func`;
   - arbitrary member calls (`receiver.m()` with `qualifier = null`);
