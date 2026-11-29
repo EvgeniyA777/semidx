@@ -199,10 +199,10 @@ fn scanWith(
 /// computed values disagree with each other — fails a test, per the plan's
 /// requirement to commit fixed vectors rather than only prove internal
 /// equality/inequality.
-/// Recomputed when Plan 018 added the Python environment directories to the
-/// default exclusion policy, which the encoding hashes.
-const pinned_empty_vector = "318122460fa3da1c52fb527ee497f41a548deaebeb461f03b3dc40fa36171c16";
-const pinned_one_unit_vector = "f28698e9d2db5a312c2ee0417e8c07547299f492d5fa3c70be3d0aba30fb52f8";
+/// Recomputed when Plan 019 added the Mix directories (`deps`, `_build`) to
+/// the default exclusion policy, which the encoding hashes.
+const pinned_empty_vector = "0964545a75285a8cd779614d4626da06d9b1eef1f6a52e3457ea5076f775cd15";
+const pinned_one_unit_vector = "a3813326d9bc68d088ebc0de7417f77fa566b56215666e79334b9fdb398c38a6";
 
 test "the encoding matches its pinned fixed vectors" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

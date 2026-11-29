@@ -378,6 +378,26 @@ test "a scan finds python units and skips virtual environments" {
     try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
 }
 
+test "a scan finds elixir units and skips Mix deps and _build directories" {
+    var tree = Tree.init();
+    defer tree.deinit();
+
+    try tree.file("lib/x.ex", "defmodule X do\n  def f, do: :ok\nend\n");
+    try tree.file("mix.exs", "defmodule X.MixProject do\nend\n");
+    try tree.file("lib/x.heex", "<p>template</p>\n");
+    try tree.file("deps/x/lib/x.ex", "defmodule Dep do\nend\n");
+    try tree.file("_build/dev/lib/x.ex", "defmodule Built do\nend\n");
+
+    var found = try tree.scan(.{});
+    defer found.deinit();
+
+    try testing.expectEqual(@as(usize, 2), found.units.len);
+    try testing.expectEqualStrings("lib/x.ex", found.units[0].path);
+    try testing.expectEqualStrings("mix.exs", found.units[1].path);
+    for (found.units) |unit| try testing.expectEqual(model.Language.elixir, unit.language);
+    try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
+}
+
 test "a scan of the same tree twice is identical" {
     var tree = Tree.init();
     defer tree.deinit();

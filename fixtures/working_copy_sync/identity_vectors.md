@@ -47,6 +47,12 @@ Stage 3). Cases 1 and 2 are "default policy", and the policy is hashed, so both
 pinned values in `identity.zig` were recomputed from the implementation and
 recommitted with that change. The encoding itself did not change.
 
+**Plan 019 update:** the default exclusion policy gained Mix's `deps` and
+`_build` directories ([Plan 019](../../docs/plans/019_minimal_elixir_frontend.md)
+Stage 3). Both pinned values in `identity.zig` were recomputed from the
+implementation and recommitted with that change. The encoding itself did not
+change.
+
 Every case names: the discovery budgets and exclusion policy in force, the
 scanned units (path, language, content), and the scan diagnostics (kind, path,
 message), in the order Stage 1's `SourceScan` will hold them before

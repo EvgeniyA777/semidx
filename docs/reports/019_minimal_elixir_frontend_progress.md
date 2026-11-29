@@ -16,7 +16,7 @@ implementing [ADR 016](../adr/016_add_minimal_elixir_frontend.md).
 ## Current Status
 
 Operator accepted ADR 016 on 2026-11-28 and authorized execution of Plan 019.
-Stages 1-2 are complete; Stage 3 is next.
+Stages 1-3 are complete; Stage 4 is next.
 
 ## Stage Log
 
@@ -24,7 +24,7 @@ Stages 1-2 are complete; Stage 3 is next.
 | --- | --- | --- |
 | Stage 1: Grammar and Elixir definitions | Completed | `tree-sitter-elixir` v0.3.5 (`e2d9e6e0e76b0c436fa48a0b8c32a031d0cbdf49`, ABI 14) pinned and compiled with its external scanner; `.ex`/`.exs` units record modules, clause runs with `name/arity`, `DEFINES`, `elixir.*` labels, split/conflicting diagnostics, and uncovered-form diagnostics. Clause bodies report not analyzed for calls yet. |
 | Stage 2: Local call facts | Completed | Per-module `Kernel`-meaning and `import`/`require` scope analysis, explicit-stack code-position walk, special forms by name and arity, Elixir 1.19.5 `Kernel` tables, arity counting, innermost-module resolution, and designator shapes implemented and tested against every ADR 016 positive and negative check. |
-| Stage 3: Scan policy for Mix projects | Pending | — |
+| Stage 3: Scan policy for Mix projects | Completed | `deps` and `_build` added to `default_excluded_directories`; pinned source-state identity vectors recomputed and committed; discovery test added. |
 | Stage 4: End-to-end proof, documentation, closure | Pending | — |
 
 ## Plan Readiness Gate
@@ -94,3 +94,30 @@ into call and bare identifier, `fn`, `&`, guards, defaults, default range);
 all unresolved reasons and designator shapes; nested-module scoping; `quote`,
 special forms, bare identifiers, `state.field`, `opts[:key]`, sigils, and
 `&foo/0` exclusions.
+
+Commit: `0a5a52b`.
+
+## Stage 3: Scan Policy For Mix Projects
+
+Changed: `src/source/scan.zig` (`deps`, `_build`), `src/source/discovery.zig`
+(Mix discovery test), `src/source/identity.zig` (recomputed pinned vectors),
+`fixtures/working_copy_sync/identity_vectors.md` (Plan 019 update note).
+
+Pinned vectors, recomputed from the implementation after adding `deps` and
+`_build` to `default_excluded_directories`:
+
+| Case | Before | After |
+| --- | --- | --- |
+| Empty, default policy | `31812246...36171c16` | `0964545a...f775cd15` |
+| One unit, default policy | `f28698e9...30fb52f8` | `a3813326...398c38a6` |
+
+Verification:
+
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6 steps,
+  111/112 passed, 1 skipped.
+- `zig build test --summary all`: 22/22 steps, 363/365 passed, 2 skipped.
+- `zig build test-mcp --summary all`: 11/11 steps, 85/86 passed, 1 skipped.
+
+New test: `lib/x.ex` and `mix.exs` are Elixir units; `lib/x.heex` is not;
+`deps/x/lib/x.ex` and `_build/dev/lib/x.ex` are skipped without diagnostics.

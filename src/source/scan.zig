@@ -76,6 +76,10 @@ pub const default_excluded_directories = [_][]const u8{
     "venv",
     ".tox",
     ".nox",
+    // Mix projects put fetched dependencies in `deps` and compilation outputs
+    // in `_build`.
+    "deps",
+    "_build",
 };
 
 pub const Options = struct {
