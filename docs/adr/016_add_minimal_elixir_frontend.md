@@ -158,7 +158,10 @@ evaluated code is established, and descends into nothing else:
 5. the arguments of a remote call through a variable or `__MODULE__`, and
    of a remote call through a literal atom or alias when no `require` and no
    `import` is in scope: a remote macro call needs one of them, and without it
-   Elixir compiles the call as a function call.
+   Elixir compiles the call as a function call. `Kernel` is the exception: it
+   is always required, so `Kernel.use(...)` expands with no `require` in scope.
+   A remote call through a module that may be `Kernel` is handled by the clause
+   rule below, unless it calls a `Kernel` function or an allowlisted macro.
 
 The arguments of every other call are not walked: a call to a local macro, to
 a name the module does not define and `Kernel` does not provide, to an operator
@@ -215,7 +218,13 @@ add such directives:
   allowlisted macro, and not a covered `def` or `defp` run for its arity. Such
   a callee can only be an imported macro;
 - a remote call through an alias or atom while a `require` or `import` is in
-  scope.
+  scope;
+- a remote call through a module that may be `Kernel` to anything other than a
+  `Kernel` function or allowlisted macro, whether or not anything is required.
+  That module may be `Kernel` or `Elixir.Kernel`, an alias bound to `Kernel`,
+  or a quoted atom such as `:"Elixir.Kernel"`. An `alias ..., as:` or
+  `require ..., as:` inside the clause is not tracked by name, so with one
+  present this covers every alias-qualified call.
 
 Rules 1–3 still apply in that clause.
 
@@ -470,6 +479,16 @@ The two clarifications above close these gaps. A follow-up probe confirmed the
 chained form (`require Elixir.Kernel, as: K` then `alias K, as: J`) and an alias
 inherited by a nested module: both also exported no functions.
 
+A corrective review of these fixes on 2026-11-29 found one more false fact.
+The qualified spelling `Kernel.use(Provider)` inside a function expanded to
+`require DropMacro` with nothing required in scope. `DropMacro.discard(helper())`
+then returned `:dropped` without running `helper/0`, yet the frontend recorded
+`run CALLS helper` as a fact. A follow-up probe showed the same for
+`:"Elixir.Kernel".use(Provider)` and an alias `K.use(Provider)`. In the same
+probe, `Kernel.inspect(helper())` and `Kernel.if(helper(), do: :ok)` evaluated
+`helper/0`, and `Kernel.SpecialForms.require(DropMacro)` raised
+`UndefinedFunctionError`, so a special form cannot be reached remotely.
+
 A read-only estimate over one external Mix project (31 `.ex`/`.exs` files, 22
 modules, no dependencies, edited while it was measured), made by walking the
 Elixir AST:
@@ -522,11 +541,16 @@ Plan 019 must add tests proving:
 - `import` with options through an atom, a direct alias, a chained alias, or an
   alias inherited from an enclosing module withholds later declarations, while
   an alias of another module does not;
-- a clause that calls `use`, a local macro, an imported-only callee, or a
-  remote macro candidate under `require` records no call inside `Kernel`
-  arguments or remote arguments, while a sibling clause without such a call,
-  and a clause calling a local function, a variable remote, or a piped local
-  function, keeps them;
+- a clause that calls any of these records no call inside `Kernel` arguments
+  or remote arguments:
+  - `use`, a local macro, or an imported-only callee;
+  - a remote macro candidate under `require`;
+  - `Kernel.use`, `:"Elixir.Kernel".use`, `K.use` through a `Kernel` alias, or
+    an alias bound inside the clause.
+
+  A sibling clause without such a call keeps them, and so does a clause
+  calling a local function, a variable remote, a piped local function, or a
+  qualified `Kernel` function or allowlisted macro;
 - `case(123)` with a local `case/1` is a fact, and `case(x, do: ...)` with a
   local `case/2` is not recorded;
 - bitstring modifiers (`size(8)`, `unit(1)`) never become calls to a local

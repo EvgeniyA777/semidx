@@ -1022,6 +1022,10 @@ fn collectInClauseDirectives(
     try stack.append(gpa, .{ .node = root });
 
     var may_add_directives = false;
+    // An alias-qualified remote call that is not a known `Kernel` function or
+    // allowlisted macro: it may be `Kernel.use` if an in-clause `as:` binding
+    // (not tracked by name) renamed `Kernel`.
+    var alias_remote_beyond_kernel_functions = false;
     while (stack.pop()) |item| {
         const current = item.node;
         if (std.mem.eql(u8, current.kind(), "call")) {
@@ -1029,6 +1033,9 @@ fn collectInClauseDirectives(
                 if (std.mem.eql(u8, target.kind(), "identifier")) {
                     const name = target.text(source);
                     if (std.mem.eql(u8, name, "quote")) continue;
+                    if (std.mem.eql(u8, name, "alias") or std.mem.eql(u8, name, "require")) {
+                        if (hasAsOption(current, source)) scope.unknown_alias_binding = true;
+                    }
                     if (std.mem.eql(u8, name, "require")) {
                         scope.has_require_or_import = true;
                     } else if (std.mem.eql(u8, name, "import")) {
@@ -1042,10 +1049,21 @@ fn collectInClauseDirectives(
                     }
                 } else if (std.mem.eql(u8, target.kind(), "dot")) {
                     if (target.childByFieldName("left")) |left| {
-                        if (target.childByFieldName("right") != null and
-                            (std.mem.eql(u8, left.kind(), "alias") or std.mem.eql(u8, left.kind(), "atom")))
-                        {
-                            scope.remote_macro_candidate = true;
+                        if (target.childByFieldName("right")) |right| {
+                            if (std.mem.eql(u8, left.kind(), "alias") or std.mem.eql(u8, left.kind(), "atom")) {
+                                scope.remote_macro_candidate = true;
+                            }
+                            // `Kernel` is always required, so a qualified
+                            // `Kernel.use(...)` expands with no `require` in
+                            // scope. Only `Kernel` functions and allowlisted
+                            // macros are known not to add directives.
+                            var arity: u32 = if (item.piped) 1 else 0;
+                            if (findChildOfKind(current, "arguments")) |args| arity += countNonCommentChildren(args);
+                            if (findChildOfKind(current, "do_block") != null) arity += 1;
+                            if (!isKernelRule4Target(right.text(source), arity)) {
+                                if (mayQualifyKernel(left, source, scope.*)) may_add_directives = true;
+                                if (std.mem.eql(u8, left.kind(), "alias")) alias_remote_beyond_kernel_functions = true;
+                            }
                         }
                     }
                 }
@@ -1063,11 +1081,31 @@ fn collectInClauseDirectives(
         }
     }
 
+    if (alias_remote_beyond_kernel_functions and scope.unknown_alias_binding) may_add_directives = true;
     if (may_add_directives or (scope.remote_macro_candidate and scope.has_require_or_import)) {
         // Treat the clause as if an open import and a require were in scope.
         scope.open_import = true;
         scope.has_require_or_import = true;
     }
+}
+
+/// Whether an `alias`/`require` call passes an `as:` option.
+fn hasAsOption(call: ts.Node, source: []const u8) bool {
+    const arguments = findChildOfKind(call, "arguments") orelse return false;
+    const options = nthNonCommentChild(arguments, 1) orelse return false;
+    if (!std.mem.eql(u8, options.kind(), "keywords")) return true;
+    return keywordValue(options, source, "as") != null;
+}
+
+/// Whether the receiver of a remote call may be `Kernel`: `Kernel` or
+/// `Elixir.Kernel`, an alias bound to it, any alias when an `as:` binding is
+/// unreadable, or a quoted atom such as `:"Elixir.Kernel"`. Plain atoms
+/// (`:erlang`) and runtime receivers (variables) are not.
+fn mayQualifyKernel(left: ts.Node, source: []const u8, scope: CallScope) bool {
+    const kind = left.kind();
+    if (std.mem.eql(u8, kind, "quoted_atom")) return true;
+    if (!std.mem.eql(u8, kind, "alias")) return false;
+    return scope.unknown_alias_binding or mayDenoteKernel(left, source, scope.kernel_aliases);
 }
 
 /// A local callee whose call cannot expand into lexical directives: a special

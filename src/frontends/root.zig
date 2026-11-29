@@ -2785,6 +2785,7 @@ test "elixir withdraws rules 4 and 5 in a clause whose calls may expand into dir
     // `DropMacro.discard(helper())` discard `helper()` unevaluated.
     const outcome = try indexElixir(&analyzer, &graph, "lib/lexical.ex",
         \\defmodule Lexical do
+        \\  alias Kernel, as: K
         \\  defp helper, do: 1
         \\  defp apply_fn(x), do: x
         \\  defmacrop install, do: nil
@@ -2793,6 +2794,25 @@ test "elixir withdraws rules 4 and 5 in a clause whose calls may expand into dir
         \\    use Provider
         \\    {if(helper(), do: :ok), :drop.discard(helper())}
         \\  end
+        \\  def via_qualified_use do
+        \\    Kernel.use(Provider)
+        \\    DropMacro.discard(helper())
+        \\  end
+        \\  def via_atom_use do
+        \\    :"Elixir.Kernel".use(Provider)
+        \\    DropMacro.discard(helper())
+        \\  end
+        \\  def via_alias_use do
+        \\    K.use(Provider)
+        \\    DropMacro.discard(helper())
+        \\  end
+        \\  def via_clause_alias_use do
+        \\    alias Kernel, as: J
+        \\    J.use(Provider)
+        \\    DropMacro.discard(helper())
+        \\  end
+        \\  def with_kernel_function, do: Kernel.inspect(helper())
+        \\  def with_kernel_if, do: Kernel.if(helper(), do: :ok)
         \\  def via_local_macro do
         \\    install()
         \\    if(helper(), do: :ok)
@@ -2828,7 +2848,14 @@ test "elixir withdraws rules 4 and 5 in a clause whose calls may expand into dir
     defer snapshot.deinit();
     const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
 
-    for ([_][]const u8{ "via_use/0", "via_local_macro/0", "via_unknown_callee/0", "via_remote_macro/0" }) |label| {
+    // Qualified `Kernel.use` needs no `require`: Elixir 1.19.5 dropped
+    // `helper()` for the alias, atom, and alias-bound spellings too.
+    for ([_][]const u8{
+        "via_use/0",            "via_local_macro/0",
+        "via_unknown_callee/0", "via_remote_macro/0",
+        "via_qualified_use/0",  "via_atom_use/0",
+        "via_alias_use/0",      "via_clause_alias_use/0",
+    }) |label| {
         const name = label[0..std.mem.indexOfScalar(u8, label, '/').?];
         const caller = elixirDefinition(&snapshot, name, "function", label).?;
         try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, caller, helper));
@@ -2842,4 +2869,9 @@ test "elixir withdraws rules 4 and 5 in a clause whose calls may expand into dir
     try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, with_var, helper));
     const with_pipe = elixirDefinition(&snapshot, "with_pipe", "function", "with_pipe/1").?;
     try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, with_pipe, helper));
+    // Qualified `Kernel` functions and allowlisted macros still evaluate their arguments.
+    const kernel_fn = elixirDefinition(&snapshot, "with_kernel_function", "function", "with_kernel_function/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, kernel_fn, helper));
+    const kernel_if = elixirDefinition(&snapshot, "with_kernel_if", "function", "with_kernel_if/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, kernel_if, helper));
 }

@@ -324,3 +324,18 @@ returned one incoming factual CALLS edge from `run`. The remote macro check
 in `collectInClauseDirectives` depends on an explicit require/import flag.
 Account for implicitly available Kernel macros in qualified form and add
 the qualified-use regression alongside the existing unqualified-use case.
+
+**Fixed, 2026-11-29.** `collectInClauseDirectives` now withdraws rules 4 and 5 for a clause when the clause contains one of these calls:
+- a remote call whose receiver may be `Kernel`, where the callee is not a `Kernel` function or allowlisted macro. `mayQualifyKernel` covers `Kernel`, `Elixir.Kernel`, a `Kernel` alias from an enclosing scope, and a quoted atom. A `require` or `import` in scope is not needed, because `Kernel` is always required;
+- any alias-qualified call of the same kind when the clause has an `alias ..., as:` or `require ..., as:`. In-clause bindings are not tracked by name.
+
+Elixir 1.19.5 probes:
+- `:"Elixir.Kernel".use(Provider)` and `K.use(Provider)` through a module-level `alias Kernel, as: K` both returned `:dropped`;
+- `Kernel.inspect(helper())` and `Kernel.if(helper(), do: :ok)` evaluated `helper/0`;
+- `Kernel.SpecialForms.require(DropMacro)` raised `UndefinedFunctionError`.
+
+The test `elixir withdraws rules 4 and 5 in a clause whose calls may expand into directives` gains six clauses:
+- `Kernel.use`, the quoted-atom spelling, the alias spelling, and an in-clause `alias Kernel, as: J` with `J.use`, each with no `helper` fact;
+- qualified `Kernel.inspect` and `Kernel.if`, each keeping one `helper` fact.
+
+The extended test failed against `f374d27`'s `elixir.zig` and passes with the fix. Rebuilt on the reviewer's probe root, `semidx-mcp` now returns only the `DEFINES` edge for `helper`. ADR 016 (rule 5's `Kernel` exception, the clause rule, evidence, planned checks) and the capability matrix are aligned. Verification: `zig fmt --check build.zig src tests` is clean, and `zig build test --summary all` passes 370/372 tests with two skipped. `zig build test-mcp --summary all` passes 85/86 with one skipped, and `zig build preview-gate --summary all` exits 0.
