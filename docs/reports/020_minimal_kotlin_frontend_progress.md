@@ -62,3 +62,12 @@ Two findings remain open and keep Stage 1 blocked before ADR 017 acceptance:
 - **P2, collided or uncovered `fun m` in `T` (Stage 2).** When two overloaded `fun m(...)` declarations in `T` collide on normalized signature, neither becomes a covered definition. If `T` also declares a zero-parameter `fun m()`, condition 3 ("declares **exactly one** covered method named `m`") still holds even though `T` declares overloads of `m`. Require no other `function_declaration` (covered or uncovered) named `m` in `T`.
 
 Stage 1 has still not started. Revise ADR 017 and Plan 020 for the two findings above, record the `fun Other.helper()` negative probe, pass the Plan Readiness Gate, and obtain operator acceptance of ADR 017 before starting Stage 1.
+
+## Second review revision, 2026-11-29
+
+ADR 017 and Plan 020 were revised for both open findings of the second review.
+
+- **P1, local extension or context function: addressed.** Condition 1 now excludes every local `function_declaration` body, as it does lambdas and anonymous functions, rather than telling receiver and context shapes apart. A rerun with kotlinc-jvm 2.4.21 reproduced the finding: `o.helper()` printed `OTHER-MEMBER|OTHER-MEMBER` for `fun Other.helper() = this.m() + "|" + m()` inside a method of `T`. A plain local `fun helper()` printed `T|T` and is excluded too. Plan 020 Stage 2 adds both as negative tests.
+- **P2, collided or uncovered `fun m` in `T`: addressed.** Condition 3 now requires exactly one `function_declaration` named `m` in `T`'s body, counting collided, extension, and uncovered declarations. Stage 2 scans every function name in the type body and adds a collided-overload negative test.
+
+Stage 1 has still not started. Resume after the Plan Readiness Gate passes and the operator accepts ADR 017.

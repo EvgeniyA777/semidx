@@ -197,12 +197,15 @@ Outputs:
 
 - unit-level import/wildcard/top-level-name scanning and per-type scanning:
   - members, supertypes, companions, properties, and extensions;
+  - every `function_declaration` name in the type body, covered or not
+    (collided and extension members included), for ADR 017 condition 3;
   - the `data` modifier;
   - per-method parameters, type parameters, annotations, `context(...)`, and
     `suspend`;
 - explicit-stack local-binding collector (`parameter`, `property_declaration`,
   `multi_variable_declaration`, `for_statement`, `catch_block`, `when_subject`,
-  local `function_declaration`) and call walker tracking `in_lambda` state. The
+  local `function_declaration`) and call walker tracking `in_lambda` state.
+  That state is also set inside local `function_declaration` bodies. The
   walker does not enter object expressions or local class/object bodies;
 - zero-argument member rule resolution, structured designators, distinct
   unresolved explanations, and updated `capabilities` declaring `.calls`;
@@ -211,7 +214,8 @@ Outputs:
     non-generic, unannotated member, in `public` and `private` `class`,
     `interface`, and `object` types;
   - unresolved negatives, each with its own reason:
-    - lambdas;
+    - lambdas, and local functions: the two-file `fun Other.helper()` shape
+      that printed `OTHER-MEMBER`, and a plain local `fun helper()`;
     - any value argument, including the `private` arity-match shape
       `this.pick("x")` against `pick(Int)` that refuted Rule A;
     - type arguments (`this.ping<String>()`) and trailing lambdas;
@@ -221,7 +225,8 @@ Outputs:
       `context(...)` clause;
     - top-level calls;
     - types with supertypes, companion objects, or `data`;
-    - overloads;
+    - overloads, including a zero-parameter `m()` beside overloads of `m`
+      that collide on signature or are otherwise uncovered;
     - local bindings and local `fun`;
     - wildcard, explicit, and aliased imports;
     - `this@Outer.m`;
@@ -285,6 +290,8 @@ DoD: `zig fmt --check build.zig src tests`, `zig build test-core
 | `class` vs `interface` vs `enum class` misclassified | keyword-token distinction tests in Stage 1 |
 | Extension function misrecorded as plain function | `fun String.ext()` unsupported-construct test |
 | Lambda receiver shadows enclosing method | `apply { helper() }` negative test in Stage 2 |
+| Local extension function's receiver shadows `T` | two-file `fun Other.helper()` negative test in Stage 2 |
+| Collided overload hides a second `m` from condition 3 | collided-overload negative test in Stage 2 |
 | Cross-file same-package overload/extension produces false fact | argument, type-argument, annotation, and top-level call negative tests, plus two-file same-package index test in Stage 4 |
 | Member inapplicable despite matching arity | `private` `this.pick("x")` negative test; compiler run recorded before ADR acceptance |
 | Object expression receiver shadows enclosing type | object-expression not-walked test in Stage 2 |

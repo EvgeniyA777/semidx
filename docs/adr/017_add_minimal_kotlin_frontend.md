@@ -154,13 +154,19 @@ targeting `T`'s covered method `m` **only when all of the following hold**:
 
 1. The callee is either a bare identifier `m` or `this.m` (explicit `this`
    without a label, not `this@Outer.m`), and the call does not sit inside any
-   `lambda_literal` or anonymous function.
+   `lambda_literal`, anonymous function, or local `function_declaration`. A
+   local extension function (`fun Other.helper()`) makes `Other` the nearest
+   receiver. A local `context(...)` function adds receivers. The rule excludes
+   every local function body rather than tell those cases apart.
 2. `T` declares no supertypes (`delegation_specifiers` absent), no
    `companion_object`, no `inner` or nested class/object, and no property,
    primary-constructor `val`/`var`, or extension method of name `m` inside `T`.
    `T` is not a `data class`: synthesized `copy` and `componentN` members are
    outside this slice and unprobed.
-3. `T` declares **exactly one** covered method named `m` (no overloads in `T`).
+3. `T`'s body declares **exactly one** `function_declaration` named `m`, and
+   it is covered. Callables dropped for a signature collision, extension
+   members, and every other uncovered declaration count. Overloads of `m` in
+   `T` therefore always block the fact, even when only one of them is covered.
 4. `m` declares no value parameters, no type parameters, and no annotations,
    has no `context(...)` clause, and is not `suspend`. The enclosing method has
    no `context(...)` clause.
@@ -206,7 +212,8 @@ specific explanation:
 
 - a bare call in a top-level function (same-package cross-file overloads and
   default `kotlin.*` imports are outside this single-unit slice);
-- a bare or `this.` call inside a `lambda_literal` or anonymous function;
+- a bare or `this.` call inside a `lambda_literal`, anonymous function, or local
+  `function_declaration`;
 - a bare or `this.` call that passes any value argument, type argument, or
   trailing lambda, or whose callee has parameters, type parameters,
   annotations, a context clause, or `suspend`. These calls stay unresolved
@@ -395,6 +402,24 @@ same-package programs
 No positive shape selected anything but `T.m`, and every excluded shape behaved
 as required.
 
+**Second review, 2026-11-29.** A second review with the same compiler found two
+gaps that the shapes above did not cover:
+- **Local extension function.** Inside
+  `class T { fun m() = "T"; fun runExt(o: Other) { fun Other.helper() = this.m() + "|" + m(); ... } }`,
+  with `class Other { fun m() = "OTHER-MEMBER" }` in the other file,
+  `o.helper()` printed `OTHER-MEMBER|OTHER-MEMBER`. A plain local
+  `fun helper() = m() + "|" + this.m()` printed `T|T`. Condition 1 now
+  excludes every local function body, so neither shape yields a fact.
+- **Collided overload.** Two `m(...)` overloads that collide on signature
+  become no definition. A zero-parameter `m()` beside them was then the only
+  covered `m`, and condition 3 as first written admitted it. Condition 3 now
+  counts every `function_declaration` named `m`.
+
+The same review also confirmed two shapes on the member. A non-suspend `T.m()`
+called from a `suspend` caller won against another file's `suspend` top-level
+and extension functions. A `T.m(): Int` used where `String` was expected failed
+to compile instead of selecting an extension.
+
 ### Planned checks
 
 Plan 020 must add tests proving:
@@ -411,7 +436,10 @@ Plan 020 must add tests proving:
 - zero-argument bare and `this.m()` calls to a zero-parameter, non-generic,
   unannotated member become facts in `public` and `private` types;
 - every negative case stays unresolved with its own reason:
-  - calls inside lambdas;
+  - calls inside lambdas and local functions, including the two-file
+    `fun Other.helper()` shape and a plain local `fun helper()`;
+  - a zero-parameter `m()` beside overloads of `m` that are uncovered or
+    collided;
   - calls passing any value argument, type argument, or trailing lambda,
     including the `private` arity-match shape `this.pick("x")` that refuted
     Rule A;
