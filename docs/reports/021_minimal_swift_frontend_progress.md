@@ -72,3 +72,64 @@ no change before Stage 1.
 | Working-copy freshness | Broken parse appears current | Index | Edit then parse failure | Vertical slice test |
 | Source discovery | Interface files or build artifacts appear | Discovery | SwiftPM layout and pinned vectors | Discovery and parser-independent core tests |
 | Preview plumbing | Swift facts fail to surface | Runtime smoke | Swift map and references through stdio | Manual run and preview gate |
+
+## Stage 1: Grammar and definitions
+
+Completed. The product grammar setup installed the pinned
+`0.7.4-with-generated-files` checkout (`82bb3a5`, ABI 14, C-only scanner).
+The adapter test pins every shape the plan names:
+- the `declaration_kind` token for `struct`, `extension`, `enum`, and
+  `actor`;
+- `enum_class_body`, `protocol_body`, and `protocol_function_declaration`;
+- the function identifier as the first `name` field;
+- the `->` return type, `async`, `static` (a `property_modifier`), and the
+  `class` token of `class func`;
+- attributes and visibility in `modifiers`, and `inheritance_specifier`;
+- parameter `external_name` and `name`;
+- `navigation_expression`/`navigation_suffix` calls, a multiline string with
+  interpolation, a nested block comment, and a trailing `lambda_literal`.
+
+Three grammar behaviours shape the frontend:
+
+- **Macros in a type body.** A freestanding macro expansion in a type body
+  (`#member(1)`, `#warning`) is a parse error with this pin. Such a unit yields
+  `analysis_failed` and no definitions. A test pins this.
+- **`#if` in a declaration list.** `#if`, `#else`, and `#endif` parse as flat
+  `directive` siblings, not as a wrapping node. The frontend tracks their depth
+  in each declaration list. A declaration between `#if` and `#endif` is not
+  recorded, and the unit reports `#if conditional compilation` and
+  `declaration inside #if`.
+- **Operator functions.** An operator function (`static func ==`) has a token
+  where its identifier would be, so it is reported as `operator function`.
+
+The Swift frontend records:
+- top-level `class`, `struct`, `enum`, `actor`, `protocol`, and `func`;
+- direct methods and protocol requirements;
+- signatures in the ADR 018 form, for example
+  `static make(_:Int,label:String)->Self` and `run() async->[String:Int]?`;
+- `DEFINES` and the `swift.*` labels.
+
+Each uncovered form gets one diagnostic per unit: import, extension, property,
+init, deinit, subscript, typealias, nested type, enum case, operator, and
+others. Two callables with one signature in one container are both withheld
+with one collision diagnostic. So are two types with one name, because methods
+are contained by type name. A unit with only `Package.swift`-style statements
+yields `confirmed_absence`.
+
+The index test preserves all seven entities across body and internal
+parameter-name edits. These include the `decode()->Int`/`decode()->String` and
+`static n()`/`n()` pairs. Label, parameter-type, return-type, `async`, and
+`static` changes each lose one identity, and a type rename loses all seven. A
+broken parse is not applied and reports `analysis_failed`.
+
+- `zig fmt --check build.zig src tests` passed.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all` passed,
+  111/112 tests with one skip.
+- `zig build test --summary all` passed, 22/22 steps and 380/382 tests with
+  two skips.
+- `zig build run -- <temporary>/Sample.swift` printed the Swift struct, its
+  methods, and the top-level function, with the `import` and Stage 1
+  call-coverage diagnostics.
+
+Builds in this worktree read grammars from the main checkout through
+`SEMIDX_TREE_SITTER_GRAMMARS_DIR`. Stage 2 follows.

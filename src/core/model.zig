@@ -44,6 +44,7 @@ pub const Language = enum {
     python,
     elixir,
     kotlin,
+    swift,
 
     pub fn tag(self: Language) []const u8 {
         return @tagName(self);

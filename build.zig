@@ -19,7 +19,7 @@ const ParserDeps = struct {
 /// Grammar checkouts compiled into the full lane, by directory name under the
 /// grammars directory. Each one is a pinned checkout from
 /// `scripts/setup-tree-sitter-grammars.sh`.
-const grammar_checkouts = [_][]const u8{ "tree-sitter-java", "tree-sitter-clojure", "tree-sitter-zig", "tree-sitter-python", "tree-sitter-elixir", "tree-sitter-kotlin" };
+const grammar_checkouts = [_][]const u8{ "tree-sitter-java", "tree-sitter-clojure", "tree-sitter-zig", "tree-sitter-python", "tree-sitter-elixir", "tree-sitter-kotlin", "tree-sitter-swift" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});

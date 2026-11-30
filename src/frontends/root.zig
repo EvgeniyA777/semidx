@@ -21,6 +21,7 @@ pub const python = @import("python.zig");
 pub const elixir = @import("elixir.zig");
 pub const elixir_modules = @import("elixir_modules.zig");
 pub const kotlin = @import("kotlin.zig");
+pub const swift = @import("swift.zig");
 
 const model = core.model;
 const contract = core.contract;
@@ -33,6 +34,7 @@ pub fn capabilitiesFor(language: model.Language) contract.Capabilities {
         .python => python.capabilities,
         .elixir => elixir.capabilities,
         .kotlin => kotlin.capabilities,
+        .swift => swift.capabilities,
     };
 }
 
@@ -44,6 +46,7 @@ fn grammarFor(language: model.Language) ts.Grammar {
         .python => python.grammar,
         .elixir => elixir.grammar,
         .kotlin => kotlin.grammar,
+        .swift => swift.grammar,
     };
 }
 
@@ -176,6 +179,7 @@ pub const Analyzer = struct {
                 try elixir.analyze(builder, input, tree, context);
             },
             .kotlin => try kotlin.analyze(builder, input, tree),
+            .swift => try swift.analyze(builder, input, tree),
         }
     }
 
@@ -3379,4 +3383,56 @@ test "the elixir module projection enforces Mix visibility, .ex provider rules, 
     // Required `defmacro` resolves as a `CALLS` fact and does NOT walk its quoted argument `local_helper(x)`.
     try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, with_req, trace));
     try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, with_req, local_helper));
+}
+
+test "Swift signatures keep overload identities across body edits and report changed ones as lost" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+    const unit = try graph.addSourceUnit("Sample.swift", .swift,
+        \\private struct Box {
+        \\    func greet(to name: String) -> String { name }
+        \\    func decode() -> Int { 1 }
+        \\    func decode() -> String { "" }
+        \\    static func n() {}
+        \\    func n() {}
+        \\    static func s() {}
+        \\}
+        \\
+    );
+    const first = try analyzer.indexUnit(&graph, unit);
+    try testing.expect(first.applied);
+    try testing.expectEqual(@as(usize, 7), first.created);
+
+    const edits = [_]struct { source: []const u8, preserved: usize, lost: usize }{
+        // Bodies of both members of each pair and an internal parameter name.
+        .{ .source = "private struct Box {\n func greet(to who: String) -> String { who + \"\" }\n func decode() -> Int { 2 }\n func decode() -> String { \"x\" }\n static func n() { _ = 1 }\n func n() { _ = 2 }\n static func s() {}\n}\n", .preserved = 7, .lost = 0 },
+        // Argument label.
+        .{ .source = "private struct Box {\n func greet(from who: String) -> String { who }\n func decode() -> Int { 2 }\n func decode() -> String { \"x\" }\n static func n() {}\n func n() {}\n static func s() {}\n}\n", .preserved = 6, .lost = 1 },
+        // Parameter type.
+        .{ .source = "private struct Box {\n func greet(from who: Int) -> String { \"\" }\n func decode() -> Int { 2 }\n func decode() -> String { \"x\" }\n static func n() {}\n func n() {}\n static func s() {}\n}\n", .preserved = 6, .lost = 1 },
+        // Return type.
+        .{ .source = "private struct Box {\n func greet(from who: Int) -> Int { who }\n func decode() -> Int { 2 }\n func decode() -> String { \"x\" }\n static func n() {}\n func n() {}\n static func s() {}\n}\n", .preserved = 6, .lost = 1 },
+        // `async`.
+        .{ .source = "private struct Box {\n func greet(from who: Int) -> Int { who }\n func decode() -> Int { 2 }\n func decode() -> String { \"x\" }\n static func n() {}\n func n() async {}\n static func s() {}\n}\n", .preserved = 6, .lost = 1 },
+        // `static`.
+        .{ .source = "private struct Box {\n func greet(from who: Int) -> Int { who }\n func decode() -> Int { 2 }\n func decode() -> String { \"x\" }\n static func n() {}\n func n() async {}\n func s() {}\n}\n", .preserved = 6, .lost = 1 },
+        // Type rename.
+        .{ .source = "private struct Crate {\n func greet(from who: Int) -> Int { who }\n func decode() -> Int { 2 }\n func decode() -> String { \"x\" }\n static func n() {}\n func n() async {}\n func s() {}\n}\n", .preserved = 0, .lost = 7 },
+    };
+    for (edits) |edit| {
+        _ = try graph.setSourceUnitBytes(unit, edit.source);
+        const outcome = try analyzer.indexUnit(&graph, unit);
+        try testing.expect(outcome.applied);
+        try testing.expectEqual(edit.preserved, outcome.preserved);
+        try testing.expectEqual(edit.lost, outcome.lost);
+    }
+
+    _ = try graph.setSourceUnitBytes(unit, "private struct Crate { func f(");
+    try testing.expect(!(try analyzer.indexUnit(&graph, unit)).applied);
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+    try testing.expectEqual(@as(usize, 1), snapshot.countDiagnostics(.analysis_failed));
+    try testing.expect(snapshot.findDefinition("Sample.swift", "Crate") == null);
 }

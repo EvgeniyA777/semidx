@@ -66,7 +66,7 @@ const Shape = enum {
 
 fn separatorFor(language: model.Language) u8 {
     return switch (language) {
-        .java, .zig, .python, .elixir, .kotlin => '.',
+        .java, .zig, .python, .elixir, .kotlin, .swift => '.',
         .clojure => '/',
     };
 }
@@ -80,7 +80,7 @@ fn nameByte(language: model.Language, byte: u8) bool {
     if (byte >= 0x80) return true;
     return switch (language) {
         .java => std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$',
-        .zig, .python, .kotlin => std.ascii.isAlphanumeric(byte) or byte == '_',
+        .zig, .python, .kotlin, .swift => std.ascii.isAlphanumeric(byte) or byte == '_',
         .elixir => std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '?' or byte == '!',
         // A Clojure symbol carries more than an identifier does, and `.` is one
         // of them: `str/join` is qualified by `/`, while `clojure.string` is a
