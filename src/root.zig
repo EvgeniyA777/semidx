@@ -119,6 +119,8 @@ pub const Index = struct {
     /// Analyzes a unit that was registered in this batch and never analyzed.
     fn analyzeAdded(self: *Index, unit: model.SourceUnitId, upkeep: *Upkeep) !void {
         upkeep.before.clearRetainingCapacity();
+        upkeep.shape_before.clearRetainingCapacity();
+        upkeep.elixir_shape_before.clearRetainingCapacity();
         _ = try self.analyzer.indexUnit(&self.graph, unit);
         try upkeep.recordAnalysis(unit);
     }
@@ -248,7 +250,7 @@ pub const Index = struct {
                 .renamed => |match| {
                     const destination = found.units[match.scan_index].path;
                     const origin = if (self.graph.unit(match.id)) |record| record.path else "";
-                    const relocated = !std.mem.eql(u8, directoryOf(origin), directoryOf(destination));
+                    const relocated = relocatedPath(origin, destination);
                     _ = try self.graph.setSourceUnitPath(match.id, destination);
                     outcome.renamed += 1;
                     if (relocated) try moved.append(gpa, match.id);
@@ -357,7 +359,7 @@ pub const Index = struct {
         path: []const u8,
     ) !void {
         const origin = if (self.graph.unit(unit)) |record| record.path else "";
-        const relocated = !std.mem.eql(u8, directoryOf(origin), directoryOf(path));
+        const relocated = relocatedPath(origin, path);
         var upkeep = try Upkeep.begin(self, &.{unit});
         defer upkeep.deinit();
         _ = try self.graph.setSourceUnitPath(unit, path);
@@ -394,6 +396,14 @@ pub const Index = struct {
 fn directoryOf(path: []const u8) []const u8 {
     const cut = std.mem.lastIndexOfScalar(u8, path, '/') orelse return "";
     return path[0..cut];
+}
+
+/// Whether moving `origin` to `destination` can change visibility or cross-unit
+/// provider eligibility (different directory, or a different file extension such
+/// as `.ex` vs `.exs`).
+fn relocatedPath(origin: []const u8, destination: []const u8) bool {
+    return !std.mem.eql(u8, directoryOf(origin), directoryOf(destination)) or
+        !std.mem.eql(u8, std.fs.path.extension(origin), std.fs.path.extension(destination));
 }
 
 /// Keeps cross-unit facts current across one batch of source changes: a single
@@ -433,6 +443,14 @@ const ChangedAspect = struct {
     step: u64,
 };
 
+/// An Elixir `Module.callable` aspect that changed, and the step it changed at.
+/// The module-level aspect has an empty callable name.
+const ChangedElixirAspect = struct {
+    module: []const u8,
+    callable: []const u8,
+    step: u64,
+};
+
 const Upkeep = struct {
     index: *Index,
     gpa: Allocator,
@@ -456,6 +474,12 @@ const Upkeep = struct {
     shape_after: std.ArrayList(frontends.java_members.Aspect),
     /// `Class.method` aspects whose answer may have changed, and when.
     changed_shapes: std.ArrayList(ChangedAspect),
+    /// The Elixir module and callable shapes the same unit exposed, before and
+    /// after that step.
+    elixir_shape_before: std.ArrayList(frontends.elixir_modules.Aspect),
+    elixir_shape_after: std.ArrayList(frontends.elixir_modules.Aspect),
+    /// Elixir `Module.callable` aspects whose answer may have changed, and when.
+    changed_elixir_shapes: std.ArrayList(ChangedElixirAspect),
     /// Units owed reanalysis because a unit they read is changing.
     dependents: []const model.SourceUnitId,
     exhausted: bool,
@@ -481,6 +505,9 @@ const Upkeep = struct {
             .shape_before = .empty,
             .shape_after = .empty,
             .changed_shapes = .empty,
+            .elixir_shape_before = .empty,
+            .elixir_shape_after = .empty,
+            .changed_elixir_shapes = .empty,
             .dependents = dependents,
             .exhausted = exhausted,
         };
@@ -494,6 +521,9 @@ const Upkeep = struct {
         self.shape_before.deinit(self.gpa);
         self.shape_after.deinit(self.gpa);
         self.changed_shapes.deinit(self.gpa);
+        self.elixir_shape_before.deinit(self.gpa);
+        self.elixir_shape_after.deinit(self.gpa);
+        self.changed_elixir_shapes.deinit(self.gpa);
         self.gpa.free(self.dependents);
         self.* = undefined;
     }
@@ -505,6 +535,8 @@ const Upkeep = struct {
         self.shape_before.clearRetainingCapacity();
         try frontends.java_members.aspectsOf(&self.index.graph, unit, self.gpa, &self.shape_before);
         try frontends.java_hierarchy.annotateChains(&self.index.graph, self.shape_before.items, self.gpa);
+        self.elixir_shape_before.clearRetainingCapacity();
+        try frontends.elixir_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.elixir_shape_before);
     }
 
     /// The captured unit left the index and exports nothing now.
@@ -512,6 +544,7 @@ const Upkeep = struct {
         self.step += 1;
         self.after.clearRetainingCapacity();
         self.shape_after.clearRetainingCapacity();
+        self.elixir_shape_after.clearRetainingCapacity();
         try self.markChanges();
     }
 
@@ -524,6 +557,8 @@ const Upkeep = struct {
         self.shape_after.clearRetainingCapacity();
         try frontends.java_members.aspectsOf(&self.index.graph, unit, self.gpa, &self.shape_after);
         try frontends.java_hierarchy.annotateChains(&self.index.graph, self.shape_after.items, self.gpa);
+        self.elixir_shape_after.clearRetainingCapacity();
+        try frontends.elixir_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.elixir_shape_after);
         try self.markChanges();
     }
 
@@ -545,6 +580,8 @@ const Upkeep = struct {
     /// can see.
     fn recordRenames(self: *Upkeep, units: []const model.SourceUnitId) !void {
         self.step += 1;
+        var elixir_names: std.ArrayList([]const u8) = .empty;
+        defer elixir_names.deinit(self.gpa);
         for (units) |unit| {
             try self.analyzed_at.put(self.gpa, unit, self.step);
 
@@ -560,6 +597,12 @@ const Upkeep = struct {
             for (self.shape_after.items) |aspect| {
                 try self.noteChangedAspect(aspect.class, aspect.method);
             }
+
+            elixir_names.clearRetainingCapacity();
+            try frontends.elixir_modules.anyModuleNamesOf(&self.index.graph, unit, self.gpa, &elixir_names);
+            for (elixir_names.items) |module_name| {
+                try self.noteChangedElixirAspect(module_name, "");
+            }
         }
     }
 
@@ -570,6 +613,8 @@ const Upkeep = struct {
         try self.markMissing(self.after.items, self.before.items);
         try self.markShapeMissing(self.shape_before.items, self.shape_after.items);
         try self.markShapeMissing(self.shape_after.items, self.shape_before.items);
+        try self.markElixirShapeMissing(self.elixir_shape_before.items, self.elixir_shape_after.items);
+        try self.markElixirShapeMissing(self.elixir_shape_after.items, self.elixir_shape_before.items);
     }
 
     /// Every aspect present on one side and not answered identically on the
@@ -598,6 +643,33 @@ const Upkeep = struct {
         try self.changed_shapes.append(self.gpa, .{
             .class = class,
             .method = method,
+            .step = self.step,
+        });
+    }
+
+    fn markElixirShapeMissing(
+        self: *Upkeep,
+        from: []const frontends.elixir_modules.Aspect,
+        against: []const frontends.elixir_modules.Aspect,
+    ) !void {
+        outer: for (from) |candidate| {
+            for (against) |other| {
+                if (candidate.eql(other)) continue :outer;
+            }
+            try self.noteChangedElixirAspect(candidate.module, candidate.callable);
+        }
+    }
+
+    fn noteChangedElixirAspect(self: *Upkeep, module_name: []const u8, callable_name: []const u8) !void {
+        for (self.changed_elixir_shapes.items) |*existing| {
+            if (!std.mem.eql(u8, existing.module, module_name)) continue;
+            if (!std.mem.eql(u8, existing.callable, callable_name)) continue;
+            existing.step = self.step;
+            return;
+        }
+        try self.changed_elixir_shapes.append(self.gpa, .{
+            .module = module_name,
+            .callable = callable_name,
             .step = self.step,
         });
     }
@@ -680,6 +752,18 @@ const Upkeep = struct {
             }
         }
 
+        for (self.changed_elixir_shapes.items) |changed| {
+            const readers = try self.index.analyzer.elixir_modules.readersOf(
+                changed.module,
+                changed.callable,
+                self.gpa,
+            );
+            for (readers) |unit| {
+                if ((self.analyzed_at.get(unit) orelse 0) >= changed.step) continue;
+                try appendOwed(self.gpa, &owed, graph, unit);
+            }
+        }
+
         // Reanalysis used to settle a batch in one round, because the only
         // thing it could change was a claim, and a claim reaches its readers
         // through declarations made before the batch. A supertype chain broke
@@ -720,6 +804,18 @@ const Upkeep = struct {
                 const readers = try self.index.analyzer.java_members.readersOf(
                     changed.class,
                     changed.method,
+                    self.gpa,
+                );
+                for (readers) |unit| {
+                    if ((self.analyzed_at.get(unit) orelse 0) >= changed.step) continue;
+                    try appendOwed(self.gpa, &owed, graph, unit);
+                }
+            }
+            for (self.changed_elixir_shapes.items) |changed| {
+                if (changed.step <= round_start) continue;
+                const readers = try self.index.analyzer.elixir_modules.readersOf(
+                    changed.module,
+                    changed.callable,
                     self.gpa,
                 );
                 for (readers) |unit| {

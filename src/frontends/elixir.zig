@@ -3060,9 +3060,6 @@ fn resolveModuleCallable(
 
     // Unique external module in `state.context`.
     const ext_mod = ext_lookup.?.unique;
-    if (site_kind != .function_probe) {
-        try state.ensureProviderDependency(ext_mod.unit);
-    }
     if (!ext_mod.exports_closed) {
         return .{ .unresolved = "target module contains an untrusted macro or directive that may alter its exported definitions" };
     }

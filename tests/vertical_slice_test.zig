@@ -6043,15 +6043,15 @@ test "a python tree is indexed per unit, edited incrementally, and never resolve
     try testing.expectEqual(model.Freshness.stale, broken.entityFreshness(broken.entityById(other.id).?));
 }
 
-test "an elixir tree is indexed per unit, edited incrementally, and never resolves across units" {
+test "an elixir tree resolves visible .ex modules, keeps duplicate modules unresolved, and invalidates dependents" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();
     try tree.write("lib/demo.ex",
         \\defmodule Demo do
         \\  def run(x) do
         \\    local(x)
-        \\    other_unit(x)
         \\    Demo.Helper.compute(x)
+        \\    other_unit(x)
         \\  end
         \\
         \\  defp local(x), do: x
@@ -6059,7 +6059,7 @@ test "an elixir tree is indexed per unit, edited incrementally, and never resolv
         \\
     );
     // A second unit declaring the same module name `Demo` must never resolve
-    // calls across units (ADR 003, ADR 016).
+    // unqualified calls across units (ADR 003, ADR 016, ADR 019).
     try tree.write("lib/demo_other.ex",
         \\defmodule Demo do
         \\  def other_unit(x), do: x
@@ -6077,8 +6077,9 @@ test "an elixir tree is indexed per unit, edited incrementally, and never resolv
 
     const first = try tree.rescan();
     try testing.expectEqual(@as(usize, 3), first.added);
+    try testing.expectEqual(@as(usize, 1), first.invalidated);
     const baseline = tree.invocations();
-    try testing.expectEqual(@as(usize, 3), baseline);
+    try testing.expectEqual(@as(usize, 4), baseline);
 
     var before = try tree.index.publish();
     defer before.deinit();
@@ -6094,19 +6095,21 @@ test "an elixir tree is indexed per unit, edited incrementally, and never resolv
         .target = local.id,
         .resolution = .fact,
     }));
-    // Neither the same-named module in another unit nor the remote module
-    // resolves across units.
+    // Unqualified `other_unit(x)` stays unresolved across units, while remote
+    // `Demo.Helper.compute(x)` resolves to `lib/helper.ex`.
     try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = other_unit.id }));
-    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = compute.id }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = compute.id,
+        .resolution = .fact,
+    }));
     var other_calls = before.relationships(.{ .kind = .calls, .source = run.id, .designator = "other_unit" });
     try testing.expect(!other_calls.next().?.resolution.isFact());
-    var remote_calls = before.relationships(.{ .kind = .calls, .source = run.id, .designator = "compute" });
-    const remote = remote_calls.next().?;
-    try testing.expect(!remote.resolution.isFact());
-    try testing.expectEqualStrings("Demo.Helper", remote.claim.relationship.target.designator.qualifier.?);
     try testing.expectEqual(@as(usize, 0), before.countApproximateAssertions());
 
-    // One edited unit is one frontend invocation, with identities preserved.
+    // Editing `lib/helper.ex` reanalyzes `lib/helper.ex` and its dependent
+    // `lib/demo.ex`, leaving `lib/demo_other.ex` untouched and preserving ids.
     try tree.write("lib/helper.ex",
         \\defmodule Demo.Helper do
         \\  def compute(x), do: x + 1
@@ -6115,15 +6118,23 @@ test "an elixir tree is indexed per unit, edited incrementally, and never resolv
     );
     const second = try tree.rescan();
     try testing.expectEqual(@as(usize, 1), second.changed);
+    try testing.expectEqual(@as(usize, 1), second.invalidated);
     try testing.expectEqual(@as(usize, 2), second.unchanged);
-    try testing.expectEqual(baseline + 1, tree.invocations());
+    try testing.expectEqual(baseline + 2, tree.invocations());
 
     var after = try tree.index.publish();
     defer after.deinit();
     try testing.expectEqual(compute.id, after.findDefinition("lib/helper.ex", "compute").?.id);
     try testing.expectEqual(run.id, after.findDefinition("lib/demo.ex", "run").?.id);
+    try testing.expectEqual(@as(usize, 1), after.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = compute.id,
+        .resolution = .fact,
+    }));
 
-    // A broken parse leaves previous claims stale rather than withdrawn.
+    // A broken parse leaves previous claims in `lib/helper.ex` stale and
+    // downgrades `lib/demo.ex`'s cross-unit call back to unresolved.
     try tree.write("lib/helper.ex", "defmodule Demo.Helper do\n  def compute(x\n");
     _ = try tree.rescan();
     var broken = try tree.index.publish();
@@ -6131,6 +6142,14 @@ test "an elixir tree is indexed per unit, edited incrementally, and never resolv
     try testing.expectEqual(@as(usize, 1), broken.countDiagnostics(.analysis_failed));
     try testing.expect(broken.findDefinition("lib/helper.ex", "Demo.Helper") == null);
     try testing.expectEqual(model.Freshness.stale, broken.entityFreshness(broken.entityById(helper_mod.id).?));
+    try testing.expectEqual(@as(usize, 0), broken.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = compute.id,
+        .resolution = .fact,
+    }));
+    var broken_remote = broken.relationships(.{ .kind = .calls, .source = run.id, .designator = "compute" });
+    try testing.expect(!broken_remote.next().?.resolution.isFact());
 }
 
 test "Kotlin Gradle-shaped indexing records same-type facts and never creates cross-file call dependencies" {
@@ -6215,4 +6234,305 @@ test "Kotlin Gradle-shaped indexing records same-type facts and never creates cr
     var stale_calls = method_calls;
     stale_calls.freshness = .stale;
     try testing.expectEqual(@as(usize, 2), broken.countRelationships(stale_calls));
+}
+
+test "elixir Mix visibility keeps main/test, .exs, and umbrella boundaries honest" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/repo.ex",
+        \\defmodule App.Repo do
+        \\  def fetch(id), do: id
+        \\  def list(limit \\ 10), do: limit
+        \\end
+        \\
+    );
+    try tree.write("lib/service.ex",
+        \\defmodule App.Service do
+        \\  alias App.Repo
+        \\  import App.Repo, only: [list: 0]
+        \\
+        \\  defdelegate get(id), to: Repo, as: :fetch
+        \\
+        \\  def run(id) do
+        \\    Repo.fetch(id)
+        \\    list()
+        \\    App.Factory.build(id)
+        \\    App.ScriptMock.mock(id)
+        \\  end
+        \\end
+        \\
+    );
+    try tree.write("test/support/factory.ex",
+        \\defmodule App.Factory do
+        \\  def build(id), do: {:user, id}
+        \\end
+        \\
+    );
+    try tree.write("test/mock.exs",
+        \\defmodule App.ScriptMock do
+        \\  def mock(id), do: id
+        \\end
+        \\
+    );
+    try tree.write("test/service_test.exs",
+        \\defmodule App.ServiceTest do
+        \\  use ExUnit.Case, async: true
+        \\  alias App.{Factory, Service}
+        \\
+        \\  def check(id) do
+        \\    Service.get(id)
+        \\    Factory.build(id)
+        \\  end
+        \\end
+        \\
+    );
+    try tree.write("apps/alpha/lib/alpha.ex",
+        \\defmodule Alpha do
+        \\  def call_beta(x), do: Beta.work(x)
+        \\end
+        \\
+    );
+    try tree.write("apps/beta/lib/beta.ex",
+        \\defmodule Beta do
+        \\  def work(x), do: x
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+
+    const fetch = snap.findDefinition("lib/repo.ex", "fetch").?;
+    const list = snap.findDefinition("lib/repo.ex", "list").?;
+    const get_del = snap.findDefinition("lib/service.ex", "get").?;
+    const run = snap.findDefinition("lib/service.ex", "run").?;
+    const build_factory = snap.findDefinition("test/support/factory.ex", "build").?;
+    const mock_fn = snap.findDefinition("test/mock.exs", "mock").?;
+    const check = snap.findDefinition("test/service_test.exs", "check").?;
+    const call_beta = snap.findDefinition("apps/alpha/lib/alpha.ex", "call_beta").?;
+    const beta_work = snap.findDefinition("apps/beta/lib/beta.ex", "work").?;
+
+    // `lib/service.ex` -> `lib/repo.ex` resolves alias remote, `import ..., only:`, and `defdelegate`.
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = get_del.id,
+        .target = fetch.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = fetch.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = list.id,
+        .resolution = .fact,
+    }));
+
+    // `lib/service.ex` cannot resolve into `test/support/factory.ex` or `.exs` script `test/mock.exs`.
+    try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = build_factory.id,
+    }));
+    var out_of_scope_it = snap.relationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .designator = "build",
+        .resolution = .unresolved,
+    });
+    const out_of_scope_call = out_of_scope_it.next().?;
+    try testing.expect(std.mem.indexOf(u8, out_of_scope_call.resolution.unresolved.explanation, "Mix visibility scope") != null);
+    try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = mock_fn.id,
+    }));
+
+    // `test/service_test.exs` CAN resolve both `lib/service.ex` and `test/support/factory.ex`.
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = check.id,
+        .target = get_del.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = check.id,
+        .target = build_factory.id,
+        .resolution = .fact,
+    }));
+
+    // Umbrella siblings `apps/alpha` and `apps/beta` are isolated without `mix.exs` reading.
+    try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+        .kind = .calls,
+        .source = call_beta.id,
+        .target = beta_work.id,
+    }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = call_beta.id,
+        .designator = "work",
+        .resolution = .unresolved,
+    }));
+}
+
+test "elixir Upkeep reader hints bound reanalyses on edits, late providers, duplicates, and moves" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/provider.ex",
+        \\defmodule Core.Provider do
+        \\  def stable(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("lib/resolved_caller.ex",
+        \\defmodule Core.ResolvedCaller do
+        \\  def call_stable(x), do: Core.Provider.stable(x)
+        \\end
+        \\
+    );
+    try tree.write("lib/unresolved_caller.ex",
+        \\defmodule Core.UnresolvedCaller do
+        \\  def call_missing(x), do: Core.Provider.missing(x)
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+
+    // 1. Editing the body of `stable/1` reanalyzes `lib/provider.ex` and its
+    // resolved dependent `lib/resolved_caller.ex`, WITHOUT reanalyzing
+    // `lib/unresolved_caller.ex` (which only asked about `missing`).
+    try tree.write("lib/provider.ex",
+        \\defmodule Core.Provider do
+        \\  def stable(x), do: x + 1
+        \\end
+        \\
+    );
+    const body_edit = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), body_edit.changed);
+    try testing.expectEqual(@as(usize, 1), body_edit.invalidated);
+    try testing.expectEqual(@as(usize, 2), body_edit.analyzed);
+
+    // 2. Adding `def missing(x)` wakes `lib/unresolved_caller.ex` via its
+    // `(Core.Provider, missing)` reader hint and upgrades `unresolved -> fact`.
+    try tree.write("lib/provider.ex",
+        \\defmodule Core.Provider do
+        \\  def stable(x), do: x + 1
+        \\  def missing(x), do: x * 2
+        \\end
+        \\
+    );
+    const add_fn = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), add_fn.changed);
+    try testing.expectEqual(@as(usize, 2), add_fn.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_missing = snap.findDefinition("lib/unresolved_caller.ex", "call_missing").?;
+        const missing_def = snap.findDefinition("lib/provider.ex", "missing").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_missing.id,
+            .target = missing_def.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 3. Introducing a duplicate `defmodule Core.Provider` in a third `.ex`
+    // unit wakes both callers via the module-level aspect and downgrades their
+    // cross-unit calls to `unresolved`.
+    try tree.write("lib/provider_dup.ex",
+        \\defmodule Core.Provider do
+        \\  def stable(x), do: x
+        \\  def missing(x), do: x
+        \\end
+        \\
+    );
+    const dup_added = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), dup_added.added);
+    try testing.expectEqual(@as(usize, 2), dup_added.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_stable = snap.findDefinition("lib/resolved_caller.ex", "call_stable").?;
+        const call_missing = snap.findDefinition("lib/unresolved_caller.ex", "call_missing").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_stable.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_missing.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 4. Relocating `lib/provider_dup.ex` into `test/support/provider_dup.ex`
+    // removes the ambiguity for `lib/` callers (`main` cannot see `test`),
+    // restoring both `CALLS` facts!
+    try tree.move("lib/provider_dup.ex", "test/support/provider_dup.ex");
+    const moved_to_test = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), moved_to_test.renamed);
+    try testing.expectEqual(@as(usize, 2), moved_to_test.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_stable = snap.findDefinition("lib/resolved_caller.ex", "call_stable").?;
+        const stable_def = snap.findDefinition("lib/provider.ex", "stable").?;
+        const call_missing = snap.findDefinition("lib/unresolved_caller.ex", "call_missing").?;
+        const missing_def = snap.findDefinition("lib/provider.ex", "missing").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_stable.id,
+            .target = stable_def.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_missing.id,
+            .target = missing_def.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 5. Moving `lib/provider.ex` itself into `test/support/provider.ex`
+    // puts all providers out of `main` scope, downgrading `lib/` callers to
+    // `unresolved` again; removing the duplicate and moving `provider.ex` back
+    // to `lib/provider.ex` restores them.
+    try tree.remove("test/support/provider_dup.ex");
+    try tree.move("lib/provider.ex", "test/support/provider.ex");
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_stable = snap.findDefinition("lib/resolved_caller.ex", "call_stable").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_stable.id,
+            .resolution = .fact,
+        }));
+    }
+    try tree.move("test/support/provider.ex", "lib/provider.ex");
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_stable = snap.findDefinition("lib/resolved_caller.ex", "call_stable").?;
+        const stable_def = snap.findDefinition("lib/provider.ex", "stable").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_stable.id,
+            .target = stable_def.id,
+            .resolution = .fact,
+        }));
+    }
 }

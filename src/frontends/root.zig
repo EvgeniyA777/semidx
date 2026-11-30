@@ -19,6 +19,7 @@ pub const clojure = @import("clojure.zig");
 pub const zig = @import("zig.zig");
 pub const python = @import("python.zig");
 pub const elixir = @import("elixir.zig");
+pub const elixir_modules = @import("elixir_modules.zig");
 pub const kotlin = @import("kotlin.zig");
 
 const model = core.model;
@@ -67,6 +68,9 @@ pub const Analyzer = struct {
     /// reaches the callers it can change without reanalyzing a package.
     /// Populated by the Java frontend's readers; a superset, never an answer.
     java_members: java_members.Members,
+    /// Superset hints of Elixir module declarers and `(module, callable)`
+    /// readers, re-read from the graph on every cross-unit lookup.
+    elixir_modules: elixir_modules.Modules,
 
     pub const default_budget: ts.Budget = .{ .max_bytes = 8 << 20 };
 
@@ -78,6 +82,7 @@ pub const Analyzer = struct {
             .invocations = 0,
             .java_packages = java_packages.Packages.init(gpa),
             .java_members = java_members.Members.init(gpa),
+            .elixir_modules = elixir_modules.Modules.init(gpa),
         };
     }
 
@@ -88,6 +93,7 @@ pub const Analyzer = struct {
         }
         self.java_packages.deinit();
         self.java_members.deinit();
+        self.elixir_modules.deinit();
         self.* = undefined;
     }
 
@@ -160,7 +166,15 @@ pub const Analyzer = struct {
                 try zig.analyze(builder, input, tree, context);
             },
             .python => try python.analyze(builder, input, tree),
-            .elixir => try elixir.analyze(builder, input, tree, elixir.Context.empty),
+            .elixir => {
+                var scratch = std.heap.ArenaAllocator.init(self.gpa);
+                defer scratch.deinit();
+                const context = if (graph) |repository|
+                    try self.elixirContext(repository, input.unit, tree.root(), scratch.allocator())
+                else
+                    elixir.Context.empty;
+                try elixir.analyze(builder, input, tree, context);
+            },
             .kotlin => try kotlin.analyze(builder, input, tree),
         }
     }
@@ -293,6 +307,21 @@ pub const Analyzer = struct {
         return context;
     }
 
+    fn elixirContext(
+        self: *Analyzer,
+        graph: *core.Graph,
+        unit: contract.SourceUnit,
+        root: ts.Node,
+        allocator: Allocator,
+    ) !elixir.Context {
+        if (root.hasError()) return elixir.Context.empty;
+        const pairs = try elixir.referencedPairs(allocator, root, unit.bytes);
+        for (pairs) |pair| {
+            try self.elixir_modules.noteReader(unit.id, pair.module, pair.callable);
+        }
+        return self.elixir_modules.contextFor(graph, unit.id, unit.path, pairs, allocator);
+    }
+
     /// Reanalyzes one source unit and applies the result to the graph.
     pub fn indexUnit(
         self: *Analyzer,
@@ -308,7 +337,11 @@ pub const Analyzer = struct {
         defer builder.deinit();
         try self.analyze(graph, input, &builder);
         const outcome = try core.reconcile.integrate(graph, builder.batch());
-        if (input.unit.language == .java) try self.java_packages.note(graph, unit);
+        switch (input.unit.language) {
+            .java => try self.java_packages.note(graph, unit),
+            .elixir => try self.elixir_modules.note(graph, unit),
+            else => {},
+        }
         return outcome;
     }
 };
@@ -3255,4 +3288,95 @@ test "elixir preserves calls around isolated module-level if/unless/for regions 
     const id_out = try analyzer.indexUnit(&id_graph, id_unit);
     try testing.expectEqual(@as(usize, 2), id_out.preserved);
     try testing.expectEqual(@as(usize, 0), id_out.lost);
+}
+
+test "the elixir module projection enforces Mix visibility, .ex provider rules, and require-gated cross-unit macros" {
+    try testing.expect(elixir_modules.isVisibleFrom("lib/app.ex", "lib/helper.ex"));
+    try testing.expect(elixir_modules.isVisibleFrom("test/app_test.exs", "lib/helper.ex"));
+    try testing.expect(elixir_modules.isVisibleFrom("test/app_test.exs", "test/support/case.ex"));
+    try testing.expect(!elixir_modules.isVisibleFrom("lib/app.ex", "test/support/case.ex"));
+    try testing.expect(!elixir_modules.isVisibleFrom("lib/app.ex", "lib/script.exs"));
+    try testing.expect(!elixir_modules.isVisibleFrom("test/app_test.exs", "test/helper.exs"));
+    try testing.expect(elixir_modules.isVisibleFrom("apps/alpha/lib/a.ex", "apps/alpha/lib/b.ex"));
+    try testing.expect(!elixir_modules.isVisibleFrom("apps/alpha/lib/a.ex", "apps/beta/lib/b.ex"));
+
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const provider = try graph.addSourceUnit("lib/macros.ex", .elixir,
+        \\defmodule MyApp.Macros do
+        \\  def pub_fn(x), do: x
+        \\  defp priv_fn(x), do: x
+        \\  defmacro trace(expr), do: expr
+        \\end
+        \\
+    );
+    _ = try analyzer.indexUnit(&graph, provider);
+
+    const untrusted = try graph.addSourceUnit("lib/open_mod.ex", .elixir,
+        \\defmodule MyApp.OpenMod do
+        \\  def maybe_overridden(x), do: x
+        \\  use UnknownDsl
+        \\end
+        \\
+    );
+    _ = try analyzer.indexUnit(&graph, untrusted);
+
+    const script_dup = try graph.addSourceUnit("test/macros_script.exs", .elixir,
+        \\defmodule MyApp.Macros do
+        \\  def pub_fn(x), do: x
+        \\end
+        \\
+    );
+    _ = try analyzer.indexUnit(&graph, script_dup);
+
+    const caller = try graph.addSourceUnit("lib/caller.ex", .elixir,
+        \\defmodule MyApp.Caller do
+        \\  alias MyApp.Macros
+        \\
+        \\  def without_require(x) do
+        \\    Macros.pub_fn(x)
+        \\    Macros.priv_fn(x)
+        \\    Macros.trace(local_helper(x))
+        \\    MyApp.OpenMod.maybe_overridden(x)
+        \\  end
+        \\
+        \\  require Macros
+        \\  def with_require(x) do
+        \\    Macros.trace(local_helper(x))
+        \\  end
+        \\
+        \\  defp local_helper(x), do: x
+        \\end
+        \\
+    );
+    _ = try analyzer.indexUnit(&graph, caller);
+
+    var snap = try graph.publish();
+    defer snap.deinit();
+
+    const pub_fn = snap.findDefinition("lib/macros.ex", "pub_fn").?;
+    const priv_fn = snap.findDefinition("lib/macros.ex", "priv_fn").?;
+    const trace = snap.findDefinition("lib/macros.ex", "trace").?;
+    const open_fn = snap.findDefinition("lib/open_mod.ex", "maybe_overridden").?;
+    const without_req = snap.findDefinition("lib/caller.ex", "without_require").?;
+    const with_req = snap.findDefinition("lib/caller.ex", "with_require").?;
+    const local_helper = snap.findDefinition("lib/caller.ex", "local_helper").?;
+
+    // `.exs` duplicate does not shadow or ambiguate `lib/macros.ex`.
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, without_req, pub_fn));
+    // Private `defp` and untrusted `exports = open` stay unresolved.
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, without_req, priv_fn));
+    try expectElixirCallUnresolved(&snap, without_req, "priv_fn", "private");
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, without_req, open_fn));
+    try expectElixirCallUnresolved(&snap, without_req, "maybe_overridden", "untrusted macro");
+    // Unrequired `defmacro` stays unresolved (though since `Macros` is not required, `local_helper(x)` IS walked as runtime arg).
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, without_req, trace));
+    try expectElixirCallUnresolved(&snap, without_req, "trace", "not required");
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, without_req, local_helper));
+    // Required `defmacro` resolves as a `CALLS` fact and does NOT walk its quoted argument `local_helper(x)`.
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, with_req, trace));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, with_req, local_helper));
 }
