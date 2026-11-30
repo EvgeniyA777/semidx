@@ -160,7 +160,7 @@ pub const Analyzer = struct {
                 try zig.analyze(builder, input, tree, context);
             },
             .python => try python.analyze(builder, input, tree),
-            .elixir => try elixir.analyze(builder, input, tree),
+            .elixir => try elixir.analyze(builder, input, tree, elixir.Context.empty),
             .kotlin => try kotlin.analyze(builder, input, tree),
         }
     }
@@ -2035,7 +2035,7 @@ test "elixir records covered modules, clause runs, defaults, labels, and DEFINES
     try testing.expectEqual(@as(usize, 0), snapshot.countApproximateAssertions());
 }
 
-test "elixir top-level alias leaves elixir.module absent except for Elixir.-prefixed modules" {
+test "elixir top-level deterministic alias resolves elixir.module while unreadable alias leaves it absent" {
     var analyzer = Analyzer.init(testing.allocator, null);
     defer analyzer.deinit();
     var graph = try core.Graph.init(testing.allocator, "fixtures");
@@ -2059,16 +2059,35 @@ test "elixir top-level alias leaves elixir.module absent except for Elixir.-pref
     defer snapshot.deinit();
 
     const child = elixirDefinition(&snapshot, "Thing.Child", "defmodule", null).?;
-    try testing.expect(child.extension.get("elixir.module") == null);
+    try testing.expectEqualStrings("Some.Thing.Child", child.extension.get("elixir.module").?);
     const nested = elixirDefinition(&snapshot, "Nested", "defmodule", null).?;
-    try testing.expect(nested.extension.get("elixir.module") == null);
+    try testing.expectEqualStrings("Some.Thing.Child.Nested", nested.extension.get("elixir.module").?);
     const f = elixirDefinition(&snapshot, "f", "function", "f/0").?;
-    try testing.expect(f.extension.get("elixir.module") == null);
+    try testing.expectEqualStrings("Some.Thing.Child.Nested", f.extension.get("elixir.module").?);
 
     const rooted = elixirDefinition(&snapshot, "Elixir.Rooted", "defmodule", null).?;
     try testing.expectEqualStrings("Rooted", rooted.extension.get("elixir.module").?);
     const g = elixirDefinition(&snapshot, "g", "function", "g/0").?;
     try testing.expectEqualStrings("Rooted", g.extension.get("elixir.module").?);
+
+    // An unreadable top-level alias leaves `elixir.module` absent except for `Elixir.`-prefixed modules.
+    var graph2 = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph2.deinit();
+    _ = try indexElixir(&analyzer, &graph2, "lib/dyn_aliased.ex",
+        \\alias @dynamic
+        \\defmodule Thing.Child do
+        \\  defmodule Elixir.Rooted do
+        \\    def g, do: :ok
+        \\  end
+        \\end
+        \\
+    );
+    var snap2 = try graph2.publish();
+    defer snap2.deinit();
+    const dyn_child = elixirDefinition(&snap2, "Thing.Child", "defmodule", null).?;
+    try testing.expect(dyn_child.extension.get("elixir.module") == null);
+    const dyn_rooted = elixirDefinition(&snap2, "Elixir.Rooted", "defmodule", null).?;
+    try testing.expectEqualStrings("Rooted", dyn_rooted.extension.get("elixir.module").?);
 }
 
 test "elixir reports split runs, operator and unquote heads, and no-module scripts honestly" {
@@ -2311,40 +2330,57 @@ test "elixir walks arguments only in established code positions (negative and po
         try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, atom, helper));
     }
 
-    // Remote call through an alias with `require` or `import` in scope does NOT walk args,
-    // and the same restriction applies to literal atom receivers.
-    for ([_][]const u8{
-        "  require :drop_ast\n",
-        "  import Other, only: [z: 0]\n",
-    }) |directive| {
+    // Narrowed Rule 5 (ADR 019 §2): `require` and `import` guard only the
+    // modules or atoms they actually make macro-callable, unless the target of
+    // `require`/`import` is an unreadable module expression.
+    {
         var graph = try core.Graph.init(testing.allocator, "fixtures");
         defer graph.deinit();
-        const source = try std.fmt.allocPrint(testing.allocator,
+        const outcome = try indexElixir(&analyzer, &graph, "lib/guarded.ex",
             \\defmodule Guarded do
-            \\{s}  defp helper, do: 1
-            \\  def alias_remote, do: External.run(helper())
-            \\  def atom_remote, do: :drop_ast.discard(helper())
+            \\  require :drop_ast
+            \\  import Other, only: [z: 0]
+            \\  defp helper, do: 1
+            \\  def required_alias_remote, do: Other.run(helper())
+            \\  def unrequired_alias_remote, do: External.run(helper())
+            \\  def required_atom_remote, do: :drop_ast.discard(helper())
+            \\  def unrequired_atom_remote, do: :erlang.abs(helper())
             \\  def var_remote(mod), do: mod.run(helper())
             \\  def self_remote, do: __MODULE__.run(helper())
             \\end
+            \\defmodule QuotedGuarded do
+            \\  require :"Elixir.External"
+            \\  defp helper, do: 1
+            \\  def alias_remote, do: External.run(helper())
+            \\  def atom_remote, do: :drop_ast.discard(helper())
+            \\end
             \\
-        , .{directive});
-        defer testing.allocator.free(source);
-        const outcome = try indexElixir(&analyzer, &graph, "lib/guarded.ex", source);
+        );
         try testing.expect(outcome.applied);
 
         var snapshot = try graph.publish();
         defer snapshot.deinit();
-        const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
-        const alias_remote = elixirDefinition(&snapshot, "alias_remote", "function", "alias_remote/0").?;
-        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, alias_remote, helper));
-        try expectElixirCallUnresolved(&snapshot, alias_remote, "run", "remote call through an alias");
+        const helper = elixirDefinitionInContainer(&snapshot, "Guarded", "helper", "function", "helper/0").?;
+        const req_alias = elixirDefinitionInContainer(&snapshot, "Guarded", "required_alias_remote", "function", "required_alias_remote/0").?;
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, req_alias, helper));
+        try expectElixirCallUnresolved(&snapshot, req_alias, "run", "remote call through an alias");
 
-        const atom_remote = elixirDefinition(&snapshot, "atom_remote", "function", "atom_remote/0").?;
-        try expectElixirCallUnresolved(&snapshot, atom_remote, "discard", "remote call");
-        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, atom_remote, helper));
-        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "var_remote", "function", "var_remote/1").?, helper));
-        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinition(&snapshot, "self_remote", "function", "self_remote/0").?, helper));
+        const unreq_alias = elixirDefinitionInContainer(&snapshot, "Guarded", "unrequired_alias_remote", "function", "unrequired_alias_remote/0").?;
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, unreq_alias, helper));
+
+        const req_atom = elixirDefinitionInContainer(&snapshot, "Guarded", "required_atom_remote", "function", "required_atom_remote/0").?;
+        try expectElixirCallUnresolved(&snapshot, req_atom, "discard", "remote call");
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, req_atom, helper));
+
+        const unreq_atom = elixirDefinitionInContainer(&snapshot, "Guarded", "unrequired_atom_remote", "function", "unrequired_atom_remote/0").?;
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, unreq_atom, helper));
+
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinitionInContainer(&snapshot, "Guarded", "var_remote", "function", "var_remote/1").?, helper));
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snapshot, elixirDefinitionInContainer(&snapshot, "Guarded", "self_remote", "function", "self_remote/0").?, helper));
+
+        const q_helper = elixirDefinitionInContainer(&snapshot, "QuotedGuarded", "helper", "function", "helper/0").?;
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, elixirDefinitionInContainer(&snapshot, "QuotedGuarded", "alias_remote", "function", "alias_remote/0").?, q_helper));
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, elixirDefinitionInContainer(&snapshot, "QuotedGuarded", "atom_remote", "function", "atom_remote/0").?, q_helper));
     }
 }
 
@@ -2409,7 +2445,8 @@ test "elixir withdraws call analysis when Kernel meaning is not established and 
 
     const cases = [_]struct { form: []const u8, expected: []const u8 }{
         .{ .form = "import Kernel, except: [def: 2]\n  import OtherDef, only: [def: 2]", .expected = "`import Kernel`" },
-        .{ .form = "use GenServer", .expected = "`use`" },
+        .{ .form = "use Phoenix.Router", .expected = "`use`" },
+        .{ .form = "alias Custom, as: GenServer\n  use GenServer", .expected = "`use`" },
         .{ .form = "import Kernel, except: [if: 2]", .expected = "`import Kernel`" },
         .{ .form = "@before_compile Hooks", .expected = "`@before_compile`" },
         .{ .form = "plug :auth", .expected = "`plug`" },
@@ -2651,7 +2688,7 @@ test "elixir records unresolved reasons, designators, nested scoping, and non-ca
 fn analyzeElixirWithAllocator(gpa: std.mem.Allocator, input: contract.FrontendInput, tree: ts.Tree) !void {
     var builder = contract.BatchBuilder.init(gpa, input.unit.id, elixir.capabilities);
     defer builder.deinit();
-    try elixir.analyze(&builder, input, tree);
+    try elixir.analyze(&builder, input, tree, elixir.Context.empty);
 }
 
 test "elixir releases partially collected clause runs on allocation failure" {
@@ -2938,4 +2975,284 @@ test "Kotlin signatures preserve overload identities and account for changed dec
     defer snapshot.deinit();
     try testing.expectEqual(@as(usize, 1), snapshot.countDiagnostics(.analysis_failed));
     try testing.expect(snapshot.findDefinition("Sample.kt", "Renamed") == null);
+}
+
+test "elixir resolves lexical aliases, nested auto-aliases, __MODULE__, defdelegate, and sequential only imports in one unit" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/stage1.ex",
+        \\defmodule TargetA do
+        \\  def greet(x, y \\ :a), do: {x, y}
+        \\  def only_one(x), do: x
+        \\  def only_one(x, y), do: {x, y}
+        \\  defp secret(x), do: x
+        \\  defmacro mac(ast), do: ast
+        \\end
+        \\
+        \\defmodule TargetB do
+        \\  def greet(x), do: x
+        \\end
+        \\
+        \\defmodule Alpha.Beta do
+        \\  def fb(x), do: x
+        \\end
+        \\
+        \\defmodule Alpha.Gamma.Delta do
+        \\  def fd(x), do: x
+        \\end
+        \\
+        \\defmodule Caller do
+        \\  def before_alias, do: TargetA.greet(1)
+        \\  alias TargetB, as: TargetA
+        \\  def after_alias, do: TargetA.greet(1)
+        \\
+        \\  alias Alpha.{Beta, Gamma.Delta}
+        \\  def multi_call(x), do: {Beta.fb(x), Delta.fd(x)}
+        \\
+        \\  def default_helper, do: :d
+        \\  defdelegate del(x, y \\ default_helper()), to: Elixir.TargetA, as: :only_one
+        \\  defdelegate bad_mac(x), to: Elixir.TargetA, as: :mac
+        \\  defdelegate bad_priv(x), to: Elixir.TargetA, as: :secret
+        \\  def call_del, do: del(10)
+        \\
+        \\  def pub_self(x), do: x
+        \\  defp priv_self(x), do: x
+        \\  def self_calls(x), do: {__MODULE__.pub_self(x), __MODULE__.priv_self(x)}
+        \\
+        \\  defmodule Sub.Leaf do
+        \\    def leaf(x), do: x
+        \\  end
+        \\  defmodule Elixir.Detached do
+        \\    def go(x), do: x
+        \\  end
+        \\  def call_nested(x), do: {Sub.Leaf.leaf(x), Detached.go(x)}
+        \\
+        \\  def branch_rebound(flag, x) do
+        \\    if flag do
+        \\      alias Elixir.TargetA, as: TargetA
+        \\      TargetA.greet(x)
+        \\    else
+        \\      TargetA.greet(x)
+        \\    end
+        \\  end
+        \\
+        \\  import Elixir.TargetA, only: [greet: 1, only_one: 1]
+        \\  import Elixir.TargetA, only: [greet: 1]
+        \\  def kept_import, do: greet(default_helper())
+        \\  def dropped_import(x), do: only_one(x)
+        \\
+        \\  import Elixir.TargetA, only: [mac: 1]
+        \\  def imp_macro, do: mac(default_helper())
+        \\  def pipe_into_macro, do: default_helper() |> mac()
+        \\  def post_macro_seq do
+        \\    mac(:x)
+        \\    TargetB.greet(1)
+        \\  end
+        \\  def nested_macro_arg, do: TargetB.greet(mac(:x))
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snap = try graph.publish();
+    defer snap.deinit();
+
+    const greet_a = elixirDefinitionInContainer(&snap, "TargetA", "greet", "function", "greet/2").?;
+    const only_one_1 = elixirDefinitionInContainer(&snap, "TargetA", "only_one", "function", "only_one/1").?;
+    const only_one_2 = elixirDefinitionInContainer(&snap, "TargetA", "only_one", "function", "only_one/2").?;
+    const mac_a = elixirDefinitionInContainer(&snap, "TargetA", "mac", "macro", "mac/1").?;
+    const greet_b = elixirDefinitionInContainer(&snap, "TargetB", "greet", "function", "greet/1").?;
+    const fb = elixirDefinitionInContainer(&snap, "Alpha.Beta", "fb", "function", "fb/1").?;
+    const fd = elixirDefinitionInContainer(&snap, "Alpha.Gamma.Delta", "fd", "function", "fd/1").?;
+    const leaf = elixirDefinitionInContainer(&snap, "Sub.Leaf", "leaf", "function", "leaf/1").?;
+    const detached_go = elixirDefinitionInContainer(&snap, "Elixir.Detached", "go", "function", "go/1").?;
+
+    // Lexical alias order: `before_alias` hits `TargetA.greet/2`, `after_alias` hits `TargetB.greet/1`.
+    const before_alias = elixirDefinitionInContainer(&snap, "Caller", "before_alias", "function", "before_alias/0").?;
+    const after_alias = elixirDefinitionInContainer(&snap, "Caller", "after_alias", "function", "after_alias/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, before_alias, greet_a));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, before_alias, greet_b));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, after_alias, greet_b));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, after_alias, greet_a));
+
+    // Multi-alias `Alpha.{Beta, Gamma.Delta}` resolves both.
+    const multi_call = elixirDefinitionInContainer(&snap, "Caller", "multi_call", "function", "multi_call/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, multi_call, fb));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, multi_call, fd));
+
+    // `defdelegate` evaluates default helper, resolves local callers at `min_arity`,
+    // delegates to `only_one/2` (full arity, NOT `only_one/1`), and rejects macros and `defp`.
+    const default_helper = elixirDefinitionInContainer(&snap, "Caller", "default_helper", "function", "default_helper/0").?;
+    const del = elixirDefinitionInContainer(&snap, "Caller", "del", "function", "del/2").?;
+    try testing.expectEqualStrings("defdelegate", del.extension.get("elixir.construct").?);
+    try testing.expectEqualStrings("1", del.extension.get("elixir.min_arity").?);
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, del, default_helper));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, del, only_one_2));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, del, only_one_1));
+
+    const call_del = elixirDefinitionInContainer(&snap, "Caller", "call_del", "function", "call_del/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, call_del, del));
+
+    const bad_mac = elixirDefinitionInContainer(&snap, "Caller", "bad_mac", "function", "bad_mac/1").?;
+    try expectElixirCallUnresolved(&snap, bad_mac, "mac", "cannot target a `defmacro`");
+    const bad_priv = elixirDefinitionInContainer(&snap, "Caller", "bad_priv", "function", "bad_priv/1").?;
+    try expectElixirCallUnresolved(&snap, bad_priv, "secret", "private");
+
+    // `__MODULE__.pub_self` resolves; `__MODULE__.priv_self` stays unresolved without qualifier.
+    const pub_self = elixirDefinitionInContainer(&snap, "Caller", "pub_self", "function", "pub_self/1").?;
+    const priv_self = elixirDefinitionInContainer(&snap, "Caller", "priv_self", "function", "priv_self/1").?;
+    const self_calls = elixirDefinitionInContainer(&snap, "Caller", "self_calls", "function", "self_calls/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, self_calls, pub_self));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, self_calls, priv_self));
+    const unres_priv = elixirUnresolvedCall(&snap, self_calls, "priv_self").?;
+    try testing.expect(unres_priv.claim.relationship.target.designator.qualifier == null);
+
+    // Nested `defmodule Sub.Leaf` auto-aliases `Sub -> Caller.Sub`; `Elixir.Detached` stays top-level `Detached`.
+    const call_nested = elixirDefinitionInContainer(&snap, "Caller", "call_nested", "function", "call_nested/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, call_nested, leaf));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, call_nested, detached_go));
+
+    // In-clause rebinding of `TargetA` stays conservatively unresolved across branches.
+    const branch_rebound = elixirDefinitionInContainer(&snap, "Caller", "branch_rebound", "function", "branch_rebound/2").?;
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, branch_rebound, greet_a));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, branch_rebound, greet_b));
+
+    // Sequential `import TargetA, only: [greet: 1]` replaced `[greet: 1, only_one: 1]`:
+    // `greet(default_helper())` resolves to `TargetA.greet/2` and walks `default_helper()`,
+    // while `only_one(x)` is no longer imported and stays unresolved.
+    const kept_import = elixirDefinitionInContainer(&snap, "Caller", "kept_import", "function", "kept_import/0").?;
+    const dropped_import = elixirDefinitionInContainer(&snap, "Caller", "dropped_import", "function", "dropped_import/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, kept_import, greet_a));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, kept_import, default_helper));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, dropped_import, only_one_1));
+    try expectElixirCallUnresolved(&snap, dropped_import, "only_one", "no covered clause run");
+
+    // Imported `defmacro mac/1` resolves to `TargetA.mac/1` without walking `default_helper()`.
+    const imp_macro = elixirDefinitionInContainer(&snap, "Caller", "imp_macro", "function", "imp_macro/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, imp_macro, mac_a));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, imp_macro, default_helper));
+
+    // Pipe into macro (`default_helper() |> mac()`) does not walk `default_helper()` (Rule 4 disabled in clause; piped arg is macro syntax).
+    const pipe_into_macro = elixirDefinitionInContainer(&snap, "Caller", "pipe_into_macro", "function", "pipe_into_macro/0").?;
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, pipe_into_macro, default_helper));
+
+    // Sequential call after a macro (`mac(:x); TargetB.greet(1)`) withholds non-`Elixir.` alias resolution,
+    // while outer call before argument macro (`TargetB.greet(mac(:x))`) resolves both.
+    const post_macro_seq = elixirDefinitionInContainer(&snap, "Caller", "post_macro_seq", "function", "post_macro_seq/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, post_macro_seq, mac_a));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, post_macro_seq, greet_b));
+
+    const nested_macro_arg = elixirDefinitionInContainer(&snap, "Caller", "nested_macro_arg", "function", "nested_macro_arg/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, nested_macro_arg, greet_b));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, nested_macro_arg, mac_a));
+}
+
+test "elixir preserves calls around isolated module-level if/unless/for regions and OTP/ExUnit use allowlist" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/otp_and_regions.ex",
+        \\defmodule FormatterLike do
+        \\  defp helper(x), do: x
+        \\  for depth <- 1..4 do
+        \\    defp tab(data, unquote(depth)), do: {data, unquote(depth)}
+        \\  end
+        \\  defp tab(data, _depth), do: data
+        \\  if true do
+        \\    defp cond_fn(x), do: x
+        \\  else
+        \\    defp cond_fn(x), do: x
+        \\  end
+        \\  def format(x), do: {helper(x), tab(x, 1), cond_fn(x)}
+        \\end
+        \\
+        \\defmodule OpenImportBlocksIfRegion do
+        \\  import Mystery
+        \\  if true do
+        \\    defp f(x), do: x
+        \\  end
+        \\  def g(x), do: g_helper(x)
+        \\  defp g_helper(x), do: x
+        \\end
+        \\
+        \\defmodule MyWorker do
+        \\  def child_spec(arg), do: arg
+        \\  use GenServer, restart: :transient
+        \\  def start_link(arg), do: init(arg)
+        \\  def init(arg), do: {:ok, arg}
+        \\  def check_pre(arg), do: child_spec(arg)
+        \\end
+        \\
+        \\defmodule MySuiteTest do
+        \\  use ExUnit.Case, async: true
+        \\  setup do
+        \\    :ok
+        \\  end
+        \\  describe "helpers" do
+        \\    @tag :unit
+        \\    test "runs" do
+        \\      :ok
+        \\    end
+        \\  end
+        \\  defp fixture, do: :data
+        \\  def build, do: fixture()
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snap = try graph.publish();
+    defer snap.deinit();
+
+    // `FormatterLike`: `format -> helper` is a fact, while `tab/2` and `cond_fn/1` stay withheld/unresolved.
+    const fmt = elixirDefinitionInContainer(&snap, "FormatterLike", "format", "function", "format/1").?;
+    const fmt_helper = elixirDefinitionInContainer(&snap, "FormatterLike", "helper", "function", "helper/1").?;
+    const fmt_tab = elixirDefinitionInContainer(&snap, "FormatterLike", "tab", "function", "tab/2").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, fmt, fmt_helper));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, fmt, fmt_tab));
+    try testing.expect(elixirDefinitionInContainer(&snap, "FormatterLike", "cond_fn", "function", "cond_fn/1") == null);
+    try expectElixirCallUnresolved(&snap, fmt, "tab", "conditionally or dynamically defines");
+    try expectElixirCallUnresolved(&snap, fmt, "cond_fn", "conditionally or dynamically defines");
+
+    // `OpenImportBlocksIfRegion`: `if` under an open import withdraws `Kernel` meaning.
+    try testing.expect(elixirDefinitionInContainer(&snap, "OpenImportBlocksIfRegion", "g", "function", "g/1") == null);
+
+    // `MyWorker`: `init/1` after `use GenServer` resolves cleanly, while pre-`use` `child_spec/1` is marked split.
+    const start_link = elixirDefinitionInContainer(&snap, "MyWorker", "start_link", "function", "start_link/1").?;
+    const init_fn = elixirDefinitionInContainer(&snap, "MyWorker", "init", "function", "init/1").?;
+    const pre_cs = elixirDefinitionInContainer(&snap, "MyWorker", "child_spec", "function", "child_spec/1").?;
+    const check_pre = elixirDefinitionInContainer(&snap, "MyWorker", "check_pre", "function", "check_pre/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, start_link, init_fn));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, check_pre, pre_cs));
+    try expectElixirCallUnresolved(&snap, check_pre, "child_spec", "split or conflicting");
+
+    // `MySuiteTest`: `use ExUnit.Case` + `setup` + `describe`/`test` keep `build -> fixture` intact.
+    const build = elixirDefinitionInContainer(&snap, "MySuiteTest", "build", "function", "build/0").?;
+    const fixture = elixirDefinitionInContainer(&snap, "MySuiteTest", "fixture", "function", "fixture/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, build, fixture));
+
+    // Replacing `defdelegate` with `def` of the same name and arity preserves `EntityId`.
+    var id_graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer id_graph.deinit();
+    const id_unit = try id_graph.addSourceUnit("lib/del_id.ex", .elixir,
+        \\defmodule DelId do
+        \\  defdelegate run(x), to: Other
+        \\end
+        \\
+    );
+    _ = try analyzer.indexUnit(&id_graph, id_unit);
+    _ = try id_graph.setSourceUnitBytes(id_unit,
+        \\defmodule DelId do
+        \\  def run(x), do: x
+        \\end
+        \\
+    );
+    const id_out = try analyzer.indexUnit(&id_graph, id_unit);
+    try testing.expectEqual(@as(usize, 2), id_out.preserved);
+    try testing.expectEqual(@as(usize, 0), id_out.lost);
 }
