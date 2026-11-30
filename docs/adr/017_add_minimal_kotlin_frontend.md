@@ -179,8 +179,8 @@ targeting `T`'s covered method `m` **only when all of the following hold**:
 6. For a bare call `m()`, all of these hold:
    - no local binding anywhere in the enclosing method is named `m`. This
      covers parameters, `val`/`var` properties, destructuring declarations,
-     `for` variables, `catch` parameters, `when` subject variables, and local
-     `fun` declarations;
+     `for` variables, `catch` parameters, `when` subject variables, local
+     `fun` declarations, local classifier names and local type aliases;
    - the unit has no wildcard import (`import a.*`);
    - no explicit or aliased import introduces `m`;
    - the unit declares no top-level function, property, extension, class, or
@@ -243,7 +243,10 @@ and import resolution, Kotlin scripts (`.kts`), and Gradle/Maven build
 descriptors. Uncovered top-level and class-body declarations are reported per
 kind as `unsupported_construct` diagnostics; comments are skipped silently. A
 unit with parse errors yields `analysis_failed`, and a unit with no covered
-definition yields `confirmed_absence`.
+definition yields `confirmed_absence`. The pinned grammar rejects modern
+context parameter clauses. It can read a file-scope legacy `context(Receiver)`
+clause as an expression preceding a declaration. The frontend reports
+`analysis_failed` for this ambiguous file-scope shape as well.
 
 ### The boundary of exactness
 

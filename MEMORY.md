@@ -153,6 +153,10 @@ documents that own history, rationale, and evidence.
   ([capability matrix](docs/spec/capability_matrix.md#elixir); post-closure
   review findings are fixed in the
   [Plan 019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).
+- Kotlin covers top-level classes, interfaces, objects and non-extension
+  functions plus direct non-extension methods. Exact calls require the
+  same-unit, zero-parameter member rule in
+  [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md).
 - `Index.applyScan` registers every added unit before analyzing any, and
   `Upkeep` reanalyzes a unit that read a provider analyzed later in the same
   batch; scan renames and `Index.renameUnit` seed dependency propagation. So a

@@ -133,3 +133,32 @@ Stage 2 follows. The configured semidx preview identified the dispatch and
 existing integration seam at revision 191. Its language schema predates
 Kotlin, so parser internals and Kotlin AST evidence were read directly from
 the pinned local checkout.
+
+## Stage 2: Single-unit call evidence
+
+Completed after Stage 1 (`0d8b2a6`). The Kotlin frontend emits one claim per
+covered body call and uses the receiver, name, and applicability guards in
+ADR 017. The walker sets the nested callable guard before traversing a local
+function's default values. Object literals and nested local type bodies
+produce diagnostics without contributing calls. Unit, type, and local
+bindings are collected before deciding facts. The frontend emits no provider
+dependencies.
+
+- **Fixed during implementation review.** A local classifier can shadow a
+  method in a bare call. With kotlinc-jvm 2.4.21, `class T { fun m() =
+  "member"; fun run(): Any { class m; return m() } }` returned an instance
+  of `T$run$m`. The rule now checks local classifier and alias names.
+- **Grammar boundary.** Modern context parameters fail parsing at this pin.
+  A legacy file-scope clause can appear as a separate `context(...)` call
+  node. The frontend reports `analysis_failed` for that shape, preserving
+  prior claims as stale. Tests cover caller, target, and file-scope cases.
+- `zig fmt --check build.zig src tests` passed.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all` passed,
+  111/112 tests with one skip.
+- `zig build test --summary all` passed, 22/22 steps and 379/381 tests with
+  two skips, including the positive twins and the unresolved-call matrix.
+
+Stage 3 follows. The locally available external Evidence corpus is
+`apache/dubbo` at `df9c5e1`. Tracked paths and a working-tree walk found
+zero source units under a `build` or `.gradle` segment across all six
+indexed languages. The working tree was clean.

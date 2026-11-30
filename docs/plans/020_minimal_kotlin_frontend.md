@@ -204,7 +204,7 @@ Outputs:
     `suspend`;
 - explicit-stack local-binding collector (`parameter`, `property_declaration`,
   `multi_variable_declaration`, `for_statement`, `catch_block`, `when_subject`,
-  local `function_declaration`) and call walker tracking `in_lambda` state.
+  local `function_declaration`, local classifier and type alias names) and call walker tracking `in_lambda` state.
   That state is also set on entry to a local `function_declaration`, before
   its parameters, so it covers default argument expressions as well as the
   body. The walker does not enter object expressions or local class/object
@@ -225,8 +225,10 @@ Outputs:
     - type arguments (`this.ping<String>()`) and trailing lambdas;
     - members with parameters, type parameters, any annotation (including
       `@Deprecated(level = DeprecationLevel.HIDDEN)` and an aliased
-      annotation), a `context(...)` clause, or `suspend`, and a caller with a
-      `context(...)` clause;
+      annotation), or `suspend`;
+    - a target or caller with a `context(...)` clause publishes no facts.
+      The pinned grammar rejects modern context parameters; the frontend also
+      rejects legacy file-scope `context(Receiver)` parsed as an expression;
     - top-level calls;
     - types with supertypes, companion objects, or `data`;
     - overloads, including a zero-parameter `m()` beside overloads of `m`

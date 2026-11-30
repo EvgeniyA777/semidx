@@ -15,9 +15,10 @@ pub const capabilities: contract.Capabilities = .{
         .version = std.fmt.comptimePrint("plan-020+ts-abi{d}", .{ts.runtime_abi_version}),
     },
     .entity_roles = &.{ "class", "interface", "object", "function", "method" },
-    .relationship_kinds = &.{.defines},
+    .relationship_kinds = &.{ .defines, .calls },
     .coverage_note = "top-level classes, interfaces, objects and non-extension functions, " ++
-        "and their direct non-extension methods; function bodies are not analyzed yet",
+        "and their direct non-extension methods; body calls resolve only to an applicable " ++
+        "zero-parameter member in the same type and unit when receiver and name are established",
 };
 
 const eql = std.mem.eql;
@@ -138,6 +139,7 @@ fn signature(builder: *contract.BatchBuilder, node: ts.Node, name: []const u8, s
 const Container = struct {
     name: []const u8,
     index: u32,
+    node: ts.Node,
 };
 
 const Callable = struct {
@@ -181,6 +183,12 @@ pub fn analyze(builder: *contract.BatchBuilder, input: contract.FrontendInput, t
 
     var unsupported: Unsupported = .{};
     defer unsupported.seen.deinit(builder.gpa);
+    var bindings = try UnitBindings.collect(builder.gpa, root, source);
+    defer bindings.names.deinit(builder.gpa);
+    if (bindings.unsupported_context) {
+        try builder.addDiagnostic(.analysis_failed, "the pinned Kotlin parser does not support context clauses");
+        return;
+    }
     var declarations = root.namedChildren();
     while (declarations.next()) |node| {
         const role = typeRole(node, source) orelse continue;
@@ -188,10 +196,10 @@ pub fn analyze(builder: *contract.BatchBuilder, input: contract.FrontendInput, t
         const index = try addDefinition(builder, node, name, role, null, null, package, source);
         if (child(node, "primary_constructor") != null) try unsupported.note(builder, "primary_constructor");
         if (child(node, "class_body")) |body| {
-            try analyzeScope(builder, body, .{ .name = name, .index = index }, package, source, &unsupported);
+            try analyzeScope(builder, body, .{ .name = name, .index = index, .node = node }, package, source, &unsupported, &bindings);
         }
     }
-    try analyzeScope(builder, root, null, package, source, &unsupported);
+    try analyzeScope(builder, root, null, package, source, &unsupported, &bindings);
     if (builder.entities.items.len == 0) {
         try builder.addDiagnostic(.confirmed_absence, "the parsed unit declares no covered Kotlin definition");
     }
@@ -204,6 +212,7 @@ fn analyzeScope(
     package: ?[]const u8,
     source: []const u8,
     unsupported: *Unsupported,
+    bindings: *const UnitBindings,
 ) !void {
     var keys: std.StringHashMapUnmanaged(usize) = .empty;
     defer keys.deinit(builder.gpa);
@@ -238,7 +247,13 @@ fn analyzeScope(
     for (callables.items) |*callable| {
         if (keys.get(callable.key).? != 1) continue;
         callable.index = try addDefinition(builder, callable.node, callable.name, if (container == null) "function" else "method", callable.key, container, package, source);
-        if (child(callable.node, "function_body") != null) try unsupported.note(builder, "function body (calls pending)");
+    }
+    var scope_calls: ScopeCalls = .{};
+    defer scope_calls.deinit(builder.gpa);
+    if (container) |owner| try scope_calls.collect(builder.gpa, owner.node, scope, callables.items, source);
+    for (callables.items) |callable| {
+        if (callable.index == null) continue;
+        try recordCalls(builder, callable, container != null, &scope_calls, bindings, source, unsupported);
     }
 }
 
@@ -314,6 +329,294 @@ fn evidenceOf(unit: model.SourceUnitId, node: ts.Node, text: []const u8) model.S
         },
         .text = text,
     };
+}
+
+const NameSet = std.StringHashMapUnmanaged(void);
+
+fn addNodeName(names: *NameSet, gpa: Allocator, node: ?ts.Node, source: []const u8) !void {
+    if (node) |id| try names.put(gpa, identifierText(id, source), {});
+}
+
+fn addVariableNames(names: *NameSet, gpa: Allocator, declaration: ts.Node, source: []const u8) !void {
+    if (child(declaration, "variable_declaration")) |variable| {
+        try addNodeName(names, gpa, child(variable, "identifier"), source);
+    }
+    if (child(declaration, "multi_variable_declaration")) |destructuring| {
+        var parts = destructuring.namedChildren();
+        while (parts.next()) |part| {
+            if (kind(part, "variable_declaration")) try addNodeName(names, gpa, child(part, "identifier"), source);
+        }
+    }
+}
+
+const UnitBindings = struct {
+    names: NameSet = .empty,
+    wildcard: bool = false,
+    unsupported_context: bool = false,
+
+    fn collect(gpa: Allocator, root: ts.Node, source: []const u8) !UnitBindings {
+        var result: UnitBindings = .{};
+        errdefer result.names.deinit(gpa);
+        var forms = root.namedChildren();
+        while (forms.next()) |node| {
+            if (kind(node, "import")) {
+                if (child(node, "*") != null) {
+                    result.wildcard = true;
+                } else if (child(node, "identifier")) |alias| {
+                    try addNodeName(&result.names, gpa, alias, source);
+                } else if (child(node, "qualified_identifier")) |path| {
+                    var last: ?ts.Node = null;
+                    var parts = path.namedChildren();
+                    while (parts.next()) |part| {
+                        if (kind(part, "identifier")) last = part;
+                    }
+                    try addNodeName(&result.names, gpa, last, source);
+                }
+            } else if (kind(node, "property_declaration")) {
+                try addVariableNames(&result.names, gpa, node, source);
+            } else if (kind(node, "type_alias")) {
+                try addNodeName(&result.names, gpa, node.childByFieldName("type"), source);
+            } else if (kind(node, "call_expression")) {
+                // The grammar can misparse legacy `context(Receiver)` at file
+                // scope as a standalone expression. Kotlin permits no such
+                // expression at file scope in a regular .kt unit.
+                if (firstNamed(node)) |callee| {
+                    if (kind(callee, "identifier") and eql(u8, callee.text(source), "context")) {
+                        result.unsupported_context = true;
+                    }
+                }
+            } else {
+                try addNodeName(&result.names, gpa, node.childByFieldName("name"), source);
+            }
+        }
+        return result;
+    }
+};
+
+const Member = struct {
+    count: usize = 0,
+    index: ?u32 = null,
+    ineligible: ?[]const u8 = null,
+};
+
+const ScopeCalls = struct {
+    members: std.StringHashMapUnmanaged(Member) = .empty,
+    properties: NameSet = .empty,
+    blocked: ?[]const u8 = null,
+
+    fn deinit(self: *ScopeCalls, gpa: Allocator) void {
+        self.members.deinit(gpa);
+        self.properties.deinit(gpa);
+    }
+
+    fn collect(
+        self: *ScopeCalls,
+        gpa: Allocator,
+        owner: ts.Node,
+        body: ts.Node,
+        callables: []const Callable,
+        source: []const u8,
+    ) !void {
+        if (child(owner, "delegation_specifiers") != null) self.blocked = "the enclosing Kotlin type declares supertypes";
+        if (modifier(owner, source, "class_modifier", "data")) self.blocked = "the enclosing Kotlin type is data";
+        if (child(owner, "primary_constructor")) |constructor| {
+            if (child(constructor, "class_parameters")) |params| {
+                var nodes = params.namedChildren();
+                while (nodes.next()) |node| {
+                    if (child(node, "val") != null or child(node, "var") != null) {
+                        try addNodeName(&self.properties, gpa, child(node, "identifier"), source);
+                    }
+                }
+            }
+        }
+        var members = body.namedChildren();
+        while (members.next()) |node| {
+            if (kind(node, "function_declaration")) {
+                const id = node.childByFieldName("name") orelse continue;
+                const entry = try self.members.getOrPut(gpa, identifierText(id, source));
+                if (!entry.found_existing) entry.value_ptr.* = .{};
+                entry.value_ptr.count += 1;
+            } else if (kind(node, "property_declaration")) {
+                try addVariableNames(&self.properties, gpa, node, source);
+            } else if (kind(node, "companion_object")) {
+                self.blocked = "the enclosing Kotlin type declares a companion object";
+            } else if (kind(node, "class_declaration") or kind(node, "object_declaration")) {
+                self.blocked = "the enclosing Kotlin type declares a nested type";
+            }
+        }
+        for (callables) |callable| {
+            const index = callable.index orelse continue;
+            const entry = self.members.getPtr(callable.name).?;
+            entry.index = index;
+            entry.ineligible = memberIneligibility(callable.node, source);
+        }
+    }
+};
+
+fn memberIneligibility(node: ts.Node, source: []const u8) ?[]const u8 {
+    if (child(child(node, "function_value_parameters").?, "parameter") != null) return "the named Kotlin method declares value parameters";
+    if (child(node, "type_parameters") != null) return "the named Kotlin method declares type parameters";
+    if (child(node, "modifiers")) |mods| {
+        if (child(mods, "annotation") != null) return "the named Kotlin method has an annotation";
+    }
+    if (modifier(node, source, "function_modifier", "suspend")) return "the named Kotlin method is suspend";
+    return null;
+}
+
+fn firstNamed(node: ts.Node) ?ts.Node {
+    var children = node.namedChildren();
+    while (children.next()) |item| {
+        if (!isComment(item)) return item;
+    }
+    return null;
+}
+
+fn isOpaqueBody(node: ts.Node) bool {
+    return kind(node, "class_declaration") or kind(node, "object_declaration") or
+        kind(node, "companion_object") or kind(node, "object_literal");
+}
+
+fn collectLocalBindings(gpa: Allocator, declaration: ts.Node, source: []const u8) !NameSet {
+    var bindings: NameSet = .empty;
+    errdefer bindings.deinit(gpa);
+    var stack: std.ArrayList(ts.Node) = .empty;
+    defer stack.deinit(gpa);
+    // Exclude the caller's name itself. It is a member, not a local binding.
+    try appendChildren(&stack, gpa, declaration);
+    while (stack.pop()) |node| {
+        if (isOpaqueBody(node)) {
+            try addNodeName(&bindings, gpa, node.childByFieldName("name"), source);
+            continue;
+        }
+        if (kind(node, "variable_declaration") or kind(node, "parameter") or kind(node, "catch_block")) {
+            try addNodeName(&bindings, gpa, child(node, "identifier"), source);
+        } else if (kind(node, "function_declaration")) {
+            try addNodeName(&bindings, gpa, node.childByFieldName("name"), source);
+        } else if (kind(node, "type_alias")) {
+            try addNodeName(&bindings, gpa, node.childByFieldName("type"), source);
+        }
+        try appendChildren(&stack, gpa, node);
+    }
+    return bindings;
+}
+
+const Callee = struct {
+    shape: enum { bare, self, labeled_self, navigation, computed },
+    name: []const u8 = "",
+    written: []const u8 = "",
+
+    fn of(call: ts.Node, source: []const u8) Callee {
+        const callee = firstNamed(call) orelse return .{ .shape = .computed };
+        if (kind(callee, "identifier")) return .{ .shape = .bare, .name = identifierText(callee, source), .written = callee.text(source) };
+        if (!kind(callee, "navigation_expression")) return .{ .shape = .computed };
+        var parts = callee.namedChildren();
+        const receiver = firstNamed(callee) orelse return .{ .shape = .computed };
+        var last = receiver;
+        while (parts.next()) |part| {
+            if (!isComment(part)) last = part;
+        }
+        if (!kind(last, "identifier")) return .{ .shape = .computed };
+        const name = identifierText(last, source);
+        if (kind(receiver, "this_expression") and child(callee, ".") != null) {
+            return .{ .shape = if (child(receiver, "this") != null) .self else .labeled_self, .name = name, .written = last.text(source) };
+        }
+        return .{ .shape = .navigation, .name = name, .written = last.text(source) };
+    }
+};
+
+const CallDecision = union(enum) {
+    local: u32,
+    unresolved: []const u8,
+};
+
+fn resolveCall(
+    call: ts.Node,
+    callee: Callee,
+    member_context: bool,
+    nested_callable: bool,
+    scope: *const ScopeCalls,
+    unit: *const UnitBindings,
+    locals: NameSet,
+) CallDecision {
+    switch (callee.shape) {
+        .navigation => return .{ .unresolved = "Kotlin navigation or safe call has an unestablished receiver" },
+        .computed => return .{ .unresolved = "Kotlin call has a computed callee" },
+        .labeled_self => return .{ .unresolved = "Kotlin call uses a labeled this receiver" },
+        .bare, .self => {},
+    }
+    if (nested_callable) return .{ .unresolved = "Kotlin call is inside a lambda, anonymous function, or local function declaration" };
+    if (!member_context) return .{ .unresolved = "Kotlin call in a top-level function has no established member receiver" };
+    if (child(call, "type_arguments") != null) return .{ .unresolved = "Kotlin call passes explicit type arguments" };
+    if (child(call, "annotated_lambda") != null) return .{ .unresolved = "Kotlin call passes a trailing lambda" };
+    if (child(call, "value_arguments")) |args| {
+        if (child(args, "value_argument") != null) return .{ .unresolved = "Kotlin call passes value arguments whose types are unverified" };
+    }
+    if (scope.blocked) |reason| return .{ .unresolved = reason };
+    if (scope.properties.contains(callee.name)) return .{ .unresolved = "a Kotlin property competes for this member name" };
+    if (callee.shape == .bare) {
+        if (locals.contains(callee.name)) return .{ .unresolved = "a local Kotlin binding competes for this name" };
+        if (unit.wildcard) return .{ .unresolved = "a Kotlin wildcard import may introduce this name" };
+        if (unit.names.contains(callee.name)) return .{ .unresolved = "a Kotlin import or top-level declaration competes for this name" };
+    }
+    const member = scope.members.get(callee.name) orelse return .{ .unresolved = "no Kotlin method of this name is established in the enclosing type" };
+    if (member.count != 1) return .{ .unresolved = "the enclosing Kotlin type declares multiple functions with this name" };
+    const index = member.index orelse return .{ .unresolved = "the named Kotlin method is outside the covered declaration slice" };
+    if (member.ineligible) |reason| return .{ .unresolved = reason };
+    return .{ .local = index };
+}
+
+fn recordCalls(
+    builder: *contract.BatchBuilder,
+    from: Callable,
+    member_context: bool,
+    scope: *const ScopeCalls,
+    unit: *const UnitBindings,
+    source: []const u8,
+    unsupported: *Unsupported,
+) !void {
+    const body = child(from.node, "function_body") orelse return;
+    var locals = if (member_context) try collectLocalBindings(builder.gpa, from.node, source) else NameSet.empty;
+    defer locals.deinit(builder.gpa);
+    const Frame = struct { node: ts.Node, nested_callable: bool };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(builder.gpa);
+    try stack.append(builder.gpa, .{ .node = body, .nested_callable = false });
+    while (stack.pop()) |frame| {
+        const node = frame.node;
+        if (isOpaqueBody(node)) {
+            try unsupported.note(builder, node.kind());
+            continue;
+        }
+        const nested_callable = frame.nested_callable or kind(node, "lambda_literal") or
+            kind(node, "anonymous_function") or kind(node, "function_declaration");
+        if (kind(node, "call_expression")) {
+            const callee = Callee.of(node, source);
+            const decision = resolveCall(node, callee, member_context, nested_callable, scope, unit, locals);
+            var relationship: contract.DraftRelationship = .{
+                .kind = .calls,
+                .source = .{ .entity = from.index.? },
+                .target = undefined,
+                .evidence = evidenceOf(builder.unit, node, try builder.dupe(callee.written)),
+                .resolution = undefined,
+            };
+            switch (decision) {
+                .local => |target| {
+                    relationship.target = .{ .local = target };
+                    relationship.resolution = .{ .fact = .{ .method = "applicable zero-parameter member in the enclosing Kotlin type" } };
+                },
+                .unresolved => |reason| {
+                    relationship.target = .{ .designator = .{ .name = try builder.dupe(callee.name) } };
+                    relationship.resolution = .{ .unresolved = .{ .missing = .target_entity, .explanation = reason } };
+                },
+            }
+            try builder.addRelationship(relationship);
+        }
+        var i = node.namedChildCount();
+        while (i > 0) {
+            i -= 1;
+            try stack.append(builder.gpa, .{ .node = node.namedChild(i).?, .nested_callable = nested_callable });
+        }
+    }
 }
 
 const testing = std.testing;
@@ -397,4 +700,145 @@ test "Kotlin detects signature collisions and distinguishes parse failure from a
     defer broken.deinit();
     try testing.expectEqual(@as(usize, 1), diagnosticCount(broken, .analysis_failed, ""));
     try testing.expectEqual(@as(usize, 0), diagnosticCount(broken, .confirmed_absence, ""));
+}
+
+test "Kotlin resolves bare and explicit-this calls across covered owner roles and visibility" {
+    for ([_][]const u8{ "class", "interface", "object", "private class", "private interface", "private object" }) |declaration| {
+        const source = try std.fmt.allocPrint(testing.allocator, "{s} T {{\n fun m() = 1\n fun run() = m() + this.m(/* trivia */)\n}}\n", .{declaration});
+        defer testing.allocator.free(source);
+        var batch = try testBatch(source);
+        defer batch.deinit();
+        try testing.expectEqual(@as(usize, 0), batch.diagnostics.items.len);
+        const calls = batch.relationships.items[3..];
+        try testing.expectEqual(@as(usize, 2), calls.len);
+        for (calls) |call| {
+            try testing.expectEqual(model.RelationshipKind.calls, call.kind);
+            try testing.expect(call.resolution.isFact());
+            try testing.expectEqual(@as(u32, 1), call.target.local);
+            try testing.expectEqual(@as(u32, 2), call.source.entity);
+        }
+    }
+}
+
+test "Kotlin call evidence preserves reasons and designators for ineligible forms" {
+    const cases = [_]struct {
+        preamble: []const u8 = "",
+        owner: []const u8 = "class T",
+        members: []const u8 = "fun m() = 0",
+        run: []const u8,
+        reason: []const u8,
+        name: []const u8 = "m",
+        count: usize = 1,
+        facts: usize = 0,
+    }{
+        .{ .owner = "private class T", .members = "fun m(x: Int) = x", .run = "fun run() = this.m(\"x\")", .reason = "passes value arguments" },
+        .{ .run = "fun run(x: IntArray) = this.m(n = 1) + this.m(*x)", .reason = "passes value arguments", .count = 2 },
+        .{ .run = "fun run() = this.m<String>()", .reason = "explicit type arguments" },
+        .{ .run = "fun run() = this.m {}", .reason = "trailing lambda" },
+        .{ .members = "fun m(n: Int = 1) = n", .run = "fun run() = this.m()", .reason = "declares value parameters" },
+        .{ .members = "fun m(vararg n: Int) = n.size", .run = "fun run() = this.m()", .reason = "declares value parameters" },
+        .{ .members = "fun <X> m() = 0", .run = "fun run() = this.m()", .reason = "declares type parameters" },
+        .{ .members = "@Deprecated(\"x\", level = DeprecationLevel.HIDDEN) fun m() = 0", .run = "fun run() = this.m()", .reason = "has an annotation" },
+        .{ .preamble = "import kotlin.Deprecated as D", .members = "@D(\"x\") fun m() = 0", .run = "fun run() = this.m()", .reason = "has an annotation" },
+        .{ .members = "suspend fun m() = 0", .run = "fun run() = this.m()", .reason = "method is suspend" },
+        .{ .owner = "class T: I", .run = "fun run() = this.m()", .reason = "declares supertypes" },
+        .{ .owner = "data class T(val x: Int)", .run = "fun run() = this.m()", .reason = "type is data" },
+        .{ .members = "fun m() = 0\ncompanion object {}", .run = "fun run() = this.m()", .reason = "declares a companion" },
+        .{ .members = "fun m() = 0\nclass N {}", .run = "fun run() = this.m()", .reason = "declares a nested type" },
+        .{ .members = "fun m() = 0\nfun m(n: Int) = n\nfun m(k: Int) = k", .run = "fun run() = this.m()", .reason = "multiple functions" },
+        .{ .members = "fun m() = 0\nfun String.m() = length", .run = "fun run() = this.m()", .reason = "multiple functions" },
+        .{ .members = "fun String.m() = length", .run = "fun run() = this.m()", .reason = "outside the covered" },
+        .{ .members = "fun m() = 0\nval m = { 1 }", .run = "fun run() = this.m()", .reason = "property competes" },
+        .{ .owner = "class T(val m: () -> Int)", .run = "fun run() = this.m()", .reason = "property competes" },
+        .{ .run = "fun run(m: () -> Int) = m()", .reason = "local Kotlin binding" },
+        .{ .run = "fun run() { val `m` = { 1 }; m() }", .reason = "local Kotlin binding" },
+        .{ .run = "fun run() { fun m() = 1; m() }", .reason = "local Kotlin binding" },
+        .{ .run = "fun run() { class m; m() }", .reason = "local Kotlin binding" },
+        .{ .run = "fun run() { val (a, m) = pair; m() }", .reason = "local Kotlin binding" },
+        .{ .run = "fun run() { for (m in funcs) { m() } }", .reason = "local Kotlin binding" },
+        .{ .run = "fun run() { try {} catch (m: E) { m() } }", .reason = "local Kotlin binding" },
+        .{ .run = "fun run() = when (val m = fn) { else -> m() }", .reason = "local Kotlin binding" },
+        .{ .preamble = "import a.b.*", .run = "fun run() = m()", .reason = "wildcard import" },
+        .{ .preamble = "import a.b.m", .run = "fun run() = m()", .reason = "import or top-level declaration" },
+        .{ .preamble = "import a.b.x as m", .run = "fun run() = m()", .reason = "import or top-level declaration" },
+        .{ .preamble = "val m = { 1 }", .run = "fun run() = m()", .reason = "import or top-level declaration" },
+        .{ .run = "fun run() = this@T.m()", .reason = "labeled this" },
+        .{ .run = "fun run(a: Any?) = a?.m()", .reason = "unestablished receiver" },
+        .{ .run = "fun run(a: Any) = a.m()", .reason = "unestablished receiver" },
+        .{ .run = "fun run() = arr[0]()", .reason = "computed callee", .name = "" },
+        .{ .run = "fun run() = m()()", .reason = "computed callee", .name = "", .facts = 1 },
+        .{ .run = "fun run() = apply { m(); this.m() }", .reason = "inside a lambda", .count = 2 },
+        .{ .run = "fun run() { val f = fun() = m() }", .reason = "inside a lambda" },
+        .{ .run = "fun run() { fun helper() = m() }", .reason = "inside a lambda" },
+        .{ .run = "fun run(o: Other) { fun Other.helper() = this.m() + m(); o.helper() }", .reason = "inside a lambda", .count = 2 },
+        .{ .run = "fun run(o: Other) { fun Other.helper(x: String = this.m() + m()) = x; o.helper() }", .reason = "inside a lambda", .count = 2 },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(testing.allocator, "{s}\n{s} {{\n{s}\n{s}\n}}\n", .{ case.preamble, case.owner, case.members, case.run });
+        defer testing.allocator.free(source);
+        var batch = try testBatch(source);
+        defer batch.deinit();
+        var found: usize = 0;
+        var facts: usize = 0;
+        for (batch.relationships.items) |claim| {
+            if (claim.kind != .calls) continue;
+            if (claim.resolution.isFact()) facts += 1;
+            if (claim.resolution != .unresolved) continue;
+            if (!eql(u8, claim.target.designator.name, case.name)) continue;
+            try testing.expectEqual(@as(?[]const u8, null), claim.target.designator.qualifier);
+            if (std.mem.indexOf(u8, claim.resolution.unresolved.explanation, case.reason) != null) found += 1;
+        }
+        if (found != case.count) std.debug.print("Kotlin case {s}: expected {d} claims for {s}, found {d}\n", .{ case.run, case.count, case.reason, found });
+        try testing.expectEqual(case.count, found);
+        try testing.expectEqual(case.facts, facts);
+    }
+}
+
+test "Kotlin never walks local class or object bodies and does not resolve top-level calls" {
+    var batch = try testBatch(
+        \\fun top() = m()
+        \\class T {
+        \\    fun m() = 0
+        \\    fun run() {
+        \\        class Local {
+        \\            fun go() = ignoredClass()
+        \\        }
+        \\        val o = object: I {
+        \\            fun go() = ignoredObject()
+        \\        }
+        \\        this.m()
+        \\    }
+        \\}
+        \\
+    );
+    defer batch.deinit();
+    var facts: usize = 0;
+    var unresolved: usize = 0;
+    for (batch.relationships.items) |claim| {
+        if (claim.kind != .calls) continue;
+        if (claim.resolution.isFact()) {
+            facts += 1;
+        } else {
+            unresolved += 1;
+            try testing.expectEqualStrings("m", claim.target.designator.name);
+            try testing.expect(std.mem.indexOf(u8, claim.resolution.unresolved.explanation, "top-level function") != null);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), facts);
+    try testing.expectEqual(@as(usize, 1), unresolved);
+    try testing.expectEqual(@as(usize, 1), diagnosticCount(batch, .unsupported_construct, "class_declaration"));
+    try testing.expectEqual(@as(usize, 1), diagnosticCount(batch, .unsupported_construct, "object_literal"));
+}
+
+test "the pinned Kotlin parser fails closed on modern and legacy context declarations" {
+    for ([_][]const u8{
+        "class T {\n context(a: Other)\n fun m() = 0\n fun run() = this.m()\n}\n",
+        "class T {\n fun m() = 0\n context(a: Other)\n fun run() = this.m()\n}\n",
+        "context(Other)\nclass T {\n fun m() = 0\n fun run() = m()\n}\n",
+    }) |source| {
+        var batch = try testBatch(source);
+        defer batch.deinit();
+        try testing.expectEqual(@as(usize, 1), diagnosticCount(batch, .analysis_failed, ""));
+        try testing.expectEqual(@as(usize, 0), batch.relationships.items.len);
+    }
 }
