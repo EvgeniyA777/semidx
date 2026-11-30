@@ -101,7 +101,9 @@ callables of one container still produce the same name and signature (for
 example overloads that differ only in generic constraints), neither becomes a
 definition. Both are reported in one `unsupported_construct` diagnostic that
 names the collision, so the graph never holds two entities with the same
-identity. Type
+identity. Two covered types of one name in one file are withheld the same way,
+together with their methods, because a method's identity carries only its
+type's name. Type
 identity (`class`, `struct`, `enum`, `actor`, `protocol`) carries no signature;
 renaming a type loses identity for the type and its direct methods via the
 existing same-slot/same-name-elsewhere reporting.
@@ -198,7 +200,12 @@ method `m` **only when all of the following hold**:
 A call inside a closure is unresolved even when nothing in the unit seems to
 shadow `m`. A closure parameter or capture list can bind `m`, and a closure
 passed to a function from another file can be a result builder or carry another
-`self`. This slice does not model either case.
+`self`. This slice does not model either case. A call in the arguments of a
+freestanding macro expansion is unresolved for the same reason: the macro may
+rewrite it. Conditions 5 and 6 over-approximate the names in play. A generic
+parameter of `T` counts as a member of `T`, and a generic parameter of the
+calling method counts as a local binding, because `m()` may construct it. A
+wrapped property `x` also counts as `_x` and `$x`.
 
 A fact names the declaration selected by static resolution, as the Java
 frontend's call facts do. Overriding in a subclass and dynamic dispatch are not
@@ -238,7 +245,9 @@ properties (`property_declaration`), `typealias`, `associatedtype`, `operator`,
 conditional compilation blocks, `REFERENCES`, cross-file module and extension
 merging, `Package.swift` target discovery, and Xcode project files. Uncovered
 top-level and type-body declarations are reported per kind as
-`unsupported_construct` diagnostics; comments are skipped silently. A unit with
+`unsupported_construct` diagnostics; comments are skipped silently.
+Declarations between `#if` and `#endif` are not recorded, because their
+compilation condition is not evaluated. A unit with
 parse errors yields `analysis_failed`, and a unit with no covered definition
 yields `confirmed_absence`.
 

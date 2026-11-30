@@ -297,7 +297,7 @@ defaults, and maxima the server validates.
 
 `freshness` is `current`, `stale`, or `any`. `resolution` is `any`, `fact`,
 `unresolved`, or `approximate`. `language` is `java`, `clojure`, `zig`,
-`python`, `elixir`, or `kotlin`.
+`python`, `elixir`, `kotlin`, or `swift`.
 `detail` is `compact` or `full`. `direction` is `incoming`, `outgoing`, or
 `both`. `max_response_bytes` defaults to 32000 (max 2000000).
 `role` is the frontend's role for a definition: for Zig `function` or

@@ -1,9 +1,9 @@
 ---
 title: "Minimal Swift frontend progress"
 doc_type: "progress_log"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
 updated: "2026-11-29"
 ---
 
@@ -239,3 +239,74 @@ diagnostics.
   one skip.
 
 Stage 4 follows.
+
+## Stage 4: End-to-end proof, documentation, closure
+
+Completed. The index test in `tests/vertical_slice_test.zig` indexes a
+SwiftPM-shaped tree. `Package.swift`, `Sources/Demo/Main.swift`, and
+`Sources/Demo/Peer.swift` are units, and `.build/`, `.swiftpm/`, and
+`DerivedData/` are skipped. The test checks:
+- `run` holds two facts to `Box.pick`, and the tree holds no other call
+  fact;
+- `Peer.swift`'s global `pick` and `peer` receive no call relationships;
+- `top -> peer` is unresolved, and so is `Open.go -> helper`, even though
+  `Peer.swift` extends `Open`;
+- `Package.swift` is `confirmed_absence`;
+- an edit to `Peer.swift` is one frontend invocation that keeps `peer`'s id;
+- a broken `Main.swift` reports `analysis_failed` and leaves both facts
+  stale.
+
+The manual `semidx-mcp` run used a temporary SwiftPM root with
+`Package.swift`, `Sources/Demo/`, `Tests/DemoTests/`, and
+`.build/debug/Generated.swift`:
+- **`semidx_sync`:** 4 Swift units, `.build` excluded, 1 `confirmed_absence`
+  (the manifest), and 3 `unsupported_construct`.
+- **`semidx_outline`:** `Sources/` holds 2 units with 4 top-level
+  definitions, and `Tests/` holds 1.
+- **`semidx_repo_map language=swift`:** `Box` and `top` in `Main.swift`, `pick`
+  and `peer` in `Peer.swift`, and `DemoTests` in the test file.
+- **`semidx_references name=pick`:** two `CALLS` facts from `run` to
+  `Box.pick` (id 6). The global `pick` (id 9) has no relationships. The test's
+  `pick("x")` appears once in `unresolved_mentions`, with the reason "the
+  enclosing type is not private or fileprivate".
+
+Documents aligned at closure:
+- capability matrix (source units, exclusions, and a `## Swift` section);
+- `SPEC.md` implemented-slices row;
+- `MEMORY.md`, compressed back to 349 lines from the 355 it had reached;
+- `RULES.md` (171 lines), `README.md`, and `docs/mcp/local_preview.md`;
+- ADR 018, which now records three implementation decisions: type-name
+  collisions, declarations inside `#if`, and the over-approximations for
+  macro arguments, generic parameters, and wrapped properties;
+- new [Follow-up 025](../followups/025_swift_module_and_extension_resolution.md)
+  and its index row.
+
+No shared-core kind, `GLOSSARY.md` term, or `CORE.md` entry was needed.
+
+- `zig fmt --check build.zig src tests` passed.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all` passed,
+  113/114 tests with one skip.
+- `zig build test --summary all` passed, 22/22 steps and 393/395 tests with
+  two skips.
+- `zig build test-mcp --summary all` passed, 11/11 steps and 85/86 tests with
+  one skip.
+- `zig build preview-gate` exited 0, and every gate line reads `hard pass`.
+  The build runner also prints `failed command:` lines beside the gate steps'
+  stderr observations. Why was not established; the exit status and the gate
+  lines are the evidence.
+- `./scripts/check-readme-stewardship.sh --all`,
+  `./scripts/check-plan-status.sh`, and `./scripts/check-register-status.sh`
+  passed.
+- `wc -l RULES.md` gives 171.
+
+Residual risk:
+- The pinned grammar's additive-operator parse loses facts such as
+  `x + m()`, but never creates one.
+- The `body_macro` condition cannot be exercised while the grammar rejects
+  body macros.
+- Member and binding collection is a fixed list of grammar shapes. A binding
+  form this list misses would let a shadowed bare call resolve to the member.
+  The 21 tested shadowing forms are the current evidence.
+
+The branch `swift` holds this plan's commits in its own worktree. It reaches
+`dev` on operator command.

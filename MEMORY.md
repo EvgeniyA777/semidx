@@ -40,18 +40,18 @@ documents that own history, rationale, and evidence.
   [ADR 006](docs/adr/006_allow_narrow_zig_member_definitions_and_local_import_calls.md)
   admits direct container-member definitions and exact relative-import calls,
   not general member lookup, dispatch, package imports, or shared-core imports.
-- [ADR 015](docs/adr/015_add_minimal_python_frontend.md) admits a minimal Python
-  frontend (Plan 018) and excludes `.venv`, `venv`, `.tox`, `.nox` from scans.
-- [ADR 016](docs/adr/016_add_minimal_elixir_frontend.md) admits a minimal Elixir
-  frontend (Plan 019) and excludes Mix's `deps` and `_build` from scans.
-- [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md) admits a minimal Kotlin
-  frontend (Plan 020) and excludes `.gradle` and `build` by directory name.
+- Minimal frontends: [ADR 015](docs/adr/015_add_minimal_python_frontend.md)
+  Python, [ADR 016](docs/adr/016_add_minimal_elixir_frontend.md) Elixir,
+  [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md) Kotlin, and
+  [ADR 018](docs/adr/018_add_minimal_swift_frontend.md) Swift. Each also excludes
+  its toolchain's build directories from default scans
+  ([capability matrix](docs/spec/capability_matrix.md#source-ingestion)).
 
 ## Implementation Reality
 
 - The source tree contains the rebuilt first vertical slice: an in-memory graph
-  over Java, Clojure, Zig, Python, Elixir, and Kotlin source units under `src/`, `tests/`,
-  and `fixtures/`.
+  over Java, Clojure, Zig, Python, Elixir, Kotlin, and Swift source units under
+  `src/`, `tests/`, and `fixtures/`.
 - Main commands: `zig build test-core`, `zig build test`,
   `zig fmt --check build.zig src tests`, `zig build run -- <files>`,
   `zig build mcp -- --root <dir>`, `zig build test-mcp`, `zig build dogfood`,
@@ -75,8 +75,8 @@ documents that own history, rationale, and evidence.
   frontend contract, graph, dependencies, reconcile, and index orchestration.
   `zig build test-core` must pass with `-Dgrammars-dir=/nonexistent`.
 - `src/frontend/tree_sitter.zig` is the only C ABI adapter.
-  `src/frontends/{java,clojure,zig,python,elixir,kotlin}.zig` translate language syntax
-  into shared core assertions plus extension payloads.
+  `src/frontends/{java,clojure,zig,python,elixir,kotlin,swift}.zig` translate
+  language syntax into shared core assertions plus extension payloads.
 - `src/root.zig` assembles the `Index`; `src/main.zig` is a developer inspection
   command whose output is not a contract.
 - Source-unit identity is not path identity. The source registry preserves a
@@ -130,10 +130,10 @@ documents that own history, rationale, and evidence.
   on-demand and static imports never resolve. An import the frontend records is
   consumed evidence, not an unsupported construct: only a non-static on-demand
   import, which records nothing, carries an `unsupported_construct` diagnostic.
-  A name declared out of the unit's
-  scope is unresolved for its own stated reason, distinct from a name nothing
-  declares. Provider removal, rename, or relevant export change reanalyzes
-  dependents, and a package's importers are reanalyzed with its declarers.
+  A name declared out of the unit's scope is unresolved for its own stated
+  reason, distinct from a name nothing declares. Provider removal, rename, or
+  relevant export change reanalyzes dependents, and a package's importers are
+  reanalyzed with its declarers.
 - Zig covers top-level `fn` definitions, top-level container declarations bound
   directly to struct/enum/union/opaque expressions, and named `fn` members
   directly inside them (`container_path` = container name). In every covered
@@ -151,16 +151,16 @@ documents that own history, rationale, and evidence.
   positions when `Kernel` meaning is established; untrusted definition macros
   withhold declarations (including `Kernel` imported through an atom or alias),
   required atoms guard remote arguments, and in-clause macro expansion withdraws
-  `Kernel`/remote argument walking for that clause, including when an unresolved receiver may expand to `Kernel`
-  ([capability matrix](docs/spec/capability_matrix.md#elixir); post-closure
-  review findings are fixed in the
-  [Plan 019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).
+  `Kernel`/remote argument walking for that clause, including when an
+  unresolved receiver may expand to `Kernel` ([matrix](docs/spec/capability_matrix.md#elixir);
+  review fixes in the [Plan 019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).
 - Kotlin covers top-level classes, interfaces, objects and non-extension
-  functions plus direct non-extension methods. Exact calls require the
-  same-unit, zero-parameter member rule in
-  [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md). See the
-  [capability matrix](docs/spec/capability_matrix.md#kotlin) for the grammar and
-  compiler-plugin boundaries.
+  functions plus direct non-extension methods; exact calls require ADR 017's
+  same-unit, zero-parameter member rule ([matrix](docs/spec/capability_matrix.md#kotlin)
+  has the grammar and compiler-plugin boundaries).
+- Swift covers top-level types, protocols, and functions plus direct methods; a
+  call is a fact only inside a closed `private`/`fileprivate` class or struct
+  under ADR 018's six conditions ([matrix](docs/spec/capability_matrix.md#swift)).
 - `Index.applyScan` registers every added unit before analyzing any, and
   `Upkeep` reanalyzes a unit that read a provider analyzed later in the same
   batch; scan renames and `Index.renameUnit` seed dependency propagation. So a
@@ -226,12 +226,14 @@ documents that own history, rationale, and evidence.
 - No published semantic contract version. Current core admissions are
   unversioned implementation guidance only.
 - No admitted shared-core `module` or `IMPORTS`.
-- Fixture coverage for Java, Clojure, Zig, Python, Elixir, and Kotlin is
+- Fixture coverage for Java, Clojure, Zig, Python, Elixir, Kotlin, and Swift is
   scoped in the [preview capability matrix](docs/spec/capability_matrix.md).
 - No Python imports, cross-unit names, attribute or `self` calls, decorator
   semantics, or module-level call analysis ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
 - No Elixir `use` expansion, aliases, imports, remote/cross-unit calls,
   `defdelegate`, protocols, behaviours, or templates ([Follow-up 023](docs/followups/023_elixir_cross_unit_and_macro_surface.md)).
+- No Swift `extension` merging, module or cross-file calls, `init`/properties, or
+  macro and `#if` evaluation ([Follow-up 025](docs/followups/025_swift_module_and_extension_resolution.md)).
 - No Java on-demand or static import resolution, qualified names, nested classes,
   inherited target selection, classpath symbols, enum/record/annotation targets,
   interface constants, or build descriptors: cross-module visibility a build
@@ -291,9 +293,8 @@ documents that own history, rationale, and evidence.
   class-name-qualified calls dominate what stays unresolved, and a supertype with
   no indexed source keeps every simple type name in that class body unresolved
   ([020](docs/followups/020_java_external_supertype_leaves_the_chain_open.md));
-  definition renames
-  are identity loss; a file moved and changed in one rescan loses identity;
-  dependency invalidation is intentionally coarse and
+  definition renames are identity loss; a file moved and changed in one rescan
+  loses identity; dependency invalidation is intentionally coarse and
   transitive; a Zig importer of a relative file that did not exist when it was
   analyzed is not reanalyzed when it appears (unresolved, never false); unit ids
   and interned strings are not reclaimed while the graph lives;
@@ -302,22 +303,16 @@ documents that own history, rationale, and evidence.
 
 ## Near-Term Priorities
 
-- `v0.1.0-preview.4` is the current source-built preview; Plan 009 remains the
-  preview.3 release boundary and Plans 010-014 are published in preview.4.
 - The project is on the adoption track: work is chosen because it moves semidx
   toward the audience named in
   [the adoption strategy](docs/design/002_product_adoption_strategy.md), not
   because it improves semidx's view of itself. Dogfood-only coverage such as
   [006](docs/followups/006_zig_cross_unit_and_member_calls.md) sits behind that.
-- [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python) and
-  [Plan 019](docs/plans/019_minimal_elixir_frontend.md) (Elixir) completed ahead
-  of Plan 017; all post-closure Elixir review findings are fixed
-  ([019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).
-- [Plan 020](docs/plans/020_minimal_kotlin_frontend.md) (Kotlin) delivered
-  [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md)
-  ([020 log](docs/reports/020_minimal_kotlin_frontend_progress.md)).
-  [Plan 021](docs/plans/021_minimal_swift_frontend.md) (Swift) remains
-  blocked on its own [readiness and acceptance requirements](docs/reports/021_minimal_swift_frontend_progress.md).
+- Plans 018-021 (Python, Elixir, Kotlin, Swift) completed ahead of Plan 017
+  ([019](docs/reports/019_minimal_elixir_frontend_progress.md),
+  [020](docs/reports/020_minimal_kotlin_frontend_progress.md),
+  [021](docs/reports/021_minimal_swift_frontend_progress.md) logs); all
+  post-closure Elixir review findings are fixed.
 - [Roadmap adoption levels](docs/design/001_project_roadmap.md#adoption-levels)
   prioritize task value, context cost, Java relationships, installation, and
   sustained local sessions, with early memory screening.
@@ -346,10 +341,9 @@ documents that own history, rationale, and evidence.
 
 ## Current Evidence Pointers
 
-- Plans 001-014 history lives in one progress log per plan under
-  [docs/reports/](docs/reports/), with preview notes in
-  [docs/releases/](docs/releases/); current preview:
-  [v0.1.0-preview.4](docs/releases/v0.1.0-preview.4.md).
+- Each plan's history lives in its progress log under [docs/reports/](docs/reports/),
+  with preview notes in [docs/releases/](docs/releases/) (current:
+  [v0.1.0-preview.4](docs/releases/v0.1.0-preview.4.md)).
 - Active follow-ups: [docs/followups/README.md](docs/followups/README.md).
 - Product direction: [docs/design/001_project_roadmap.md](docs/design/001_project_roadmap.md),
   [docs/design/002_product_adoption_strategy.md](docs/design/002_product_adoption_strategy.md).

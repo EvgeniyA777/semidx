@@ -6536,3 +6536,90 @@ test "elixir Upkeep reader hints bound reanalyses on edits, late providers, dupl
         }));
     }
 }
+
+test "Swift SwiftPM-shaped indexing records closed-type facts and never resolves calls across files" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    const main_path = "Sources/Demo/Main.swift";
+    const peer_path = "Sources/Demo/Peer.swift";
+    try tree.write(main_path,
+        \\func top() { peer() }
+        \\private struct Box {
+        \\    func pick(_ n: Int) -> String { "member" }
+        \\    func run() -> String { _ = self.pick(1); return pick(2) }
+        \\}
+        \\struct Open {
+        \\    func helper() {}
+        \\    func go() { helper() }
+        \\}
+        \\
+    );
+    try tree.write(peer_path,
+        \\func pick(_ s: String) -> String { "global" }
+        \\func peer() {}
+        \\extension Open { func helper(x: Int = 0) {} }
+        \\
+    );
+    try tree.write("Package.swift", "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Demo\")\n");
+    try tree.write(".build/debug/Generated.swift", "func generated() {}\n");
+    try tree.write(".swiftpm/xcode/Cached.swift", "func cached() {}\n");
+    try tree.write("DerivedData/Demo/Built.swift", "func built() {}\n");
+
+    const initial = try tree.rescan();
+    try testing.expectEqual(@as(usize, 3), initial.added);
+    const baseline = tree.invocations();
+    try testing.expectEqual(@as(usize, 3), baseline);
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const top = before.findDefinition(main_path, "top").?;
+    const run = before.findDefinition(main_path, "run").?;
+    const go = before.findDefinition(main_path, "go").?;
+    const member = before.findDefinition(main_path, "pick").?;
+    const global = before.findDefinition(peer_path, "pick").?;
+    const peer = before.findDefinition(peer_path, "peer").?;
+    const member_calls: semidx.core.Snapshot.RelationshipFilter = .{
+        .kind = .calls,
+        .source = run.id,
+        .target = member.id,
+        .resolution = .fact,
+    };
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(member_calls));
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = global.id }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = peer.id }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = top.id,
+        .designator = "peer",
+        .resolution = .unresolved,
+    }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = go.id,
+        .designator = "helper",
+        .resolution = .unresolved,
+    }));
+    try testing.expectEqual(@as(usize, 1), before.countDiagnostics(.confirmed_absence));
+    try testing.expectEqual(@as(usize, 0), before.countApproximateAssertions());
+
+    try tree.write(peer_path, "func pick(_ s: String) -> String { \"edited\" }\nfunc peer() { _ = 1 }\n");
+    const edit = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), edit.changed);
+    try testing.expectEqual(@as(usize, 2), edit.unchanged);
+    try testing.expectEqual(baseline + 1, tree.invocations());
+    var after = try tree.index.publish();
+    defer after.deinit();
+    try testing.expectEqual(peer.id, after.findDefinition(peer_path, "peer").?.id);
+    try testing.expectEqual(@as(usize, 2), after.countRelationships(member_calls));
+
+    try tree.write(main_path, "private struct Box { func run(\n");
+    _ = try tree.rescan();
+    var broken = try tree.index.publish();
+    defer broken.deinit();
+    try testing.expectEqual(@as(usize, 1), broken.countDiagnostics(.analysis_failed));
+    try testing.expect(broken.findDefinition(main_path, "run") == null);
+    try testing.expectEqual(@as(usize, 0), broken.countRelationships(member_calls));
+    var stale_calls = member_calls;
+    stale_calls.freshness = .stale;
+    try testing.expectEqual(@as(usize, 2), broken.countRelationships(stale_calls));
+}

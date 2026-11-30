@@ -43,9 +43,9 @@ Producer `source-ingestion`.
 
 | Aspect | Current behavior |
 | --- | --- |
-| Source units | Files under `--root` ending in `.java`, `.clj`, `.cljc`, `.zig`, `.py`, `.ex`, `.exs`, or `.kt`. Python stubs (`.pyi`), Elixir templates (`.eex`, `.heex`, `.leex`), and Kotlin scripts (`.kts`) are not source units. Other files are not source units and produce no diagnostic. |
+| Source units | Files under `--root` ending in `.java`, `.clj`, `.cljc`, `.zig`, `.py`, `.ex`, `.exs`, `.kt`, or `.swift`. Python stubs (`.pyi`), Elixir templates (`.eex`, `.heex`, `.leex`), Kotlin scripts (`.kts`), Swift interfaces (`.swiftinterface`), and Objective-C sources and headers (`.m`, `.mm`, `.h`) are not source units. Other files are not source units and produce no diagnostic. |
 | Facts | The repository entity, one `file` entity per unit, and `repository CONTAINS file`. |
-| Excluded directories (policy, no diagnostic) | `.git`, `.zig-cache`, `zig-out`, `.cache`, `.cpcache`, `node_modules`, `target`, `.tree-sitter-grammars`, `.jdtls-toolchain`, `.lsp-toolchain`, `.scip-toolchain`, `.scip-java-toolchain`, the Python environment directories `.venv`, `venv`, `.tox`, `.nox`, Mix's `deps` and `_build`, and Gradle's `.gradle` and `build`. The names apply to directories across all languages. Ignore files such as `.gitignore` are not read. |
+| Excluded directories (policy, no diagnostic) | `.git`, `.zig-cache`, `zig-out`, `.cache`, `.cpcache`, `node_modules`, `target`, `.tree-sitter-grammars`, `.jdtls-toolchain`, `.lsp-toolchain`, `.scip-toolchain`, `.scip-java-toolchain`, the Python environment directories `.venv`, `venv`, `.tox`, `.nox`, Mix's `deps` and `_build`, Gradle's `.gradle` and `build`, Swift Package Manager's `.build` and `.swiftpm`, and Xcode's `DerivedData`. The names apply to directories across all languages. Ignore files such as `.gitignore` are not read. |
 | Unsupported | Symbolic links are reported and never followed. |
 | Unavailable | A file at or above 4 MiB, a directory deeper than 64 levels, units beyond 20,000, and unreadable files or directories are reported and not ingested. |
 | Identity | A unit's identity is not its path. A path present in two scans is the same unit; a unit that disappeared corresponds to exactly one new unit with identical content and language (a move). A file that moved and changed in one rescan is a removal plus an addition; ambiguous moves are reported, not resolved. |
@@ -151,6 +151,23 @@ Producer `frontend.kotlin`. Coverage is scoped by
 | Confirmed absence | A parsed unit with no covered definition. |
 | Identity | A callable key uses its name and normalized written parameter types, including `vararg`. Body, parameter-name and default-expression edits preserve identity. Type, arity, vararg and owner changes break correspondence. |
 | Known false negatives | [Follow-up 024](../followups/024_kotlin_package_and_receiver_coverage.md) covers package, applicability, extensions, and receiver semantics. Static resolution names a declaration. Runtime dispatch and compiler-plugin rewrites or synthesis are outside the slice. |
+
+## Swift
+
+Producer `frontend.swift`. Coverage is scoped by
+[ADR 018](../adr/018_add_minimal_swift_frontend.md) and verified in the
+[Plan 021 progress log](../reports/021_minimal_swift_frontend_progress.md).
+
+| Aspect | Current behavior |
+| --- | --- |
+| Definitions (facts) | Top-level `class`, `struct`, `enum`, `actor`, `protocol`, and `func` declarations, plus direct methods of covered types and protocol requirements. The `swift` extension carries `construct`, `access`, `supertypes`, `static`, `async`, and `throws` labels where applicable. |
+| Relationships (facts) | The `DEFINES` edges connect the file to covered top-level declarations and covered types to their direct methods. A bare, `self.`, or `Self.` call in a covered method of a `private` or `fileprivate` `class` or `struct` resolves to that type's one covered method of that name only under [ADR 018](../adr/018_add_minimal_swift_frontend.md#calls)'s six conditions. The type must be closed: no inheritance, attributes, or body macro. The unit must have no `#if`, no `extension` naming it, no `typealias` with an `extension`, and no top-level macro. Neither method may carry an attribute, and the static and instance context must match. The call must not be shadowed by a local binding and must not sit inside a closure or macro argument. |
+| Unresolved | Every other call in covered bodies, each with its own reason: calls in `enum`, `actor`, and non-private types, in top-level functions, in closures, and in macro arguments, plus overloaded or shadowed names and attribute or context mismatches. Receiver calls (`obj.m()`) and implicit members (`.m()`) carry their final name without a qualifier. Computed callees and freestanding macro expansions carry an empty name. The pinned grammar parses `a + m()` as a call of `a + m`, so such a call has an empty name. |
+| Unsupported | `extension`, `import`, properties, `init`, `deinit`, `subscript`, `typealias`, `associatedtype`, operators and operator functions, enum cases, nested types (in a type body or a function body), freestanding macros at file scope, and `#if` conditional compilation. Declarations between `#if` and `#endif` are not recorded. Duplicate signatures in one type and covered types with colliding names are withheld with a diagnostic. |
+| Analysis failed | Parser errors, including a freestanding macro expansion in a type body, which the pinned grammar does not parse. |
+| Confirmed absence | A parsed unit with no covered definition, such as a `Package.swift` manifest. |
+| Identity | A callable key is `[static ]name(label:Type,...)[ async][->Return]`. Body and internal parameter-name edits preserve identity. Label, parameter-type, return-type, `async`, `static`, and type-name changes break correspondence. |
+| Known false negatives | [Follow-up 025](../followups/025_swift_module_and_extension_resolution.md) covers module-scoped extensions, cross-file and `internal` calls, `enum` and `actor` member lookup, and macros. Static resolution names a declaration; subclass overriding and dynamic dispatch are not recorded. |
 
 ## MCP Output (`semidx-mcp`)
 

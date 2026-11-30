@@ -37,7 +37,7 @@ honest semantic context that is local, queryable, and explicit about its limits.
 
 **Status: first vertical slice, `0.1.0-preview.4`.** semidx currently ships as a
 source-built local MCP stdio preview called `semidx-mcp`. It indexes Java,
-Clojure, Zig, Python, Elixir, and Kotlin source with coverage limited to the
+Clojure, Zig, Python, Elixir, Kotlin, and Swift source with coverage limited to the
 constructs documented in the capability matrix. Unsupported and unresolved
 cases remain visible.
 

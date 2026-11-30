@@ -135,6 +135,7 @@ publishes a contract, and none admits a shared-core `module` or `IMPORTS`.
 | Minimal Python frontend | [015](docs/adr/015_add_minimal_python_frontend.md) | [018](docs/plans/018_minimal_python_frontend.md) | [018](docs/reports/018_minimal_python_frontend_progress.md) |
 | Minimal Elixir frontend | [016](docs/adr/016_add_minimal_elixir_frontend.md) | [019](docs/plans/019_minimal_elixir_frontend.md) | [019](docs/reports/019_minimal_elixir_frontend_progress.md) |
 | Minimal Kotlin frontend | [017](docs/adr/017_add_minimal_kotlin_frontend.md) | [020](docs/plans/020_minimal_kotlin_frontend.md) | [020](docs/reports/020_minimal_kotlin_frontend_progress.md) |
+| Minimal Swift frontend | [018](docs/adr/018_add_minimal_swift_frontend.md) | [021](docs/plans/021_minimal_swift_frontend.md) | [021](docs/reports/021_minimal_swift_frontend_progress.md) |
 
 A new slice adds one row here and states its coverage in the capability matrix.
 
