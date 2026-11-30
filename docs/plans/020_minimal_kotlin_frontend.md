@@ -137,8 +137,8 @@ Readiness check, 2026-11-28:
 
 - Constitution §3, §4, §6, §11: answered in ADR 017; no clause reinterpreted.
 - `CORE.md`: no shared-core kind admitted.
-- `SPEC.md`: owns target languages as an open requirement; Stage 4 updates only
-  the implementation paragraph.
+- `SPEC.md`: owns target languages as an open requirement; Stage 4 adds only
+  its row to the implemented-slices table.
 - `GLOSSARY.md`: no new durable vocabulary.
 - Capability matrix, `MEMORY.md`, `RULES.md`, `docs/mcp/local_preview.md`,
   `README.md`, follow-ups: aligned at Stage 4 closure.
