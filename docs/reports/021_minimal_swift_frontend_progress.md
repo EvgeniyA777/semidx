@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "completed"
 status: "completed"
 agent_action: "historical_reference_only"
-updated: "2026-11-29"
+updated: "2026-11-30"
 ---
 
 # 021: Minimal Swift Frontend Progress
@@ -310,3 +310,22 @@ Residual risk:
 
 The branch `swift` holds this plan's commits in its own worktree. It reaches
 `dev` on operator command.
+
+## Note, 2026-11-30: `failed command:` lines in the preview gate
+
+The `failed command:` lines from the Stage 4 `preview-gate` run do not report a
+failure. The Zig 0.16.0 build runner prints them after a successful step too:
+
+- After every step, whatever its result, `compiler/build_runner.zig` prints the
+  step's messages when the step wrote anything to stderr.
+- `std/Build/Step/Run.zig` stores the child's command line in
+  `result_failed_command` before it spawns the child, and does not clear it when
+  the child succeeds.
+- Under the default `verbose` error style, that printout ends with
+  `failed command: <cmd>` whenever the field is set.
+
+The gate's test steps write their `gate:`, `observation`, and `dogfood` lines
+to stderr on purpose. So each such step ends with the step tree and this line,
+while the build exits 0. A failed step makes the build exit 1. The `minimal`
+error styles leave the line out, but they also drop the command for a real
+failure, so the gate keeps the default.
