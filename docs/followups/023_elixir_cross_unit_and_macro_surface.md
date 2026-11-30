@@ -1,10 +1,10 @@
 ---
 title: "Elixir cross-unit, alias, import, and macro-expansion coverage"
 doc_type: "follow_up"
-lifecycle: "active"
-status: "open"
-agent_action: "use_as_input_for_future_plan_only"
-updated: "2026-11-29"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
+updated: "2026-11-30"
 ---
 
 # Elixir Cross-Unit, Alias, Import, And Macro-Expansion Coverage
@@ -20,7 +20,30 @@ the operator's choice of a minimal first Elixir slice, and recorded as residual
 risk in the
 [Plan 019 progress log](../reports/019_minimal_elixir_frontend_progress.md).
 
-## Current Behavior
+## Resolution
+
+[Plan 022](../plans/022_elixir_cross_unit_calls_and_module_narrowings.md)
+completed the cross-unit, lexical-directive, `defdelegate`, isolated-region, and
+standard OTP/`ExUnit.Case` `use` slice under
+[ADR 019](../adr/019_elixir_cross_unit_calls_and_module_narrowings.md):
+
+- source-ordered `alias`, `Prefix.{A, B}`, nested `defmodule` auto-aliasing,
+  `require`, and `import ..., only:` resolution across same-unit and visible
+  `.ex` cross-unit targets within Mix `main`/`test` and umbrella (`apps/<app>`)
+  boundaries, backed by `(module, callable)` reader hints and module/callable
+  `Upkeep` aspects;
+- narrowed Rule 5 argument walking for unrequired remote receivers, plus
+  isolated module-level `if`/`unless`/`for` clause regions;
+- `defdelegate` definitions, identity correspondence with `def`/`defp`, and
+  full-arity delegated `CALLS` facts; and
+- the Elixir 1.19.5 allowlist for `use` of `GenServer`, `Supervisor`,
+  `Application`, `Agent`, `Task`, and `ExUnit.Case`.
+
+This document is historical. Remaining Elixir macro, protocol, struct, capture,
+and build-descriptor gaps are split into
+[Follow-up 025](025_elixir_remaining_macro_and_protocol_surface.md).
+
+## Original Behavior
 
 The Elixir frontend resolves only same-module local calls in established code
 positions of modules whose `Kernel` meaning is established. Honest but

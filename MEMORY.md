@@ -46,6 +46,11 @@ documents that own history, rationale, and evidence.
   [ADR 018](docs/adr/018_add_minimal_swift_frontend.md) Swift. Each also excludes
   its toolchain's build directories from default scans
   ([capability matrix](docs/spec/capability_matrix.md#source-ingestion)).
+  [ADR 019](docs/adr/019_elixir_cross_unit_calls_and_module_narrowings.md)
+  (Plan 022) extends Elixir with lexical `alias`/`require`/`import ..., only:`,
+  narrowed Rule 5, isolated `if`/`unless`/`for` clause regions, the 6-module
+  OTP/`ExUnit.Case` `use` allowlist, `defdelegate`, and Mix-scoped `.ex`
+  cross-unit call resolution with `Upkeep` invalidation.
 
 ## Implementation Reality
 
@@ -117,23 +122,16 @@ documents that own history, rationale, and evidence.
   not hold returns empty rather than falling back to a scan; `kind`,
   `reference_query`, `resolution`, and `freshness` stay post-filters
   ([Plan 011](docs/plans/011_external_scale_graph_query_indexes.md)).
-- Java cross-unit references are graph facts only when ADR 004's exact rule
-  holds, the provider unit dependency is declared, and ADR 008's visibility
-  boundary permits it. A unit's scope is its **Java source root**: what remains
-  of its path once the directories its declared package spells and the file name
-  are removed from the end. Two units see each other when their source roots are
-  equal, or when the referring root is `<base>/src/test/<lang>` and the provider
-  is `<base>/src/main/<lang>` — that direction only. A unit whose path does not
-  spell its declared package has no source root, resolves nothing beyond itself,
-  and is a candidate for nothing. Single-type imports (`import a.b.C;`) resolve
-  inside that same boundary and are asked before the unit's own package;
-  on-demand and static imports never resolve. An import the frontend records is
-  consumed evidence, not an unsupported construct: only a non-static on-demand
-  import, which records nothing, carries an `unsupported_construct` diagnostic.
-  A name declared out of the unit's scope is unresolved for its own stated
-  reason, distinct from a name nothing declares. Provider removal, rename, or
-  relevant export change reanalyzes dependents, and a package's importers are
-  reanalyzed with its declarers.
+- Java cross-unit references are graph facts only when [ADR 004](docs/adr/004_allow_java_same_package_type_resolution.md)'s
+  rule holds, the provider dependency is declared, and [ADR 008](docs/adr/008_java_visibility_boundaries.md)'s
+  **Java source root** visibility permits it (`main` to `main`, or `test` to
+  `main`/`test` in one root). Single-type imports (`import a.b.C;`) resolve
+  inside that boundary before the unit's own package; on-demand and static
+  imports never resolve (only non-static on-demand imports emit
+  `unsupported_construct`). Out-of-scope candidates stay unresolved with their
+  own reason, and `Upkeep` reanalyzes package declarers, importers, and
+  `Class.method` / hierarchy readers on provider edits, removals, or moves
+  ([capability matrix](docs/spec/capability_matrix.md#java)).
 - Zig covers top-level `fn` definitions, top-level container declarations bound
   directly to struct/enum/union/opaque expressions, and named `fn` members
   directly inside them (`container_path` = container name). In every covered
@@ -146,14 +144,17 @@ documents that own history, rationale, and evidence.
 - Python covers module-level `def`/`class` and their direct methods; a bare call
   is a fact only under ADR 015's four scoping rules, with bindings
   over-approximated ([capability matrix](docs/spec/capability_matrix.md#python)).
-- Elixir covers `defmodule` and consecutive `def`/`defp`/`defmacro`/`defmacrop`
-  clause runs (`name/arity`), plus same-module local calls in established code
-  positions when `Kernel` meaning is established; untrusted definition macros
-  withhold declarations (including `Kernel` imported through an atom or alias),
-  required atoms guard remote arguments, and in-clause macro expansion withdraws
-  `Kernel`/remote argument walking for that clause, including when an
-  unresolved receiver may expand to `Kernel` ([matrix](docs/spec/capability_matrix.md#elixir);
-  review fixes in the [Plan 019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).
+- Elixir covers `defmodule`, consecutive `def`/`defp`/`defmacro`/`defmacrop`
+  clause runs (`name/arity`), and `defdelegate`, plus local calls, `import ...,
+  only:` calls, `defdelegate` targets, and alias/`__MODULE__` remote calls
+  within the unit and across visible `.ex` units under Mix `main`/`test` and
+  `apps/<app>` boundaries ([ADR 016](docs/adr/016_add_minimal_elixir_frontend.md),
+  [ADR 019](docs/adr/019_elixir_cross_unit_calls_and_module_narrowings.md)).
+  Allowlisted `use` of `GenServer`, `Supervisor`, `Application`, `Agent`,
+  `Task`, and `ExUnit.Case` (Elixir 1.19.5) and isolated `if`/`unless`/`for`
+  clause regions preserve surrounding module analysis; `Upkeep` tracks
+  `(module, callable)` reader hints and module/callable aspects across edits,
+  duplicates, and moves ([capability matrix](docs/spec/capability_matrix.md#elixir)).
 - Kotlin covers top-level classes, interfaces, objects and non-extension
   functions plus direct non-extension methods; exact calls require ADR 017's
   same-unit, zero-parameter member rule ([matrix](docs/spec/capability_matrix.md#kotlin)
@@ -180,21 +181,17 @@ documents that own history, rationale, and evidence.
   ([ADR 013](docs/adr/013_optional_jev_ranking_projection.md),
   [Plan 015](docs/plans/015_optional_jev_ranking_projection.md)).
 - MCP results return graph values only by default: ids, paths, ranges, kinds,
-  relationships, and per-claim resolution, freshness, and producer.
-  `semantic_contract_version` is still `null`. Every result also carries
-  `snapshot.source_state_id` (a deterministic identity over what a scan run
-  immediately before it saw) and `working_copy.status`
-  (`in_sync`/`out_of_date`/`scan_failed`), a separate axis from
-  snapshot-relative `current`/`stale`/`pending`
+  relationships, and per-claim resolution, freshness, and producer
+  (`semantic_contract_version: null`). Every result also carries
+  `snapshot.source_state_id` (comparable across processes; ~8-10 ms/call on 93
+  units) and `working_copy.status` (`in_sync`/`out_of_date`/`scan_failed`),
+  distinct from snapshot-relative `current`/`stale`/`pending`
   ([ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md),
-  [Plan 016](docs/plans/016_trustworthy_working_copy_sync.md)). `semidx_sync`
-  and `semidx_refresh` always report `in_sync` (that is their own
-  post-operation state); every other graph-reading tool, including
-  `semidx_rank_context`, runs the same comparison as a fail-closed preflight
-  and refuses to answer (`isError: true`, no graph data, no state change) on
-  a mismatch or scan failure, naming `semidx_sync` as the next step;
-  `semidx_health` runs it too but always answers, reporting whichever status
-  it found instead of failing.
+  [Plan 016](docs/plans/016_trustworthy_working_copy_sync.md),
+  [log](docs/reports/016_trustworthy_working_copy_sync_progress.md)).
+  `semidx_sync` and `semidx_refresh` report `in_sync`; every other graph-reading
+  tool (including `semidx_rank_context`) fails closed on mismatch or scan
+  failure, while `semidx_health` always answers and reports the observed status.
 - Tool schemas and validation share declarations in `src/mcp/tools.zig`.
   Map, references, context, and health default to compact with explicit full
   detail. Claim categories and freshness remain visible; map does not include
@@ -230,8 +227,10 @@ documents that own history, rationale, and evidence.
   scoped in the [preview capability matrix](docs/spec/capability_matrix.md).
 - No Python imports, cross-unit names, attribute or `self` calls, decorator
   semantics, or module-level call analysis ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
-- No Elixir `use` expansion, aliases, imports, remote/cross-unit calls,
-  `defdelegate`, protocols, behaviours, or templates ([Follow-up 023](docs/followups/023_elixir_cross_unit_and_macro_surface.md)).
+- No Elixir third-party `use` expansion, open `import` target resolution,
+  `ExUnit.Case` `test` block callers, protocols, structs, `&foo/1` captures,
+  templates, or cross-umbrella `mix.exs` dependencies
+  ([Follow-up 025](docs/followups/025_elixir_remaining_macro_and_protocol_surface.md)).
 - No Swift `extension` merging, module or cross-file calls, `init`/properties, or
   macro and `#if` evaluation ([Follow-up 026](docs/followups/026_swift_module_and_extension_resolution.md)).
 - No Java on-demand or static import resolution, qualified names, nested classes,
@@ -282,11 +281,6 @@ documents that own history, rationale, and evidence.
   [017](docs/followups/017_plan_012_external_evidence_reproducibility.md)).
   External baseline on apache/dubbo `df9c5e1`: 92,637 facts, 138,222 unresolved
   ([Plan 013 Stage 0](docs/reports/013_unresolved_mentions_from_the_callee_anchor_progress.md)).
-- `snapshot.source_state_id` (Plan 016, closing
-  [021](docs/followups/021_snapshot_revision_is_not_a_content_identity.md)) is
-  comparable across processes; `current` is snapshot-relative while
-  `working_copy.status` reflects the live working copy, and every graph read
-  fails closed on mismatch (ADR 014).
 - Known implementation risks live in progress-log residual-risk sections and
   [docs/followups/README.md](docs/followups/README.md). The load-bearing ones:
   Java coverage, not its boundary, is what limits it — receiver-qualified and
@@ -308,11 +302,15 @@ documents that own history, rationale, and evidence.
   [the adoption strategy](docs/design/002_product_adoption_strategy.md), not
   because it improves semidx's view of itself. Dogfood-only coverage such as
   [006](docs/followups/006_zig_cross_unit_and_member_calls.md) sits behind that.
-- Plans 018-021 (Python, Elixir, Kotlin, Swift) completed ahead of Plan 017
-  ([019](docs/reports/019_minimal_elixir_frontend_progress.md),
-  [020](docs/reports/020_minimal_kotlin_frontend_progress.md),
-  [021](docs/reports/021_minimal_swift_frontend_progress.md) logs); all
-  post-closure Elixir review findings are fixed.
+- [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python),
+  [Plan 019](docs/plans/019_minimal_elixir_frontend.md) and
+  [Plan 022](docs/plans/022_elixir_cross_unit_calls_and_module_narrowings.md)
+  (Elixir; [022 log](docs/reports/022_elixir_cross_unit_calls_and_module_narrowings_progress.md)),
+  [Plan 020](docs/plans/020_minimal_kotlin_frontend.md) (Kotlin;
+  [020 log](docs/reports/020_minimal_kotlin_frontend_progress.md)), and
+  [Plan 021](docs/plans/021_minimal_swift_frontend.md) (Swift;
+  [021 log](docs/reports/021_minimal_swift_frontend_progress.md)) completed
+  ahead of Plan 017.
 - [Roadmap adoption levels](docs/design/001_project_roadmap.md#adoption-levels)
   prioritize task value, context cost, Java relationships, installation, and
   sustained local sessions, with early memory screening.
@@ -322,8 +320,6 @@ documents that own history, rationale, and evidence.
   keeps graph edges out), followed by
   [Plan 017](docs/plans/017_adoption_baseline_and_priority_selection.md)
   (paired evaluation on Petclinic/Dubbo, Hadoop replay, Camel boundary probe).
-- [Plan 016](docs/plans/016_trustworthy_working_copy_sync.md) delivered fail-closed
-  sync (~8-10 ms/call on 93 units; [log](docs/reports/016_trustworthy_working_copy_sync_progress.md)).
 - Text fallback duplication is kept in `v0.1.0-preview.4` for compatibility.
   [Follow-up 010](docs/followups/010_mcp_text_fallback_client_measurement.md)
   remains open; proposed

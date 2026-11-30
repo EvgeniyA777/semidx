@@ -1124,16 +1124,22 @@ fn collectModulePairs(
             } else {
                 for (run.clauses.items) |clause| {
                     var clause_scope = clause.scope;
-                    try preScanClauseAliasesAndImports(arena, clause, source, &clause_scope);
                     if (clause.head_args) |args| {
                         var iter = args.namedChildren();
                         while (iter.next()) |param| {
                             if (isBinaryOp(param, source, "\\\\")) {
                                 if (param.childByFieldName("right")) |def_expr| {
+                                    try scanInClauseDirectivesPassA(arena, def_expr, source, &clause_scope);
                                     try scanExprPairs(out_alloc, arena, def_expr, clause_scope, source, pairs);
                                 }
                             }
                         }
+                    }
+                    if (clause.guard) |g| try scanInClauseDirectivesPassA(arena, g, source, &clause_scope);
+                    switch (clause.body) {
+                        .none => {},
+                        .do_block => |b| try scanInClauseDirectivesPassA(arena, b, source, &clause_scope),
+                        .keywords => |kw| try scanInClauseDirectivesPassA(arena, kw, source, &clause_scope),
                     }
                     if (clause.guard) |g| try scanExprPairs(out_alloc, arena, g, clause_scope, source, pairs);
                     switch (clause.body) {
@@ -1682,6 +1688,7 @@ fn tryCollectIsolatedRegion(
             var children = block.namedChildren();
             while (children.next()) |child| {
                 if (std.mem.eql(u8, child.kind(), "else_block")) {
+                    if (container_count >= branch_containers.len) return null;
                     branch_containers[container_count] = child;
                     container_count += 1;
                 }
@@ -2506,47 +2513,6 @@ fn walkClauseCalls(
 
     for (roots[0..root_count]) |root_node| {
         try walkCodeRoot(state, mod_rec, clause_scope, caller_index, root_node);
-    }
-}
-
-fn preScanClauseAliasesAndImports(
-    arena: Allocator,
-    clause: ParsedClause,
-    source: []const u8,
-    scope: *LexScope,
-) Allocator.Error!void {
-    var roots: [6]ts.Node = undefined;
-    var count: usize = 0;
-    if (clause.head_args) |args| {
-        var iter = args.namedChildren();
-        while (iter.next()) |param| {
-            if (isBinaryOp(param, source, "\\\\")) {
-                if (param.childByFieldName("right")) |def_expr| {
-                    if (count < roots.len) {
-                        roots[count] = def_expr;
-                        count += 1;
-                    }
-                }
-            }
-        }
-    }
-    if (clause.guard) |g| {
-        roots[count] = g;
-        count += 1;
-    }
-    switch (clause.body) {
-        .none => {},
-        .do_block => |b| {
-            roots[count] = b;
-            count += 1;
-        },
-        .keywords => |kw| {
-            roots[count] = kw;
-            count += 1;
-        },
-    }
-    for (roots[0..count]) |r| {
-        try scanInClauseDirectivesPassA(arena, r, source, scope);
     }
 }
 

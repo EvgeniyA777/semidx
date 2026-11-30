@@ -3383,6 +3383,32 @@ test "the elixir module projection enforces Mix visibility, .ex provider rules, 
     // Required `defmacro` resolves as a `CALLS` fact and does NOT walk its quoted argument `local_helper(x)`.
     try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, with_req, trace));
     try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, with_req, local_helper));
+
+    // Regression check: >6 defaulted parameters plus an in-body alias rebind
+    // must not overflow any fixed root buffer or drop cross-unit default pairs.
+    const many_defaults = try graph.addSourceUnit("lib/many_defaults.ex", .elixir,
+        \\defmodule MyApp.ManyDefaults do
+        \\  alias MyApp.Macros
+        \\  def run(
+        \\    a \\ Macros.pub_fn(1),
+        \\    b \\ 2,
+        \\    c \\ 3,
+        \\    d \\ 4,
+        \\    e \\ 5,
+        \\    f \\ 6,
+        \\    g \\ 7
+        \\  ) when is_integer(a) do
+        \\    alias Other.Mod, as: Macros
+        \\    {a, b, c, d, e, f, g}
+        \\  end
+        \\end
+        \\
+    );
+    _ = try analyzer.indexUnit(&graph, many_defaults);
+    var snap2 = try graph.publish();
+    defer snap2.deinit();
+    const many_run = snap2.findDefinition("lib/many_defaults.ex", "run").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap2, many_run, pub_fn));
 }
 
 test "Swift signatures keep overload identities across body edits and report changed ones as lost" {

@@ -1,10 +1,10 @@
 ---
 title: "Elixir cross-unit calls and module narrowings"
 doc_type: "plan"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
-updated: "2026-11-29"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
+updated: "2026-11-30"
 ---
 
 # 022: Elixir Cross-Unit Calls And Module Narrowings

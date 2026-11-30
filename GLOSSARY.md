@@ -418,7 +418,9 @@ not the same as claiming it contains nothing.
 **visibility scope** — The set of units whose definitions a referring unit may
 resolve names to. It bounds exact resolution and is decided by each language's
 rules; for Java it follows from the *source root*
-([ADR 008](docs/adr/008_java_visibility_boundaries.md)).
+([ADR 008](docs/adr/008_java_visibility_boundaries.md)), and for Elixir from the
+Mix application and `main`/`test` tree
+([ADR 019](docs/adr/019_elixir_cross_unit_calls_and_module_narrowings.md)).
 
 **work bound** — A deterministic assertion about how much work an operation
 inspects — candidates, records, or propagation rounds — committed as a test
