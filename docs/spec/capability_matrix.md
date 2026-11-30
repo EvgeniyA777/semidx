@@ -167,7 +167,7 @@ Producer `frontend.swift`. Coverage is scoped by
 | Analysis failed | Parser errors, including a freestanding macro expansion in a type body, which the pinned grammar does not parse. |
 | Confirmed absence | A parsed unit with no covered definition, such as a `Package.swift` manifest. |
 | Identity | A callable key is `[static ]name(label:Type,...)[ async][->Return]`. Body and internal parameter-name edits preserve identity. Label, parameter-type, return-type, `async`, `static`, and type-name changes break correspondence. |
-| Known false negatives | [Follow-up 025](../followups/025_swift_module_and_extension_resolution.md) covers module-scoped extensions, cross-file and `internal` calls, `enum` and `actor` member lookup, and macros. Static resolution names a declaration; subclass overriding and dynamic dispatch are not recorded. |
+| Known false negatives | [Follow-up 026](../followups/026_swift_module_and_extension_resolution.md) covers module-scoped extensions, cross-file and `internal` calls, `enum` and `actor` member lookup, and macros. Static resolution names a declaration; subclass overriding and dynamic dispatch are not recorded. |
 
 ## MCP Output (`semidx-mcp`)
 

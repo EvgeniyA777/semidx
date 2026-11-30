@@ -233,7 +233,7 @@ documents that own history, rationale, and evidence.
 - No Elixir `use` expansion, aliases, imports, remote/cross-unit calls,
   `defdelegate`, protocols, behaviours, or templates ([Follow-up 023](docs/followups/023_elixir_cross_unit_and_macro_surface.md)).
 - No Swift `extension` merging, module or cross-file calls, `init`/properties, or
-  macro and `#if` evaluation ([Follow-up 025](docs/followups/025_swift_module_and_extension_resolution.md)).
+  macro and `#if` evaluation ([Follow-up 026](docs/followups/026_swift_module_and_extension_resolution.md)).
 - No Java on-demand or static import resolution, qualified names, nested classes,
   inherited target selection, classpath symbols, enum/record/annotation targets,
   interface constants, or build descriptors: cross-module visibility a build

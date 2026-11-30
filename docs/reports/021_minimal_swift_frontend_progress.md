@@ -278,7 +278,7 @@ Documents aligned at closure:
 - ADR 018, which now records three implementation decisions: type-name
   collisions, declarations inside `#if`, and the over-approximations for
   macro arguments, generic parameters, and wrapped properties;
-- new [Follow-up 025](../followups/025_swift_module_and_extension_resolution.md)
+- new [Follow-up 026](../followups/026_swift_module_and_extension_resolution.md)
   and its index row.
 
 No shared-core kind, `GLOSSARY.md` term, or `CORE.md` entry was needed.
