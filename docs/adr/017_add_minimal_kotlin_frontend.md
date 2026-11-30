@@ -1,8 +1,8 @@
 ---
 title: "Add a minimal Kotlin frontend"
 doc_type: "adr"
-lifecycle: "active"
-status: "proposed"
+lifecycle: "accepted"
+status: "accepted"
 agent_action: "reference_for_context"
 updated: "2026-11-29"
 ---
@@ -20,7 +20,7 @@ everything else reported as unsupported or unresolved. semidx has no Kotlin
 frontend today, so every `.kt` file is invisible: it is not a source unit,
 produces no diagnostic, and no tool can say anything about it.
 
-This record proposes that slice and its dependency: the pinned
+This record adopts that slice and its dependency: the pinned
 `tree-sitter-grammars/tree-sitter-kotlin` grammar (`v1.1.0`, commit
 `77dd60ea0a9003ce062c9728a513ffe1aaff8c82`), compiled from local C sources under
 [ADR 002](002_local_tree_sitter_parser_dependency.md). The checkout ships

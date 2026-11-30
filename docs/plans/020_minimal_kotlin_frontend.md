@@ -2,7 +2,7 @@
 title: "Minimal Kotlin frontend"
 doc_type: "plan"
 lifecycle: "active"
-status: "blocked"
+status: "in_progress"
 agent_action: "reference_for_context"
 updated: "2026-11-29"
 ---
@@ -19,7 +19,7 @@ member calls become `CALLS` facts only where
 guarantees one target. Everything else is reported as unsupported or unresolved, never
 approximated.
 
-Pre-implementation review blocked Stage 1. See the [progress log](../reports/020_minimal_kotlin_frontend_progress.md).
+Implementation evidence is recorded in the [progress log](../reports/020_minimal_kotlin_frontend_progress.md).
 
 ## Start Rule
 

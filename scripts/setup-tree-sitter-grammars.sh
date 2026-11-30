@@ -11,6 +11,7 @@ JAVA_REPO="${SEMIDX_TREE_SITTER_JAVA_GRAMMAR_REPO:-https://github.com/tree-sitte
 ZIG_REPO="${SEMIDX_TREE_SITTER_ZIG_GRAMMAR_REPO:-https://github.com/tree-sitter-grammars/tree-sitter-zig.git}"
 PYTHON_REPO="${SEMIDX_TREE_SITTER_PYTHON_GRAMMAR_REPO:-https://github.com/tree-sitter/tree-sitter-python.git}"
 ELIXIR_REPO="${SEMIDX_TREE_SITTER_ELIXIR_GRAMMAR_REPO:-https://github.com/elixir-lang/tree-sitter-elixir.git}"
+KOTLIN_REPO="${SEMIDX_TREE_SITTER_KOTLIN_GRAMMAR_REPO:-https://github.com/tree-sitter-grammars/tree-sitter-kotlin.git}"
 CLOJURE_REF="${SEMIDX_TREE_SITTER_CLOJURE_GRAMMAR_REF:-e43eff80d17cf34852dcd92ca5e6986d23a7040f}"
 JAVA_REF="${SEMIDX_TREE_SITTER_JAVA_GRAMMAR_REF:-e10607b45ff745f5f876bfa3e94fbcc6b44bdc11}"
 ZIG_REF="${SEMIDX_TREE_SITTER_ZIG_GRAMMAR_REF:-6479aa13f32f701c383083d8b28360ebd682fb7d}"
@@ -18,6 +19,8 @@ ZIG_REF="${SEMIDX_TREE_SITTER_ZIG_GRAMMAR_REF:-6479aa13f32f701c383083d8b28360ebd
 PYTHON_REF="${SEMIDX_TREE_SITTER_PYTHON_GRAMMAR_REF:-293fdc02038ee2bf0e2e206711b69c90ac0d413f}"
 # v0.3.5
 ELIXIR_REF="${SEMIDX_TREE_SITTER_ELIXIR_GRAMMAR_REF:-e2d9e6e0e76b0c436fa48a0b8c32a031d0cbdf49}"
+# v1.1.0
+KOTLIN_REF="${SEMIDX_TREE_SITTER_KOTLIN_GRAMMAR_REF:-77dd60ea0a9003ce062c9728a513ffe1aaff8c82}"
 ENV_FILE=""
 
 while [[ $# -gt 0 ]]; do
@@ -36,7 +39,7 @@ done
 # Product grammars: exactly the checkouts `build.zig` compiles, in the order of
 # its `grammar_checkouts` list. This script fetches nothing the build does not
 # compile; analysis tooling that needs other grammars owns its own setup.
-PRODUCT_GRAMMARS=("tree-sitter-java" "tree-sitter-clojure" "tree-sitter-zig" "tree-sitter-python" "tree-sitter-elixir")
+PRODUCT_GRAMMARS=("tree-sitter-java" "tree-sitter-clojure" "tree-sitter-zig" "tree-sitter-python" "tree-sitter-elixir" "tree-sitter-kotlin")
 
 # Fail before any network access when this list and `build.zig` disagree.
 check_grammars_match_build() {
@@ -87,6 +90,7 @@ for grammar in "${PRODUCT_GRAMMARS[@]}"; do
     tree-sitter-zig) sync_grammar "$grammar" "$ZIG_REPO" "$ZIG_REF" ;;
     tree-sitter-python) sync_grammar "$grammar" "$PYTHON_REPO" "$PYTHON_REF" ;;
     tree-sitter-elixir) sync_grammar "$grammar" "$ELIXIR_REPO" "$ELIXIR_REF" ;;
+    tree-sitter-kotlin) sync_grammar "$grammar" "$KOTLIN_REPO" "$KOTLIN_REF" ;;
     *)
       echo "error: no repository and ref configured for $grammar" >&2
       exit 1
@@ -114,6 +118,7 @@ JAVA_PATH="$GRAMMARS_DIR/tree-sitter-java"
 ZIG_PATH="$GRAMMARS_DIR/tree-sitter-zig"
 PYTHON_PATH="$GRAMMARS_DIR/tree-sitter-python"
 ELIXIR_PATH="$GRAMMARS_DIR/tree-sitter-elixir"
+KOTLIN_PATH="$GRAMMARS_DIR/tree-sitter-kotlin"
 
 if [[ -n "$ENV_FILE" ]]; then
   {
@@ -125,6 +130,7 @@ if [[ -n "$ENV_FILE" ]]; then
     echo "SEMIDX_TREE_SITTER_ZIG_GRAMMAR_PATH=$ZIG_PATH"
     echo "SEMIDX_TREE_SITTER_PYTHON_GRAMMAR_PATH=$PYTHON_PATH"
     echo "SEMIDX_TREE_SITTER_ELIXIR_GRAMMAR_PATH=$ELIXIR_PATH"
+    echo "SEMIDX_TREE_SITTER_KOTLIN_GRAMMAR_PATH=$KOTLIN_PATH"
   } > "$ENV_FILE"
   echo "wrote_env_file=$ENV_FILE"
 fi
@@ -138,11 +144,13 @@ echo "tree_sitter_java_grammar=$JAVA_PATH"
 echo "tree_sitter_zig_grammar=$ZIG_PATH"
 echo "tree_sitter_python_grammar=$PYTHON_PATH"
 echo "tree_sitter_elixir_grammar=$ELIXIR_PATH"
+echo "tree_sitter_kotlin_grammar=$KOTLIN_PATH"
 echo "tree_sitter_clojure_ref=$CLOJURE_REF"
 echo "tree_sitter_java_ref=$JAVA_REF"
 echo "tree_sitter_zig_ref=$ZIG_REF"
 echo "tree_sitter_python_ref=$PYTHON_REF"
 echo "tree_sitter_elixir_ref=$ELIXIR_REF"
+echo "tree_sitter_kotlin_ref=$KOTLIN_REF"
 
 if [[ -n "$TREE_SITTER_CLI_PATH" ]]; then
   echo "export SEMIDX_TREE_SITTER_CLI_PATH=$TREE_SITTER_CLI_PATH"
@@ -152,3 +160,4 @@ echo "export SEMIDX_TREE_SITTER_JAVA_GRAMMAR_PATH=$JAVA_PATH"
 echo "export SEMIDX_TREE_SITTER_ZIG_GRAMMAR_PATH=$ZIG_PATH"
 echo "export SEMIDX_TREE_SITTER_PYTHON_GRAMMAR_PATH=$PYTHON_PATH"
 echo "export SEMIDX_TREE_SITTER_ELIXIR_GRAMMAR_PATH=$ELIXIR_PATH"
+echo "export SEMIDX_TREE_SITTER_KOTLIN_GRAMMAR_PATH=$KOTLIN_PATH"

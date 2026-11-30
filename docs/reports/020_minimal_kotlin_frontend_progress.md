@@ -2,7 +2,7 @@
 title: "Minimal Kotlin frontend progress"
 doc_type: "progress_log"
 lifecycle: "active"
-status: "blocked"
+status: "in_progress"
 agent_action: "reference_for_context"
 updated: "2026-11-29"
 ---
@@ -89,3 +89,47 @@ default-expression case to the Stage 2 negatives.
 - Plan 020 Stage 2 sets the exclusion state on entry to a local `function_declaration`, before its parameters, and lists the default-argument shape among the negative tests and in the verification table.
 
 Stage 1 has still not started. Resume after the Plan Readiness Gate passes and the operator accepts ADR 017.
+
+## Acceptance and readiness, 2026-11-29
+
+The operator authorized Kotlin implementation on 2026-11-29. ADR 017 is
+accepted on the recorded compiler evidence. The revised Stage 2 walker covers
+the full local declaration, including defaults. The constitution and current
+specification retain the existing core kinds, graph authority, freshness, and
+preview lifecycle. Plan 020 owns Kotlin coverage and the Stage 3 scan-policy
+decision. Plan 021 follows it.
+
+| Guarantee | Risk | Level | Boundary / negative | Evidence |
+| --- | --- | --- | --- | --- |
+| Local parser and scanner | Missing link or AST drift | Adapter | ABI 14, templates, multiline and unsupported forms | Adapter tests and full lane |
+| Definition identity | Overloads merge or edits lose identity | Frontend / index | Vararg pair, duplicate key, edit history | Frontend and index tests |
+| Exact single-unit calls | Implicit receiver or overload wins | Frontend / index | Positive twins and excluded shapes | Frontend test matrix and two-file index test |
+| Working-copy freshness | Broken parse appears current | Index | Edit then parse failure | Vertical slice test |
+| Source discovery | Script or build artifacts appear | Discovery | Gradle-shaped layout and pinned vectors | Discovery and parser-independent core tests |
+| Preview plumbing | Kotlin facts fail to surface | Runtime smoke | Kotlin map and references through stdio | Manual run and preview gate |
+
+## Stage 1: Grammar and definitions
+
+Completed. The product grammar setup installed the pinned v1.1.0 checkout.
+The adapter loaded ABI 14 with its C scanner and parsed a multiline string
+with call interpolation. The adapter also confirmed that a modern
+`context(a: Other)` clause produces a parse error with this pin; call
+analysis must preserve that failure boundary. The Kotlin frontend emits
+unit-local definitions and `DEFINES`, with normalized written parameter
+types and distinct scalar and vararg keys. Collided keys are withheld. The
+edit sequence preserves definitions across body, parameter-name, and default
+changes and records identity loss across type, arity, vararg, and owner
+changes.
+
+- `zig fmt --check build.zig src tests` passed.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all` passed,
+  111/112 tests with one skip.
+- `zig build test --summary all` passed, 22/22 steps and 375/377 tests with
+  two skips.
+- `zig build run -- <temporary>/Main.kt` printed the Kotlin class and
+  method with the Stage 1 call-coverage diagnostic.
+
+Stage 2 follows. The configured semidx preview identified the dispatch and
+existing integration seam at revision 191. Its language schema predates
+Kotlin, so parser internals and Kotlin AST evidence were read directly from
+the pinned local checkout.

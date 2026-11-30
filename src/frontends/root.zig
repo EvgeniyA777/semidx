@@ -19,6 +19,7 @@ pub const clojure = @import("clojure.zig");
 pub const zig = @import("zig.zig");
 pub const python = @import("python.zig");
 pub const elixir = @import("elixir.zig");
+pub const kotlin = @import("kotlin.zig");
 
 const model = core.model;
 const contract = core.contract;
@@ -30,6 +31,7 @@ pub fn capabilitiesFor(language: model.Language) contract.Capabilities {
         .zig => zig.capabilities,
         .python => python.capabilities,
         .elixir => elixir.capabilities,
+        .kotlin => kotlin.capabilities,
     };
 }
 
@@ -40,6 +42,7 @@ fn grammarFor(language: model.Language) ts.Grammar {
         .zig => zig.grammar,
         .python => python.grammar,
         .elixir => elixir.grammar,
+        .kotlin => kotlin.grammar,
     };
 }
 
@@ -158,6 +161,7 @@ pub const Analyzer = struct {
             },
             .python => try python.analyze(builder, input, tree),
             .elixir => try elixir.analyze(builder, input, tree),
+            .kotlin => try kotlin.analyze(builder, input, tree),
         }
     }
 
@@ -2895,4 +2899,43 @@ test "elixir receiver trust agrees with executable macro fixture" {
         const caller = elixirDefinition(&snapshot, name, "function", signature).?;
         try testing.expectEqual(expected, countElixirCallFacts(&snapshot, caller, helper));
     }
+}
+
+test "Kotlin signatures preserve overload identities and account for changed declaration slots" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+    const unit = try graph.addSourceUnit("Sample.kt", .kotlin,
+        \\class Sample {
+        \\    fun f(x: Int = 0) = x
+        \\    fun f(vararg x: Int) = x.size
+        \\}
+        \\
+    );
+    const first = try analyzer.indexUnit(&graph, unit);
+    try testing.expect(first.applied);
+    try testing.expectEqual(@as(usize, 3), first.created);
+
+    const edits = [_]struct { source: []const u8, preserved: usize, lost: usize }{
+        .{ .source = "class Sample {\n fun f(y: Int = 1) = y + 1\n fun f(vararg y: Int) = y.size + 1\n}\n", .preserved = 3, .lost = 0 },
+        .{ .source = "class Sample {\n fun f(y: Long = 1) = y\n fun f(vararg y: Int) = y.size\n}\n", .preserved = 2, .lost = 1 },
+        .{ .source = "class Sample {\n fun f(y: Long = 1, z: Int = 2) = y\n fun f(vararg y: Int) = y.size\n}\n", .preserved = 2, .lost = 1 },
+        .{ .source = "class Sample {\n fun f(y: Long = 1, z: Int = 2) = y\n fun f(y: Int) = y\n}\n", .preserved = 2, .lost = 1 },
+        .{ .source = "class Renamed {\n fun f(y: Long = 1, z: Int = 2) = y\n fun f(y: Int) = y\n}\n", .preserved = 0, .lost = 3 },
+    };
+    for (edits) |edit| {
+        _ = try graph.setSourceUnitBytes(unit, edit.source);
+        const outcome = try analyzer.indexUnit(&graph, unit);
+        try testing.expect(outcome.applied);
+        try testing.expectEqual(edit.preserved, outcome.preserved);
+        try testing.expectEqual(edit.lost, outcome.lost);
+    }
+
+    _ = try graph.setSourceUnitBytes(unit, "class Renamed { fun f(");
+    try testing.expect(!(try analyzer.indexUnit(&graph, unit)).applied);
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+    try testing.expectEqual(@as(usize, 1), snapshot.countDiagnostics(.analysis_failed));
+    try testing.expect(snapshot.findDefinition("Sample.kt", "Renamed") == null);
 }

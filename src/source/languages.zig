@@ -24,6 +24,7 @@ pub const mappings = [_]Mapping{
     .{ .extension = ".py", .language = .python },
     .{ .extension = ".ex", .language = .elixir },
     .{ .extension = ".exs", .language = .elixir },
+    .{ .extension = ".kt", .language = .kotlin },
 };
 
 /// The language a path is presented to analysis as, or null when no frontend in
@@ -46,6 +47,8 @@ test "a path maps to the language its frontend covers" {
     try testing.expectEqual(model.Language.python, forPath("src/demo/greeter.py").?);
     try testing.expectEqual(model.Language.elixir, forPath("lib/demo/greeter.ex").?);
     try testing.expectEqual(model.Language.elixir, forPath("mix.exs").?);
+    try testing.expectEqual(model.Language.kotlin, forPath("Main.kt").?);
+    try testing.expect(forPath("build.gradle.kts") == null);
 }
 
 test "an uncovered path is not a source unit" {

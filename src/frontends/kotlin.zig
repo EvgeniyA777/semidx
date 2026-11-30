@@ -1,0 +1,400 @@
+//! Kotlin declarations and single-unit call evidence (ADR 017).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const core = @import("semidx_core");
+const ts = @import("semidx_tree_sitter");
+const model = core.model;
+const contract = core.contract;
+
+pub const grammar: ts.Grammar = .kotlin;
+pub const capabilities: contract.Capabilities = .{
+    .language = .kotlin,
+    .producer = .{
+        .name = "frontend.kotlin",
+        .version = std.fmt.comptimePrint("plan-020+ts-abi{d}", .{ts.runtime_abi_version}),
+    },
+    .entity_roles = &.{ "class", "interface", "object", "function", "method" },
+    .relationship_kinds = &.{.defines},
+    .coverage_note = "top-level classes, interfaces, objects and non-extension functions, " ++
+        "and their direct non-extension methods; function bodies are not analyzed yet",
+};
+
+const eql = std.mem.eql;
+
+fn kind(node: ts.Node, name: []const u8) bool {
+    return eql(u8, node.kind(), name);
+}
+
+fn child(node: ts.Node, name: []const u8) ?ts.Node {
+    var i: u32 = 0;
+    while (node.childAt(i)) |item| : (i += 1) {
+        if (kind(item, name)) return item;
+    }
+    return null;
+}
+
+fn identifierText(node: ts.Node, source: []const u8) []const u8 {
+    const written = node.text(source);
+    if (written.len >= 2 and written[0] == '`' and written[written.len - 1] == '`') {
+        return written[1 .. written.len - 1];
+    }
+    return written;
+}
+
+fn isComment(node: ts.Node) bool {
+    return kind(node, "line_comment") or kind(node, "block_comment");
+}
+
+fn modifier(node: ts.Node, source: []const u8, modifier_kind: []const u8, value: []const u8) bool {
+    const modifiers = child(node, "modifiers") orelse return false;
+    var items = modifiers.namedChildren();
+    while (items.next()) |item| {
+        if (kind(item, modifier_kind) and eql(u8, item.text(source), value)) return true;
+    }
+    return false;
+}
+
+fn typeRole(node: ts.Node, source: []const u8) ?[]const u8 {
+    if (kind(node, "object_declaration")) return "object";
+    if (!kind(node, "class_declaration")) return null;
+    if (modifier(node, source, "class_modifier", "enum") or
+        modifier(node, source, "class_modifier", "annotation")) return null;
+    return if (child(node, "interface") != null) "interface" else "class";
+}
+
+fn isExtension(node: ts.Node, name: ts.Node) bool {
+    var i: u32 = 0;
+    var after_fun = false;
+    while (node.childAt(i)) |item| : (i += 1) {
+        if (item.startByte() >= name.startByte()) break;
+        if (after_fun and item.isNamed() and !kind(item, "type_parameters") and !isComment(item)) return true;
+        if (kind(item, "fun")) after_fun = true;
+    }
+    return false;
+}
+
+fn appendChildren(stack: *std.ArrayList(ts.Node), gpa: Allocator, node: ts.Node) Allocator.Error!void {
+    var i = node.childCount();
+    while (i > 0) {
+        i -= 1;
+        try stack.append(gpa, node.childAt(i).?);
+    }
+}
+
+fn wordByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte >= 128 or byte == '_' or byte == '`';
+}
+
+/// Preserve token spelling while disregarding trivia between type tokens.
+fn appendType(out: *std.ArrayList(u8), gpa: Allocator, node: ts.Node, source: []const u8) !void {
+    var stack: std.ArrayList(ts.Node) = .empty;
+    defer stack.deinit(gpa);
+    try stack.append(gpa, node);
+    var previous_word = false;
+    while (stack.pop()) |item| {
+        if (isComment(item)) continue;
+        if (item.childCount() != 0) {
+            try appendChildren(&stack, gpa, item);
+            continue;
+        }
+        const spelling = item.text(source);
+        if (spelling.len == 0) continue;
+        if (previous_word and wordByte(spelling[0])) try out.append(gpa, ' ');
+        try out.appendSlice(gpa, spelling);
+        previous_word = wordByte(spelling[spelling.len - 1]);
+    }
+}
+
+fn signature(builder: *contract.BatchBuilder, node: ts.Node, name: []const u8, source: []const u8) ![]const u8 {
+    var types: std.ArrayList(u8) = .empty;
+    defer types.deinit(builder.gpa);
+    var first = true;
+    var is_vararg = false;
+    const parameters = child(node, "function_value_parameters").?;
+    var items = parameters.namedChildren();
+    while (items.next()) |item| {
+        if (kind(item, "parameter_modifiers")) {
+            var mods = item.namedChildren();
+            while (mods.next()) |mod| {
+                if (kind(mod, "parameter_modifier") and eql(u8, mod.text(source), "vararg")) is_vararg = true;
+            }
+        }
+        if (!kind(item, "parameter")) continue;
+        if (!first) try types.append(builder.gpa, ',');
+        first = false;
+        if (is_vararg) try types.appendSlice(builder.gpa, "vararg ");
+        is_vararg = false;
+        var parameter_children = item.namedChildren();
+        while (parameter_children.next()) |part| {
+            if (part.startByte() < child(item, ":").?.endByte() or isComment(part)) continue;
+            try appendType(&types, builder.gpa, part, source);
+            break;
+        }
+    }
+    return builder.print("{s}({s})", .{ name, types.items });
+}
+
+const Container = struct {
+    name: []const u8,
+    index: u32,
+};
+
+const Callable = struct {
+    node: ts.Node,
+    name: []const u8,
+    key: []const u8,
+    index: ?u32 = null,
+};
+
+const Unsupported = struct {
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn note(self: *Unsupported, builder: *contract.BatchBuilder, form: []const u8) !void {
+        const entry = try self.seen.getOrPut(builder.gpa, form);
+        if (entry.found_existing) return;
+        try builder.addDiagnostic(.unsupported_construct, try builder.print(
+            "Kotlin construct outside the covered declaration slice: {s}",
+            .{form},
+        ));
+    }
+};
+
+fn unsupportedForm(node: ts.Node, source: []const u8) []const u8 {
+    if (kind(node, "function_declaration")) return "extension function";
+    if (modifier(node, source, "class_modifier", "enum")) return "enum class";
+    if (modifier(node, source, "class_modifier", "annotation")) return "annotation class";
+    return node.kind();
+}
+
+pub fn analyze(builder: *contract.BatchBuilder, input: contract.FrontendInput, tree: ts.Tree) !void {
+    const root = tree.root();
+    if (root.hasError()) {
+        try builder.addDiagnostic(.analysis_failed, "the Kotlin source unit does not parse cleanly");
+        return;
+    }
+    const source = input.unit.bytes;
+    const package = if (child(root, "package_header")) |header|
+        if (child(header, "qualified_identifier")) |path| path.text(source) else null
+    else
+        null;
+
+    var unsupported: Unsupported = .{};
+    defer unsupported.seen.deinit(builder.gpa);
+    var declarations = root.namedChildren();
+    while (declarations.next()) |node| {
+        const role = typeRole(node, source) orelse continue;
+        const name = identifierText(node.childByFieldName("name").?, source);
+        const index = try addDefinition(builder, node, name, role, null, null, package, source);
+        if (child(node, "primary_constructor") != null) try unsupported.note(builder, "primary_constructor");
+        if (child(node, "class_body")) |body| {
+            try analyzeScope(builder, body, .{ .name = name, .index = index }, package, source, &unsupported);
+        }
+    }
+    try analyzeScope(builder, root, null, package, source, &unsupported);
+    if (builder.entities.items.len == 0) {
+        try builder.addDiagnostic(.confirmed_absence, "the parsed unit declares no covered Kotlin definition");
+    }
+}
+
+fn analyzeScope(
+    builder: *contract.BatchBuilder,
+    scope: ts.Node,
+    container: ?Container,
+    package: ?[]const u8,
+    source: []const u8,
+    unsupported: *Unsupported,
+) !void {
+    var keys: std.StringHashMapUnmanaged(usize) = .empty;
+    defer keys.deinit(builder.gpa);
+    var callables: std.ArrayList(Callable) = .empty;
+    defer callables.deinit(builder.gpa);
+
+    var declarations = scope.namedChildren();
+    while (declarations.next()) |node| {
+        if (isComment(node)) continue;
+        if (container == null and (kind(node, "package_header") or kind(node, "import") or
+            typeRole(node, source) != null)) continue;
+        if (kind(node, "function_declaration")) {
+            if (node.childByFieldName("name")) |name_node| {
+                if (!isExtension(node, name_node)) {
+                    const name = identifierText(name_node, source);
+                    const key = try signature(builder, node, name, source);
+                    const entry = try keys.getOrPut(builder.gpa, key);
+                    if (!entry.found_existing) entry.value_ptr.* = 0;
+                    entry.value_ptr.* += 1;
+                    if (entry.value_ptr.* == 2) try builder.addDiagnostic(.unsupported_construct, try builder.print(
+                        "Kotlin callable signature collision in {s}: {s}",
+                        .{ if (container) |owner| owner.name else "file scope", key },
+                    ));
+                    try callables.append(builder.gpa, .{ .node = node, .name = name, .key = key });
+                    continue;
+                }
+            }
+        }
+        try unsupported.note(builder, unsupportedForm(node, source));
+    }
+
+    for (callables.items) |*callable| {
+        if (keys.get(callable.key).? != 1) continue;
+        callable.index = try addDefinition(builder, callable.node, callable.name, if (container == null) "function" else "method", callable.key, container, package, source);
+        if (child(callable.node, "function_body") != null) try unsupported.note(builder, "function body (calls pending)");
+    }
+}
+
+fn addDefinition(
+    builder: *contract.BatchBuilder,
+    node: ts.Node,
+    name: []const u8,
+    role: []const u8,
+    key: ?[]const u8,
+    container: ?Container,
+    package: ?[]const u8,
+    source: []const u8,
+) !u32 {
+    var labels: [4]model.ExtensionLabel = undefined;
+    labels[0] = .{ .key = "kotlin.construct", .value = if (key == null) role else "function" };
+    var count: usize = 1;
+    if (package) |path| {
+        labels[count] = .{ .key = "kotlin.package", .value = path };
+        count += 1;
+    }
+    const mods = child(node, "modifiers");
+    const visibility = if (mods) |m| if (child(m, "visibility_modifier")) |v| v.text(source) else "public" else "public";
+    labels[count] = .{ .key = "kotlin.visibility", .value = visibility };
+    count += 1;
+    if (key == null) {
+        labels[count] = .{
+            .key = "kotlin.supertypes",
+            .value = if (child(node, "delegation_specifiers") == null) "none" else "declared",
+        };
+        count += 1;
+    } else if (modifier(node, source, "function_modifier", "suspend")) {
+        labels[count] = .{ .key = "kotlin.suspend", .value = "true" };
+        count += 1;
+    }
+    const owned = try builder.dupe(name);
+    const evidence = evidenceOf(builder.unit, node, owned);
+    const resolution: model.Resolution = .{ .fact = .{ .method = "covered Kotlin declaration in this source unit" } };
+    const index = try builder.addEntity(.{
+        .kind = .definition,
+        .identity = .{
+            .scope = .{ .unit = builder.unit },
+            .language = .kotlin,
+            .role = role,
+            .name = owned,
+            .signature = key,
+            .container_path = if (container) |owner| try builder.dupeSlice(&.{owner.name}) else &.{},
+        },
+        .evidence = evidence,
+        .extension = .{ .namespace = "kotlin", .labels = try builder.labels(labels[0..count]) },
+        .resolution = resolution,
+    });
+    try builder.addRelationship(.{
+        .kind = .defines,
+        .source = if (container) |owner| .{ .entity = owner.index } else .unit_container,
+        .target = .{ .local = index },
+        .evidence = evidence,
+        .resolution = resolution,
+    });
+    return index;
+}
+
+fn evidenceOf(unit: model.SourceUnitId, node: ts.Node, text: []const u8) model.SourceEvidence {
+    const range = node.range();
+    return .{
+        .unit = unit,
+        .range = .{
+            .start_byte = range.start_byte,
+            .end_byte = range.end_byte,
+            .start_row = range.start_row,
+            .start_column = range.start_column,
+            .end_row = range.end_row,
+            .end_column = range.end_column,
+        },
+        .text = text,
+    };
+}
+
+const testing = std.testing;
+
+fn testBatch(source: []const u8) !contract.BatchBuilder {
+    var parser = try ts.Parser.init(.kotlin);
+    defer parser.deinit();
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+    const unit: contract.SourceUnit = .{ .id = @enumFromInt(1), .path = "Sample.kt", .language = .kotlin, .bytes = source };
+    var builder = contract.BatchBuilder.init(testing.allocator, unit.id, capabilities);
+    errdefer builder.deinit();
+    try analyze(&builder, .{ .unit = unit }, tree);
+    return builder;
+}
+
+fn diagnosticCount(builder: contract.BatchBuilder, diagnostic: model.DiagnosticKind, message: []const u8) usize {
+    var count: usize = 0;
+    for (builder.diagnostics.items) |item| {
+        if (item.kind == diagnostic and std.mem.indexOf(u8, item.message, message) != null) count += 1;
+    }
+    return count;
+}
+
+test "Kotlin records definitions, vararg overloads, labels, and direct containment" {
+    var batch = try testBatch(
+        \\package p.demo
+        \\private class C: Parent() {
+        \\    companion object {}
+        \\    val property = 1
+        \\    suspend fun f(x: List< String? > = emptyList()) = x
+        \\    fun f(x: Int) = x
+        \\    fun f(vararg x: Int) = x
+        \\    fun String.extension() {}
+        \\}
+        \\interface I {}
+        \\object O {}
+        \\fun top() {}
+        \\enum class E { A }
+        \\annotation class A
+        \\
+    );
+    defer batch.deinit();
+    try testing.expectEqual(@as(usize, 7), batch.entities.items.len);
+    try testing.expectEqual(@as(usize, 7), batch.relationships.items.len);
+    const class = batch.entities.items[0];
+    try testing.expectEqualStrings("C", class.identity.name.?);
+    try testing.expectEqualStrings("class", class.identity.role);
+    try testing.expectEqualStrings("private", class.extension.get("kotlin.visibility").?);
+    try testing.expectEqualStrings("declared", class.extension.get("kotlin.supertypes").?);
+    try testing.expectEqualStrings("p.demo", class.extension.get("kotlin.package").?);
+    try testing.expectEqualStrings("f(List<String?>)", batch.entities.items[1].identity.signature.?);
+    try testing.expectEqualStrings("true", batch.entities.items[1].extension.get("kotlin.suspend").?);
+    try testing.expectEqualStrings("f(Int)", batch.entities.items[2].identity.signature.?);
+    try testing.expectEqualStrings("f(vararg Int)", batch.entities.items[3].identity.signature.?);
+    for (batch.entities.items[1..4], batch.relationships.items[1..4]) |method, link| {
+        try testing.expectEqualStrings("method", method.identity.role);
+        try testing.expectEqualStrings("C", method.identity.container_path[0]);
+        try testing.expectEqual(model.RelationshipKind.defines, link.kind);
+        try testing.expectEqual(@as(u32, 0), link.source.entity);
+    }
+    try testing.expectEqualStrings("interface", batch.entities.items[4].identity.role);
+    try testing.expectEqualStrings("object", batch.entities.items[5].identity.role);
+    try testing.expectEqualStrings("function", batch.entities.items[6].identity.role);
+    for ([_][]const u8{ "enum class", "annotation class", "companion_object", "extension function", "property_declaration" }) |form| {
+        try testing.expectEqual(@as(usize, 1), diagnosticCount(batch, .unsupported_construct, form));
+    }
+}
+
+test "Kotlin detects signature collisions and distinguishes parse failure from absence" {
+    var duplicate = try testBatch("fun f(x: List<Int>) = x\nfun f(y: List< /* gap */ Int >) = y\n");
+    defer duplicate.deinit();
+    try testing.expectEqual(@as(usize, 0), duplicate.entities.items.len);
+    try testing.expectEqual(@as(usize, 1), diagnosticCount(duplicate, .unsupported_construct, "collision"));
+
+    var empty = try testBatch("// no declarations\n");
+    defer empty.deinit();
+    try testing.expectEqual(@as(usize, 1), diagnosticCount(empty, .confirmed_absence, ""));
+
+    var broken = try testBatch("class Broken { fun m(\n");
+    defer broken.deinit();
+    try testing.expectEqual(@as(usize, 1), diagnosticCount(broken, .analysis_failed, ""));
+    try testing.expectEqual(@as(usize, 0), diagnosticCount(broken, .confirmed_absence, ""));
+}

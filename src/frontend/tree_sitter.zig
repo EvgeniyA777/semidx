@@ -20,6 +20,7 @@ extern fn tree_sitter_clojure() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_zig() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_python() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_elixir() callconv(.c) *const c.TSLanguage;
+extern fn tree_sitter_kotlin() callconv(.c) *const c.TSLanguage;
 
 pub const Error = error{
     /// The grammar could not be assigned, which in practice means the grammar
@@ -36,6 +37,7 @@ pub const Grammar = enum {
     zig,
     python,
     elixir,
+    kotlin,
 
     fn language(self: Grammar) *const c.TSLanguage {
         return switch (self) {
@@ -44,6 +46,7 @@ pub const Grammar = enum {
             .zig => tree_sitter_zig(),
             .python => tree_sitter_python(),
             .elixir => tree_sitter_elixir(),
+            .kotlin => tree_sitter_kotlin(),
         };
     }
 
@@ -530,4 +533,59 @@ test "the grammars and the runtime agree on the parser ABI" {
     try testing.expect(Grammar.zig.abiVersion() <= runtime_abi_version);
     try testing.expect(Grammar.python.abiVersion() <= runtime_abi_version);
     try testing.expect(Grammar.elixir.abiVersion() <= runtime_abi_version);
+    try testing.expectEqual(@as(u32, 14), Grammar.kotlin.abiVersion());
+}
+
+test "the pinned Kotlin grammar loads its scanner and exposes the declaration and call shapes" {
+    var parser = try Parser.init(.kotlin);
+    defer parser.deinit();
+
+    const source =
+        \\package p.demo
+        \\import a.b.*
+        \\interface Face {
+        \\    fun ping(): Int
+        \\}
+        \\@Marker
+        \\fun String.render(vararg n: Int) = """one
+        \\two ${this.ping<Int>()}"""
+        \\val anon = object {}
+        \\
+    ;
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+    const root = tree.root();
+    try testing.expect(!root.hasError());
+    try testing.expectEqualStrings("source_file", root.kind());
+    try testing.expectEqualStrings("qualified_identifier", root.namedChild(0).?.namedChild(0).?.kind());
+    const import = root.namedChild(1).?;
+    try testing.expectEqualStrings("import", import.kind());
+    try testing.expectEqualStrings("*", import.childAt(3).?.kind());
+    const interface = root.namedChild(2).?;
+    try testing.expectEqualStrings("class_declaration", interface.kind());
+    try testing.expectEqualStrings("interface", interface.childAt(0).?.kind());
+    try testing.expectEqualStrings("class_body", interface.namedChild(1).?.kind());
+    const function = root.namedChild(3).?;
+    try testing.expectEqualStrings("annotation", function.namedChild(0).?.namedChild(0).?.kind());
+    try testing.expectEqualStrings("String", function.namedChild(1).?.text(source));
+    try testing.expectEqualStrings("render", function.childByFieldName("name").?.text(source));
+    const params = function.namedChild(3).?;
+    try testing.expectEqualStrings("function_value_parameters", params.kind());
+    try testing.expectEqualStrings("vararg", params.namedChild(0).?.text(source));
+    try testing.expectEqualStrings("parameter", params.namedChild(1).?.kind());
+    const body = function.namedChild(4).?;
+    try testing.expectEqualStrings("function_body", body.kind());
+    const multiline = body.namedChild(0).?;
+    try testing.expectEqualStrings("multiline_string_literal", multiline.kind());
+    const call = multiline.namedChild(1).?.namedChild(0).?;
+    try testing.expectEqualStrings("call_expression", call.kind());
+    try testing.expectEqualStrings("navigation_expression", call.namedChild(0).?.kind());
+    try testing.expectEqualStrings("type_arguments", call.namedChild(1).?.kind());
+    try testing.expectEqualStrings("value_arguments", call.namedChild(2).?.kind());
+    try testing.expectEqualStrings("object_literal", root.namedChild(4).?.namedChild(1).?.kind());
+
+    // v1.1.0 cannot parse context parameter clauses into function declarations.
+    var context_tree = try parser.parse("class T {\n context(a: Other)\n fun m() = Unit\n}\n", null);
+    defer context_tree.deinit();
+    try testing.expect(context_tree.root().hasError());
 }
