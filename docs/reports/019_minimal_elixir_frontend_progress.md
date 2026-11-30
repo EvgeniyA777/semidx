@@ -501,16 +501,14 @@ confirmed by the compiler are, in order of cost:
 The `Record` semantics and the rule 4 version subset go beyond the source and
 are an operator decision through ADR 016. None of this is implemented.
 
-### Conclusion and next investigation
+### Interpreting caller queries
 
 Use published Elixir call facts to navigate to known callers. An empty
 `semidx_references` result alone is insufficient evidence for deleting a
 function. All 16 published positions matched the compiler under the comparison
 above, but the index missed 45 positions and the sample spans only four files.
 
-Keep the distinction between factual and unresolved calls. Before expanding
-the resolution rules, trace why all 35 local call positions in
-`Jason.Formatter` were missed. If one module-level form suppresses analysis,
-check whether its effect can be bounded using evidence from the source. If
-resolution depends on macro expansion, evaluate compiler-derived evidence for
-that case. Use the same input for the compiler and index to verify any change.
+Keep the distinction between factual and unresolved calls. The diagnosis above
+identifies module-level blockers in Jason.Formatter. The first candidate to
+test is limiting rule 5 to the modules actually required or imported. Use the
+same input for the compiler and index to verify any change.
