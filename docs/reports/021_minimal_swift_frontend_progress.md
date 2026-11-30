@@ -133,3 +133,79 @@ broken parse is not applied and reports `analysis_failed`.
 
 Builds in this worktree read grammars from the main checkout through
 `SEMIDX_TREE_SITTER_GRAMMARS_DIR`. Stage 2 follows.
+
+## Stage 2: Exact closed-type call facts
+
+Completed. Every `call_expression` in the body of a covered function or
+method is recorded as `CALLS`, and `capabilities` declares `.calls`. A call
+in a nested `func` belongs to the enclosing callable. A nested type is
+reported as `nested type in a function body` and is not walked.
+
+A bare, `self.`, or `Self.` call is a fact only under ADR 018 conditions 1–6.
+Each failed check records its own explanation. The checks are:
+- the type is an `enum`, an `actor`, or not `private`/`fileprivate`;
+- the type has inheritance, an attribute, or a body macro;
+- the unit has `#if`, an `extension` naming the type, a `typealias` together
+  with an `extension`, or a top-level macro;
+- the caller or target carries an attribute;
+- the type has no member, a non-method member, or more than one member of
+  that name;
+- the static and instance contexts mismatch;
+- a local binding shadows the name;
+- the call is inside a closure or a macro argument.
+
+The other callee forms keep their designators, all with `qualifier = null`:
+- receiver calls keep their name;
+- implicit members keep their name;
+- computed callees record an empty name;
+- a freestanding macro expansion is an unresolved call with an empty name.
+
+Member and binding collection over-approximates in four ways:
+- Members of a type include properties, wrapped-property `_x`/`$x`, nested
+  types, typealiases, generic parameters, and callables withheld for a
+  collision.
+- Bindings of a caller cover its parameters and labels, every pattern
+  identifier, every identifier beside a `value_binding_pattern` (`if`,
+  `guard`, `while`, and `case` conditions), closure parameters and captures,
+  nested `func` names, local type and typealias names, generic parameters,
+  and the implicit `error` of a bare `catch`.
+- A local wrapped property also binds its `_x` and `$x`.
+- The callable's own name is not a binding, so `again()` inside `again`
+  resolves to the member.
+
+Two grammar behaviours bear on the evidence:
+
+- **Additive operators.** The pinned grammar parses `a + m()` as a call of
+  `a + m`. Such a call is recorded unresolved with an empty name and never
+  becomes a fact. A test pins this. `==`, `&&`, assignment, and argument
+  positions parse correctly.
+- **Body macros.** A freestanding macro expansion in a type body cannot be
+  tested as an unresolved call. The unit fails to parse, as Stage 1 pinned,
+  so it has no facts at all. The `body_macro` check stays in place for a
+  grammar that parses it.
+
+The tests cover the following:
+- Positives: bare and `self.`/`Self.` calls, with and without arguments, in a
+  `private struct` and a `fileprivate class`, including `class func` and
+  recursion.
+- Thirty-two negatives, one per ADR 018 shape, including:
+  - the Probe C and D shapes;
+  - all four non-private access levels;
+  - the Probe H alias extension;
+  - a generic parameter named `m`;
+  - closures and macro arguments.
+- Twenty-one shadowing forms.
+- Receiver, implicit-member, computed, additive, and macro designators, and
+  a nested local type that is not walked.
+
+- `zig fmt --check build.zig src tests` passed.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all` passed,
+  111/112 tests with one skip.
+- `zig build test --summary all` passed, 22/22 steps and 384/386 tests with
+  two skips.
+- `zig build run -- <temporary>/Sample.swift` printed one fact,
+  `greet -> helper` in a `private struct`. It printed unresolved calls with
+  their reasons for a receiver call, an internal type, and a top-level
+  function.
+
+Stage 3 follows.
