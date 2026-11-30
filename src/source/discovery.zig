@@ -520,3 +520,22 @@ test "an empty tree scans to no units and no diagnostics" {
     try testing.expectEqual(@as(usize, 0), found.units.len);
     try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
 }
+
+test "a scan finds Kotlin units and skips scripts and Gradle outputs by policy" {
+    var tree = Tree.init();
+    defer tree.deinit();
+
+    try tree.file("src/Main.kt", "fun main() = Unit\n");
+    try tree.file("build.gradle.kts", "plugins {}\n");
+    try tree.file(".gradle/cache/Cached.kt", "fun cached() = Unit\n");
+    try tree.file("module/build/generated/Built.kt", "fun built() = Unit\n");
+    try tree.file("module/build/Generated.java", "class Generated {}\n");
+
+    var found = try tree.scan(.{});
+    defer found.deinit();
+
+    try testing.expectEqual(@as(usize, 1), found.units.len);
+    try testing.expectEqualStrings("src/Main.kt", found.units[0].path);
+    try testing.expectEqual(model.Language.kotlin, found.units[0].language);
+    try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
+}

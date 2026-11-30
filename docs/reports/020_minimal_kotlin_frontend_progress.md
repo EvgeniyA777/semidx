@@ -162,3 +162,22 @@ Stage 3 follows. The locally available external Evidence corpus is
 `apache/dubbo` at `df9c5e1`. Tracked paths and a working-tree walk found
 zero source units under a `build` or `.gradle` segment across all six
 indexed languages. The working tree was clean.
+
+## Stage 3: Gradle scan policy
+
+Completed after Stage 2 (`6c66cc6`). The Apache Dubbo count above satisfied
+the scan-policy precondition. Default discovery skips `.gradle` and `build`
+by directory name across languages, including non-Gradle projects. The
+discovery test proves that a Kotlin source unit is ingested, script and output
+files are skipped without diagnostics, and a Java file under `build` is also
+skipped. The empty and one-unit vectors were recomputed from the unchanged
+`semidx-source-state-v1` encoding and pinned with the policy change.
+
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all` passed,
+  112/113 tests with one skip.
+- `zig build test --summary all` passed, 22/22 steps and 380/382 tests with
+  two skips.
+- `zig build test-mcp --summary all` passed, 11/11 steps and 85/86 tests
+  with one skip.
+
+Stage 4 follows. The ADR register now mirrors the accepted status.

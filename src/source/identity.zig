@@ -201,8 +201,8 @@ fn scanWith(
 /// equality/inequality.
 /// Recomputed when Plan 019 added the Mix directories (`deps`, `_build`) to
 /// the default exclusion policy, which the encoding hashes.
-const pinned_empty_vector = "0964545a75285a8cd779614d4626da06d9b1eef1f6a52e3457ea5076f775cd15";
-const pinned_one_unit_vector = "a3813326d9bc68d088ebc0de7417f77fa566b56215666e79334b9fdb398c38a6";
+const pinned_empty_vector = "104182fdb0436d81cbd74707b3d1a72106a497512d2eb26ad45b5edba67c0f3c";
+const pinned_one_unit_vector = "72b1897819bacdc6818351c31d1cc8ea6bd372ff440c33f9b13eb6c8a3d1c1ec";
 
 test "the encoding matches its pinned fixed vectors" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -210,6 +210,7 @@ test "the encoding matches its pinned fixed vectors" {
     const arena = arena_state.allocator();
 
     const empty = try calculate(testing.allocator, scanWith(&.{}, &.{}, &scan_mod.default_excluded_directories));
+
     try testing.expectEqualStrings(pinned_empty_vector, &toHex(empty));
 
     const unit_01_bytes = try readFixtureUnit(arena, "unit_01.zig");

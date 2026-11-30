@@ -80,6 +80,9 @@ pub const default_excluded_directories = [_][]const u8{
     // in `_build`.
     "deps",
     "_build",
+    // Gradle project caches and compilation output. Exclusion is by name.
+    ".gradle",
+    "build",
 };
 
 pub const Options = struct {

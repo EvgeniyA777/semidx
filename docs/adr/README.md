@@ -36,5 +36,5 @@ The status column repeats each record's frontmatter `status`;
 | [014](014_distinguish_snapshot_analysis_from_working_copy_sync.md) | accepted | Distinguish Snapshot Analysis From Working-Copy Synchronization |
 | [015](015_add_minimal_python_frontend.md) | accepted | Add A Minimal Python Frontend |
 | [016](016_add_minimal_elixir_frontend.md) | accepted | Add A Minimal Elixir Frontend |
-| [017](017_add_minimal_kotlin_frontend.md) | proposed | Add A Minimal Kotlin Frontend |
+| [017](017_add_minimal_kotlin_frontend.md) | accepted | Add A Minimal Kotlin Frontend |
 | [018](018_add_minimal_swift_frontend.md) | proposed | Add A Minimal Swift Frontend |

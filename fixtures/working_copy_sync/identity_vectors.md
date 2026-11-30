@@ -53,6 +53,11 @@ Stage 3). Both pinned values in `identity.zig` were recomputed from the
 implementation and recommitted with that change. The encoding itself did not
 change.
 
+**Plan 020 update:** the default exclusion policy gained Gradle's `.gradle`
+and `build` directories ([Plan 020](../../docs/plans/020_minimal_kotlin_frontend.md)
+Stage 3). Both default-policy vectors were recomputed from the implementation.
+The encoding remains `semidx-source-state-v1`.
+
 Every case names: the discovery budgets and exclusion policy in force, the
 scanned units (path, language, content), and the scan diagnostics (kind, path,
 message), in the order Stage 1's `SourceScan` will hold them before
