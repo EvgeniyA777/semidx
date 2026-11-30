@@ -2,7 +2,7 @@
 title: "Minimal Swift frontend progress"
 doc_type: "progress_log"
 lifecycle: "active"
-status: "blocked"
+status: "in_progress"
 agent_action: "reference_for_context"
 updated: "2026-11-29"
 ---
@@ -49,3 +49,26 @@ ADR 018 and Plan 021 were revised for both open findings of the second review.
 - **P2, attributes on the enclosing method: addressed.** Condition 5 now forbids attributes on the caller method as well as on `m`, because an `@attached(body)` macro (SE-0415) can replace the caller's body. No body-macro probe was run. Stage 2 adds an attributed-caller negative test.
 
 ADR 018 also records the review's `extension AnyObject` argument-mismatch probe (Probe I). Stage 1 has not started. Resume after Plan 020 is `completed` or `cancelled`, the Plan Readiness Gate passes, and the operator accepts ADR 018.
+
+## Acceptance and readiness, 2026-11-29
+
+The operator accepted ADR 018 on 2026-11-29 and assigned Plans 020 and 021 to
+separate agents working in parallel. Plan 021's start rule records the change:
+this plan runs on branch `swift` in its own worktree, from `dev` at `0d8b2a6`
+(Plan 020 Stage 1), and integrates into `dev` on operator command.
+
+The Plan Readiness Gate was reapplied against the accepted ADR 018, the
+constitution, `MEMORY.md`, and the Plan 020 Stage 1 code it builds on. It found
+no hard fail. Every ADR 018 condition maps to a Stage 2 test. The parallel
+start replaces the only stop rule that no longer held, and Stage 3 names who
+recomputes the pinned vectors. The constitution, `CORE.md`, and `SPEC.md` need
+no change before Stage 1.
+
+| Guarantee | Risk | Level | Boundary / negative | Evidence |
+| --- | --- | --- | --- | --- |
+| Local parser and scanner | Missing link or AST drift | Adapter | ABI 14, multiline strings, nested comments, trailing closures, node shapes | Adapter tests and full lane |
+| Definition identity | Overloads merge or edits lose identity | Frontend / index | Label, return-type, `static` pairs; collision; edit history | Frontend and index tests |
+| Exact single-unit calls | Extension, conformance, macro, or overload wins | Frontend / index | ADR 018 positives and every named negative | Frontend test matrix and two-file index test |
+| Working-copy freshness | Broken parse appears current | Index | Edit then parse failure | Vertical slice test |
+| Source discovery | Interface files or build artifacts appear | Discovery | SwiftPM layout and pinned vectors | Discovery and parser-independent core tests |
+| Preview plumbing | Swift facts fail to surface | Runtime smoke | Swift map and references through stdio | Manual run and preview gate |

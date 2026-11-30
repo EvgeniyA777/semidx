@@ -1,8 +1,8 @@
 ---
 title: "Add a minimal Swift frontend"
 doc_type: "adr"
-lifecycle: "active"
-status: "proposed"
+lifecycle: "accepted"
+status: "accepted"
 agent_action: "reference_for_context"
 updated: "2026-11-29"
 ---
@@ -21,7 +21,7 @@ everything else reported as unsupported or unresolved. semidx has no Swift
 frontend today, so every `.swift` file is invisible: it is not a source unit,
 produces no diagnostic, and no tool can say anything about it.
 
-This record proposes that slice and its dependency: the pinned
+This record adopts that slice and its dependency: the pinned
 `alex-pinkus/tree-sitter-swift` grammar at release tag
 `0.7.4-with-generated-files` (commit
 `82bb3a533e0801fd2bbaa11dc49676e10bf41948`), compiled from local C sources under

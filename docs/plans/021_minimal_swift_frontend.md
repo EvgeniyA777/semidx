@@ -2,7 +2,7 @@
 title: "Minimal Swift frontend"
 doc_type: "plan"
 lifecycle: "active"
-status: "blocked"
+status: "in_progress"
 agent_action: "reference_for_context"
 updated: "2026-11-29"
 ---
@@ -18,7 +18,7 @@ single-unit closed-type calls become `CALLS` facts only where
 [ADR 018](../adr/018_add_minimal_swift_frontend.md) guarantees one target.
 Everything else is reported as unsupported or unresolved, never approximated.
 
-Pre-implementation review blocked Stage 1. See the [progress log](../reports/021_minimal_swift_frontend_progress.md).
+Implementation evidence is recorded in the [progress log](../reports/021_minimal_swift_frontend_progress.md).
 
 ## Start Rule
 
@@ -38,10 +38,16 @@ The operator requested Swift planning on 2026-11-28.
   - the capability matrix, `SPEC.md`, `MEMORY.md`, `RULES.md`, `README.md`,
     and `docs/mcp/local_preview.md`.
 
-  They run in sequence, Plan 020 first. Stage 1 of this plan starts only after
-  Plan 020 is `completed` or `cancelled`. Stage 3 then recomputes the pinned
-  vectors against the combined exclusion list. If the operator reverses the
-  order, swap this rule here and in Plan 020.
+  On 2026-11-29 the operator accepted ADR 017 and ADR 018 and assigned the two
+  plans to separate agents working in parallel. That replaces the earlier
+  sequence, under which this plan waited for Plan 020. This plan runs on
+  branch `swift`, in its own worktree, started from `dev` at `0d8b2a6`, which
+  includes Plan 020 Stage 1. It reaches `dev` only on operator command. Before
+  each integration, the branch is rebased onto `dev`. Where both plans edit
+  one line (language enums, exhaustive switches, grammar lists,
+  `default_excluded_directories`), both arms are kept. Whichever plan's
+  Stage 3 lands second recomputes the pinned vectors against the combined
+  exclusion list.
 
 ## Scope
 
@@ -155,7 +161,8 @@ review findings recorded in the progress log:
 - freestanding macros in a type body and attributed members withdraw facts;
 - sequencing with Plan 020 is explicit.
 
-The Plan Readiness Gate must be reapplied before Stage 1.
+The Plan Readiness Gate was reapplied on 2026-11-29 after ADR 018 acceptance;
+see the progress log.
 
 ## Stages
 

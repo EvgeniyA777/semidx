@@ -37,5 +37,5 @@ The status column repeats each record's frontmatter `status`;
 | [015](015_add_minimal_python_frontend.md) | accepted | Add A Minimal Python Frontend |
 | [016](016_add_minimal_elixir_frontend.md) | accepted | Add A Minimal Elixir Frontend |
 | [017](017_add_minimal_kotlin_frontend.md) | accepted | Add A Minimal Kotlin Frontend |
-| [018](018_add_minimal_swift_frontend.md) | proposed | Add A Minimal Swift Frontend |
+| [018](018_add_minimal_swift_frontend.md) | accepted | Add A Minimal Swift Frontend |
 | [019](019_elixir_cross_unit_calls_and_module_narrowings.md) | accepted | Allow Elixir Cross-Unit Calls, `defdelegate`, OTP/ExUnit `use`, And Module Narrowings |
