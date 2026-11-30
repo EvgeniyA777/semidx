@@ -129,6 +129,7 @@ change improves none of those, put it in the owning document instead.
     being written, `active` once it is current and stable, `superseded` when
     another document replaces it.
   - Policy: `active` or `superseded`.
+- An idea carries the further fields in [Idea Frontmatter](#idea-frontmatter).
 - `draft` describes the document, not the thing it describes. A specification is
   `active` when its own text is settled, even when the work it specifies has not
   started and no evidence exists yet.
@@ -138,6 +139,49 @@ change improves none of those, put it in the owning document instead.
 - Use `agent_action` to make stale or completed documents unambiguous to future
   agents. Executed plans and progress logs are marked historical, never left
   looking like active work queues.
+
+### Idea Frontmatter
+
+Agents usually meet an idea through its frontmatter alone, in
+`scripts/docs-active.sh` or a quick read of the file's head. So an idea's
+frontmatter must say what the idea proposes, how far its facts can be trusted,
+and what it touches, without the body. Add it in the commit that adds the idea;
+an idea committed without it gets it in the next commit that touches the file.
+Every value stays on one line, so shell checks can read it.
+
+```yaml
+---
+title: "What is proposed, not where it came from"
+doc_type: "idea"
+lifecycle: "concept"
+status: "proposed"
+agent_action: "use_as_input_for_future_plan_only"
+updated: "YYYY-MM-DD"
+summary: "One sentence: what it proposes, and for what."
+origin: "conversation"
+claims: "unchecked"
+claims_as_of: "YYYY-MM-DD"
+related: ["docs/plans/NNN_slug.md", "docs/adr/NNN_slug.md"]
+conflicts: "One sentence naming the current decision it contradicts, and where."
+promote_when: "One sentence: the evidence or decision that would turn it into a plan, ADR, or plan input."
+body_language: "ru"
+---
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `title` | always | What is proposed. A title naming only the source ("chat about X") tells an agent nothing. |
+| `lifecycle` | always | `concept` while it is an idea; `superseded` or `archived` once replaced or dropped. |
+| `status` | always | `source_intake` for material committed as received (a transcript, raw notes) and not yet distilled; `draft` while it is being written up; `proposed` once distilled; `historical` once promoted or dropped. |
+| `agent_action` | always | `use_as_input_for_future_plan_only` while open; `historical_reference_only` once `historical`. |
+| `summary` | always | One sentence, readable on its own. |
+| `origin` | always | `conversation`, `operator_note`, `review`, or `external_reading`. |
+| `claims` | always | Whether the idea's external facts (releases, sizes, licenses, APIs, prices) were checked against their sources: `none` when it makes no such claim, `unchecked`, or `checked`. |
+| `claims_as_of` | when `claims` is not `none` | The date those facts describe. External facts age; an agent must not reuse them without checking again. |
+| `related` | always | Repository paths the idea bears on, as an inline list; `[]` when none. |
+| `conflicts` | when one exists | A current decision the idea contradicts. It records the contradiction; it does not resolve it, and it does not make the idea actionable. |
+| `promote_when` | while open | What would turn it into a plan, an ADR, or an input to an existing plan. |
+| `body_language` | when the body is not English | Repository documentation is English, so a non-English body is source intake awaiting a distilled English version. |
 
 ## Architectural Decision Records
 

@@ -15,11 +15,12 @@ frontmatter, so no second register has to be kept by hand:
   proposed ADRs          docs/adr       status: proposed
   unfinished plans       docs/plans     scripts/check-plan-status.sh --list
   open follow-ups        docs/followups status: open
-  open ideas             docs/ideas     status: draft or proposed
+  open ideas             docs/ideas     status: source_intake, draft, or proposed
 
-Numbered documents in those directories that carry no frontmatter status are
-listed separately instead of being skipped. This is an overview for people and
-agents; nothing gates on it (docs/agent-policy/tooling.md).
+An idea's summary and conflicts lines are printed when its frontmatter has
+them. Numbered documents in those directories that carry no frontmatter status
+are listed separately instead of being skipped. This is an overview for people
+and agents; nothing gates on it (docs/agent-policy/tooling.md).
 EOF
 }
 
@@ -64,6 +65,16 @@ list_with_status() {
         lines="${lines}  $number  $status  ${title:-$(basename "$f")}
        $f
 "
+        summary="$(frontmatter_field "$f" summary)"
+        if [ -n "$summary" ]; then
+          lines="${lines}       summary:   $summary
+"
+        fi
+        conflicts="$(frontmatter_field "$f" conflicts)"
+        if [ -n "$conflicts" ]; then
+          lines="${lines}       conflicts: $conflicts
+"
+        fi
         break
       fi
     done
@@ -78,7 +89,7 @@ list_with_status() {
 list_with_status docs/adr "Proposed ADRs" proposed
 ./scripts/check-plan-status.sh --list
 list_with_status docs/followups "Open follow-ups" open
-list_with_status docs/ideas "Open ideas" draft proposed
+list_with_status docs/ideas "Open ideas" source_intake draft proposed
 
 # Plans are read by check-plan-status.sh; only report their missing status here.
 for f in docs/plans/[0-9][0-9][0-9]_*.md; do

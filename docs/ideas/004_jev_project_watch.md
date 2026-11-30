@@ -1,3 +1,20 @@
+---
+title: "Open-weight and hosted System One decision models as ranking candidates"
+doc_type: "idea"
+lifecycle: "concept"
+status: "source_intake"
+agent_action: "use_as_input_for_future_plan_only"
+updated: "2026-11-29"
+summary: "A survey of decision models that speak the System One API, hosted through OpenRouter or downloadable with open weights, and a proposed local-plus-remote comparison set sized for a 16 GB Apple Silicon machine."
+origin: "conversation"
+claims: "unchecked"
+claims_as_of: "2026-11-28"
+related: ["docs/plans/015_optional_jev_ranking_projection.md", "docs/adr/013_optional_jev_ranking_projection.md", "docs/ideas/003_graph_decision_model.md"]
+conflicts: "Routing Jev or other models through OpenRouter contradicts Plan 015's scope (no hosted gateway, proxy, or third-party relay for Jev), and its four-model set exceeds Stage 4C's frozen set of at most three local models."
+promote_when: "Plan 015 Stage 4C picks its local models: each candidate named here then has its weights, license, size, and System One compatibility checked at the source and recorded in the Plan 015 log."
+body_language: "ru"
+---
+
 # Jev Project Watch
 
 ## User prompt
