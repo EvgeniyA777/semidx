@@ -58,7 +58,7 @@ to this idea, not project vocabulary.
 | Identity correspondence (`ENTITY_SAME_AS`) decided by a model | §4: heuristic identity evidence must not be presented as an established fact | Approximate only, and only after a decision record. |
 | Decision journal storing inputs | [MEMORY.md](../../MEMORY.md): no persistence; ADR 013: no persistent audit store; inputs are source-derived | Needs its own storage and consent decision. |
 | Moving model alias (`jev-latest`) | ADR 013 D2 rejects moving aliases | Conflicts with the accepted direction of ADR 013. |
-| Local runtime over plain `http://localhost` | ADR 013 D2 requires an operator-named HTTPS endpoint for the TypeSafe service | Needs a revised or new decision record. |
+| Local runtime over plain `http://localhost` | ADR 013 D2 requires an operator-named HTTPS endpoint for the TypeSafe service | Needs a revised or new decision record. *Revised on 2026-09-29 as a loopback destination class in ADR 013 D2:* an IP-literal `http://127.0.0.1` or `http://[::1]` endpoint, `localhost` by name rejected, with a required operator-attested weight digest (`--jev-model-sha256`), used by [Plan 015](../plans/015_optional_jev_ranking_projection.md) Stages 4A-4C. ADR 013 itself is still `proposed`. |
 
 ## What Is Compatible
 
