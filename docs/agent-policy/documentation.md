@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-10-04"
+updated: "2026-11-29"
 ---
 
 # Documentation Policy
@@ -142,7 +142,9 @@ change improves none of those, put it in the owning document instead.
 ## Architectural Decision Records
 
 - The ADR procedure is active. The sequence starts at `001`, and
-  [docs/adr/README.md](../adr/README.md) is its index.
+  [docs/adr/README.md](../adr/README.md) is its index. Each index row carries the
+  record's frontmatter `status`; change both in the same commit.
+  `scripts/check-register-status.sh` guards this in `pre-push`.
 - Records removed before the procedure was enabled do not reserve numbers, which
   is why `001` is free. From the first ADR written under this procedure the
   no-reuse rule applies strictly: a number is never reassigned, and a superseded
@@ -310,3 +312,7 @@ repo-local skill instead of growing this policy section.
   plan or report where it was found.
 - When a follow-up is resolved, update its status to `fixed`, `wont_fix`, or
   `completed` and link the resolving plan, ADR, report, or commit.
+- The index row carries the follow-up's frontmatter `status`, under "Open
+  Follow-ups" while it is `open` and under "Completed Follow-ups" otherwise.
+  Move the row in the same commit that changes the status;
+  `scripts/check-register-status.sh` guards this in `pre-push`.

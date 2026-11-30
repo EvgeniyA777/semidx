@@ -30,6 +30,9 @@ do
   if ! ./scripts/check-plan-status.sh --pre-push "$local_sha" "$remote_sha"; then
     status=1
   fi
+  if ! ./scripts/check-register-status.sh --pre-push "$local_sha" "$remote_sha"; then
+    status=1
+  fi
 done
 
 if [ "$input_seen" -eq 0 ]; then
@@ -43,6 +46,9 @@ if [ "$input_seen" -eq 0 ]; then
     status=1
   fi
   if ! ./scripts/check-plan-status.sh --check HEAD; then
+    status=1
+  fi
+  if ! ./scripts/check-register-status.sh --check HEAD; then
     status=1
   fi
 fi

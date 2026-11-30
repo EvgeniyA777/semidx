@@ -262,8 +262,10 @@ documents that own history, rationale, and evidence.
 - Constitution freeze enforcement is cryptographic via
   `scripts/check-constitution-freeze.sh` and
   `scripts/constitution.freeze.sha256`.
-- Pre-push enforces memory freshness (`scripts/check-memory-freshness.sh`) and
-  plan/progress-log status agreement (`scripts/check-plan-status.sh`).
+- Pre-push enforces memory freshness (`scripts/check-memory-freshness.sh`),
+  plan/progress-log status agreement (`scripts/check-plan-status.sh`), and
+  ADR/follow-up register agreement with frontmatter
+  (`scripts/check-register-status.sh`).
 - External Java measurement has two developer-only harnesses:
   `zig build claim-sample` (`src/claim_sample.zig`) and `zig build designator-shape`
   (`src/designator_shape.zig`), written in Zig ([tooling.md](docs/agent-policy/tooling.md);
