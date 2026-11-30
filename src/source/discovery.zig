@@ -539,3 +539,24 @@ test "a scan finds Kotlin units and skips scripts and Gradle outputs by policy" 
     try testing.expectEqual(model.Language.kotlin, found.units[0].language);
     try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
 }
+
+test "a scan finds SwiftPM units and skips interfaces and Swift build outputs by policy" {
+    var tree = Tree.init();
+    defer tree.deinit();
+
+    try tree.file("Package.swift", "// swift-tools-version:5.9\n");
+    try tree.file("Sources/App/Main.swift", "func main() {}\n");
+    try tree.file("Sources/App/App.swiftinterface", "public func main()\n");
+    try tree.file(".build/debug/Generated.swift", "func generated() {}\n");
+    try tree.file(".swiftpm/xcode/Cached.swift", "func cached() {}\n");
+    try tree.file("DerivedData/App/Built.swift", "func built() {}\n");
+
+    var found = try tree.scan(.{});
+    defer found.deinit();
+
+    try testing.expectEqual(@as(usize, 2), found.units.len);
+    try testing.expectEqualStrings("Package.swift", found.units[0].path);
+    try testing.expectEqualStrings("Sources/App/Main.swift", found.units[1].path);
+    for (found.units) |unit| try testing.expectEqual(model.Language.swift, unit.language);
+    try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
+}

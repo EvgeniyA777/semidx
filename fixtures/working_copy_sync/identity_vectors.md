@@ -58,6 +58,13 @@ and `build` directories ([Plan 020](../../docs/plans/020_minimal_kotlin_frontend
 Stage 3). Both default-policy vectors were recomputed from the implementation.
 The encoding remains `semidx-source-state-v1`.
 
+**Plan 021 update:** the default exclusion policy gained Swift Package
+Manager's `.build` and `.swiftpm` and Xcode's `DerivedData`
+([Plan 021](../../docs/plans/021_minimal_swift_frontend.md) Stage 3), after
+Plan 020's Gradle entries. Both default-policy vectors were recomputed from the
+implementation against the combined list. The encoding remains
+`semidx-source-state-v1`.
+
 Every case names: the discovery budgets and exclusion policy in force, the
 scanned units (path, language, content), and the scan diagnostics (kind, path,
 message), in the order Stage 1's `SourceScan` will hold them before

@@ -209,3 +209,33 @@ The tests cover the following:
   function.
 
 Stage 3 follows.
+
+## Stage 3: Scan policy for SwiftPM and Xcode projects
+
+Completed. The branch was first rebased onto `dev` at `2ff64b9`, where Plan 020
+is completed. The only conflict was the ADR index row pair, and both rows now
+read `accepted`. The full lane passed on the rebased base before this stage.
+
+`default_excluded_directories` gained `.build`, `.swiftpm`, and `DerivedData`
+after Plan 020's `.gradle` and `build`. Under the plan's parallel-delivery
+rule, this plan landed second, so both pinned default-policy vectors in
+`src/source/identity.zig` were recomputed from the implementation against the
+combined list:
+- empty `6e6c4a8a…`;
+- one unit `ebac958f…`.
+
+`fixtures/working_copy_sync/identity_vectors.md` records the update, and the
+encoding is still `semidx-source-state-v1`. The discovery test indexes
+`Package.swift` and `Sources/App/Main.swift` and skips
+`App.swiftinterface`, `.build/`, `.swiftpm/`, and `DerivedData/` without
+diagnostics.
+
+- `zig fmt --check build.zig src tests` passed.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all` passed,
+  113/114 tests with one skip.
+- `zig build test --summary all` passed, 22/22 steps and 392/394 tests with
+  two skips.
+- `zig build test-mcp --summary all` passed, 11/11 steps and 85/86 tests with
+  one skip.
+
+Stage 4 follows.

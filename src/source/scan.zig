@@ -83,6 +83,11 @@ pub const default_excluded_directories = [_][]const u8{
     // Gradle project caches and compilation output. Exclusion is by name.
     ".gradle",
     "build",
+    // Swift Package Manager build output and package state, and Xcode's derived
+    // data when it is kept under the project.
+    ".build",
+    ".swiftpm",
+    "DerivedData",
 };
 
 pub const Options = struct {

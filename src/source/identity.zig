@@ -199,10 +199,11 @@ fn scanWith(
 /// computed values disagree with each other — fails a test, per the plan's
 /// requirement to commit fixed vectors rather than only prove internal
 /// equality/inequality.
-/// Recomputed when Plan 019 added the Mix directories (`deps`, `_build`) to
-/// the default exclusion policy, which the encoding hashes.
-const pinned_empty_vector = "104182fdb0436d81cbd74707b3d1a72106a497512d2eb26ad45b5edba67c0f3c";
-const pinned_one_unit_vector = "72b1897819bacdc6818351c31d1cc8ea6bd372ff440c33f9b13eb6c8a3d1c1ec";
+/// Recomputed whenever the default exclusion policy, which the encoding
+/// hashes, gains a directory: last when Plan 021 added Swift's `.build`,
+/// `.swiftpm`, and `DerivedData` after Plan 020's `.gradle` and `build`.
+const pinned_empty_vector = "6e6c4a8adcd7d353bb7b769d6705ced1fdf3bf8a4176fcd3b7c0ccfed715308a";
+const pinned_one_unit_vector = "ebac958f9491384595513074c28b7237715a70ff86310cca64527a269524c7b3";
 
 test "the encoding matches its pinned fixed vectors" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
