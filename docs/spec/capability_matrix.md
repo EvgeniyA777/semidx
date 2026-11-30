@@ -43,9 +43,9 @@ Producer `source-ingestion`.
 
 | Aspect | Current behavior |
 | --- | --- |
-| Source units | Files under `--root` ending in `.java`, `.clj`, `.cljc`, `.zig`, `.py`, `.ex`, or `.exs`. Python stubs (`.pyi`) and Elixir templates (`.eex`, `.heex`, `.leex`) are not source units. Other files are not source units and produce no diagnostic. |
+| Source units | Files under `--root` ending in `.java`, `.clj`, `.cljc`, `.zig`, `.py`, `.ex`, `.exs`, or `.kt`. Python stubs (`.pyi`), Elixir templates (`.eex`, `.heex`, `.leex`), and Kotlin scripts (`.kts`) are not source units. Other files are not source units and produce no diagnostic. |
 | Facts | The repository entity, one `file` entity per unit, and `repository CONTAINS file`. |
-| Excluded directories (policy, no diagnostic) | `.git`, `.zig-cache`, `zig-out`, `.cache`, `.cpcache`, `node_modules`, `target`, `.tree-sitter-grammars`, `.jdtls-toolchain`, `.lsp-toolchain`, `.scip-toolchain`, `.scip-java-toolchain`, the Python environment directories `.venv`, `venv`, `.tox`, `.nox`, and Mix's `deps` and `_build`. Ignore files such as `.gitignore` are not read. |
+| Excluded directories (policy, no diagnostic) | `.git`, `.zig-cache`, `zig-out`, `.cache`, `.cpcache`, `node_modules`, `target`, `.tree-sitter-grammars`, `.jdtls-toolchain`, `.lsp-toolchain`, `.scip-toolchain`, `.scip-java-toolchain`, the Python environment directories `.venv`, `venv`, `.tox`, `.nox`, Mix's `deps` and `_build`, and Gradle's `.gradle` and `build`. The names apply to directories across all languages. Ignore files such as `.gitignore` are not read. |
 | Unsupported | Symbolic links are reported and never followed. |
 | Unavailable | A file at or above 4 MiB, a directory deeper than 64 levels, units beyond 20,000, and unreadable files or directories are reported and not ingested. |
 | Identity | A unit's identity is not its path. A path present in two scans is the same unit; a unit that disappeared corresponds to exactly one new unit with identical content and language (a move). A file that moved and changed in one rescan is a removal plus an addition; ambiguous moves are reported, not resolved. |
@@ -134,6 +134,23 @@ claim.
 | Not recorded | Map field reads `value.name` without parens/args on non-aliases, bracket access `opts[:key]`, sigils, bitstring type specifiers after `::` (`integer`, `size`, `unit`, ...; only the segment value and the arguments of `size(...)`/`unit(...)` are walked), `&foo/1` captures, bare identifiers outside pipe RHS, arguments of macros and unknown/required calls, `alias`/`import`/`require`/`use` expansion, remote and cross-unit resolution, protocols, behaviours, templates (`.eex`/`.heex`/`.leex`), `mix.exs` as a build descriptor, and `.beam` files. |
 | Identity | Functions and macros carry `name/arity` in identity: body edits, clause additions, and `def`/`defp` switches keep identity; arity changes and renames lose it. Module identity is its written alias and enclosing modules' written names. |
 | Known false negatives | Every module with `use` (GenServer, Supervisor, ExUnit cases, Phoenix modules) omits declarations after the directive and skips call analysis; every remote/aliased/imported/cross-unit call stays unresolved ([follow-up 023](../followups/023_elixir_cross_unit_and_macro_surface.md)). **Macro-expansion and reflection boundary:** calls inside macro arguments are withheld rather than guessed, and compile-time reflection through `Module` or `Code` APIs (`Module.eval_quoted`, `Code.eval_quoted`, `Module.put_attribute` for `:before_compile`) is outside what static reading of one unit observes. |
+
+## Kotlin
+
+Producer `frontend.kotlin`. Coverage is scoped by
+[ADR 017](../adr/017_add_minimal_kotlin_frontend.md) and verified in the
+[Plan 020 progress log](../reports/020_minimal_kotlin_frontend_progress.md).
+
+| Aspect | Current behavior |
+| --- | --- |
+| Definitions (facts) | Top-level classes, interfaces, objects and non-extension functions, plus direct non-extension methods of covered types. The `kotlin` extension carries `construct`, `package`, `visibility`, `supertypes`, and `suspend` labels where applicable. |
+| Relationships (facts) | The `DEFINES` edges connect the file to covered top-level declarations and covered types to their direct methods. A bare or unlabelled `this.m()` call in a covered method body can resolve to an applicable zero-parameter method of that same type and source unit. [ADR 017](../adr/017_add_minimal_kotlin_frontend.md#calls) specifies the full applicability, receiver, and shadowing rule. |
+| Unresolved | Every other parsed call in covered bodies, including calls with arguments, top-level calls, same-package cross-file calls, navigation and safe calls, and calls inside lambdas or local functions. A navigation or safe call carries its final name without a qualifier. A computed callee can carry an empty name. |
+| Unsupported | Enum and annotation classes, companion objects, nested types, extension declarations, properties, constructors, `init` blocks, type aliases, and other uncovered declarations. Object literals and local type bodies are skipped for calls. Duplicate normalized callable signatures in one scope and covered types with colliding names are withheld with a diagnostic. |
+| Analysis failed | Parser errors, including context clauses rejected by the pinned parser. A legacy file-scope `context(Receiver)` shape also fails analysis when parsed as a separate expression. |
+| Confirmed absence | A parsed unit with no covered definition. |
+| Identity | A callable key uses its name and normalized written parameter types, including `vararg`. Body, parameter-name and default-expression edits preserve identity. Type, arity, vararg and owner changes break correspondence. |
+| Known false negatives | [Follow-up 024](../followups/024_kotlin_package_and_receiver_coverage.md) covers package, applicability, extensions, and receiver semantics. Static resolution names a declaration. Runtime dispatch and compiler-plugin rewrites or synthesis are outside the slice. |
 
 ## MCP Output (`semidx-mcp`)
 

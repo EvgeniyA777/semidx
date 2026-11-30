@@ -6132,3 +6132,87 @@ test "an elixir tree is indexed per unit, edited incrementally, and never resolv
     try testing.expect(broken.findDefinition("lib/helper.ex", "Demo.Helper") == null);
     try testing.expectEqual(model.Freshness.stale, broken.entityFreshness(broken.entityById(helper_mod.id).?));
 }
+
+test "Kotlin Gradle-shaped indexing records same-type facts and never creates cross-file call dependencies" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    const main_path = "src/main/kotlin/demo/Main.kt";
+    const peer_path = "src/main/kotlin/demo/Peer.kt";
+    try tree.write(main_path,
+        \\package demo
+        \\fun top() = peer()
+        \\class Main {
+        \\    fun m() = 1
+        \\    fun pick(n: Int) = n
+        \\    fun run() = m() + this.m() + this.pick("x")
+        \\}
+        \\
+    );
+    try tree.write(peer_path,
+        \\package demo
+        \\fun m() = 20
+        \\fun Any.m() = 21
+        \\fun Any.pick(s: String) = s.length
+        \\fun peer() = 22
+        \\
+    );
+    try tree.write("build.gradle.kts", "plugins {}\n");
+    try tree.write(".gradle/cache/Generated.kt", "fun cached() = Unit\n");
+    try tree.write("build/generated/Generated.kt", "fun generated() = Unit\n");
+
+    const initial = try tree.rescan();
+    try testing.expectEqual(@as(usize, 2), initial.added);
+    const baseline = tree.invocations();
+    try testing.expectEqual(@as(usize, 2), baseline);
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const top = before.findDefinition(main_path, "top").?;
+    const run = before.findDefinition(main_path, "run").?;
+    const method = before.findDefinition(main_path, "m").?;
+    const peer = before.findDefinition(peer_path, "peer").?;
+    const peer_method = before.findDefinition(peer_path, "m").?;
+    const method_calls: semidx.core.Snapshot.RelationshipFilter = .{
+        .kind = .calls,
+        .source = run.id,
+        .target = method.id,
+        .resolution = .fact,
+    };
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(method_calls));
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = peer.id }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = peer_method.id }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = top.id,
+        .designator = "peer",
+        .resolution = .unresolved,
+    }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .designator = "pick",
+        .resolution = .unresolved,
+    }));
+    try testing.expectEqual(@as(usize, 0), before.countApproximateAssertions());
+
+    try tree.write(peer_path, "package demo\nfun peer() = 23\nfun Any.pick(s: String) = s.length + 1\n");
+    const edit = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), edit.changed);
+    try testing.expectEqual(@as(usize, 1), edit.unchanged);
+    try testing.expectEqual(baseline + 1, tree.invocations());
+    var after = try tree.index.publish();
+    defer after.deinit();
+    try testing.expectEqual(peer.id, after.findDefinition(peer_path, "peer").?.id);
+    try testing.expectEqual(@as(usize, 2), after.countRelationships(method_calls));
+
+    try tree.write(main_path, "package demo\nclass Main { fun run(\n");
+    _ = try tree.rescan();
+    var broken = try tree.index.publish();
+    defer broken.deinit();
+    try testing.expectEqual(@as(usize, 1), broken.countDiagnostics(.analysis_failed));
+    try testing.expect(broken.findDefinition(main_path, "run") == null);
+    try testing.expectEqual(@as(usize, 0), broken.countRelationships(method_calls));
+    var stale_calls = method_calls;
+    stale_calls.freshness = .stale;
+    try testing.expectEqual(@as(usize, 2), broken.countRelationships(stale_calls));
+}

@@ -1,9 +1,9 @@
 ---
 title: "Minimal Kotlin frontend progress"
 doc_type: "progress_log"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
 updated: "2026-11-29"
 ---
 
@@ -181,3 +181,57 @@ skipped. The empty and one-unit vectors were recomputed from the unchanged
   with one skip.
 
 Stage 4 follows. The ADR register now mirrors the accepted status.
+
+## Stage 4: Gradle-shaped end-to-end proof and review
+
+The vertical-slice test drives the file scan, frontend and published index
+over two same-package files. Two zero-argument calls point to
+`Main.m`. The argument-bearing `pick` call and the top-level `peer` call
+remain unresolved. Editing `Peer.kt` invokes a frontend once, preserves
+the peer definition identity, and leaves both facts current. Breaking
+`Main.kt` makes both previous call facts stale and reports
+`analysis_failed`. Gradle output, cache and script paths are absent.
+
+The matching compiler probe with kotlinc-jvm 2.4.21 and a second-file
+`Any.pick(String)` extension printed `3|22` for the same `run` and `top`
+calls. The fresh `semidx-mcp` stdio process over the temporary project
+answered six requests at revision 3 and exited 0. `semidx_sync` was
+idempotent and reported two Kotlin units, `semidx_outline` listed only
+`src`, and `semidx_repo_map language=kotlin` listed only the two current
+Kotlin units. `semidx_references` reported two `frontend.kotlin` facts
+to `Main.m` plus unresolved `pick` for `run`, and unresolved `peer` for
+`top`. All six stdout lines were protocol responses.
+
+- **Fixed during closure review.** Two covered classifiers with the same
+  name in parseable invalid Kotlin previously produced duplicate type and
+  member keys. The frontend now withholds the conflicting types and their
+  method scopes. A regression covers an ordinary and backtick-spelled name.
+- **Fixed during closure review.** An unresolved bare call now reports
+  whether an import or a top-level declaration introduced the competing
+  name, with separate tests for those outcomes.
+- **Drift control.** The capability matrix owns frontend coverage. SPEC,
+  MEMORY, RULES, README, the preview reference and Zig skill links reflect
+  the implemented slice. Core admission, conformance families, graph
+  authority, persistence, and the preview contract lifecycle are unaffected.
+  [Follow-up 024](../followups/024_kotlin_package_and_receiver_coverage.md)
+  records package, applicability and receiver coverage still deferred.
+
+### Closure verification
+
+- `zig fmt --check build.zig src tests` passed.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all` passed,
+  112/113 tests with the non-Debug scale test skipped.
+- `zig build test --summary all` passed, 22/22 steps and 382/384 tests.
+  The non-Debug scale test and opt-in MCP dogfood test were skipped.
+- `zig build test-mcp --summary all` passed, 11/11 steps and 85/86 tests.
+  The opt-in dogfood test was skipped in this lane.
+- `zig build preview-gate --summary all` passed, 19/19 steps and 7/7 tests.
+  All three profiles (repository-copy, fixture, sync-trust) reported six
+  available parsers. Recovery exercised 32 one-shot and 32 sticky
+  allocation-failure points.
+- `zig build`, `./scripts/check-readme-stewardship.sh --all`,
+  `./scripts/check-plan-status.sh` and `./scripts/check-register-status.sh`
+  passed. `RULES.md` is 171 lines.
+
+Plan 020 is completed. Stages 1–3 were committed as `0d8b2a6`,
+`6c66cc6`, and `00cd00b`.

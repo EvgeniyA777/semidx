@@ -87,7 +87,10 @@ names the collision, so the graph never holds two entities with the same
 identity.
 Type identity (`class`, `interface`, `object`) carries no signature; renaming a
 type loses identity for the type and its direct methods via the existing
-same-slot/same-name-elsewhere reporting.
+same-slot/same-name-elsewhere reporting. When multiple covered types use the
+same name in one file, the frontend reports one collision and withholds their
+definitions, methods, and body calls. A method key carries the owner name but
+cannot distinguish those conflicting owner declarations.
 
 Kotlin vocabulary stays in the `kotlin` extension namespace:
 

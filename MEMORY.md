@@ -44,11 +44,13 @@ documents that own history, rationale, and evidence.
   frontend (Plan 018) and excludes `.venv`, `venv`, `.tox`, `.nox` from scans.
 - [ADR 016](docs/adr/016_add_minimal_elixir_frontend.md) admits a minimal Elixir
   frontend (Plan 019) and excludes Mix's `deps` and `_build` from scans.
+- [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md) admits a minimal Kotlin
+  frontend (Plan 020) and excludes `.gradle` and `build` by directory name.
 
 ## Implementation Reality
 
 - The source tree contains the rebuilt first vertical slice: an in-memory graph
-  over Java, Clojure, Zig, Python, and Elixir source units under `src/`, `tests/`,
+  over Java, Clojure, Zig, Python, Elixir, and Kotlin source units under `src/`, `tests/`,
   and `fixtures/`.
 - Main commands: `zig build test-core`, `zig build test`,
   `zig fmt --check build.zig src tests`, `zig build run -- <files>`,
@@ -73,7 +75,7 @@ documents that own history, rationale, and evidence.
   frontend contract, graph, dependencies, reconcile, and index orchestration.
   `zig build test-core` must pass with `-Dgrammars-dir=/nonexistent`.
 - `src/frontend/tree_sitter.zig` is the only C ABI adapter.
-  `src/frontends/{java,clojure,zig,python,elixir}.zig` translate language syntax
+  `src/frontends/{java,clojure,zig,python,elixir,kotlin}.zig` translate language syntax
   into shared core assertions plus extension payloads.
 - `src/root.zig` assembles the `Index`; `src/main.zig` is a developer inspection
   command whose output is not a contract.
@@ -156,7 +158,9 @@ documents that own history, rationale, and evidence.
 - Kotlin covers top-level classes, interfaces, objects and non-extension
   functions plus direct non-extension methods. Exact calls require the
   same-unit, zero-parameter member rule in
-  [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md).
+  [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md). See the
+  [capability matrix](docs/spec/capability_matrix.md#kotlin) for the grammar and
+  compiler-plugin boundaries.
 - `Index.applyScan` registers every added unit before analyzing any, and
   `Upkeep` reanalyzes a unit that read a provider analyzed later in the same
   batch; scan renames and `Index.renameUnit` seed dependency propagation. So a
@@ -222,8 +226,8 @@ documents that own history, rationale, and evidence.
 - No published semantic contract version. Current core admissions are
   unversioned implementation guidance only.
 - No admitted shared-core `module` or `IMPORTS`.
-- No complete language support. Java, Clojure, Zig, Python, and Elixir fixtures
-  prove current slice behavior; they are not a supported-language roster.
+- Fixture coverage for Java, Clojure, Zig, Python, Elixir, and Kotlin is
+  scoped in the [preview capability matrix](docs/spec/capability_matrix.md).
 - No Python imports, cross-unit names, attribute or `self` calls, decorator
   semantics, or module-level call analysis ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
 - No Elixir `use` expansion, aliases, imports, remote/cross-unit calls,
@@ -309,13 +313,11 @@ documents that own history, rationale, and evidence.
   [Plan 019](docs/plans/019_minimal_elixir_frontend.md) (Elixir) completed ahead
   of Plan 017; all post-closure Elixir review findings are fixed
   ([019 log](docs/reports/019_minimal_elixir_frontend_progress.md)).
-- [Plan 020](docs/plans/020_minimal_kotlin_frontend.md) (Kotlin) and
-  [Plan 021](docs/plans/021_minimal_swift_frontend.md) (Swift, sequenced after
-  020) are `blocked` pending revision and operator acceptance of
-  [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md) and
-  [ADR 018](docs/adr/018_add_minimal_swift_frontend.md)
-  ([020 log](docs/reports/020_minimal_kotlin_frontend_progress.md),
-  [021 log](docs/reports/021_minimal_swift_frontend_progress.md)).
+- [Plan 020](docs/plans/020_minimal_kotlin_frontend.md) (Kotlin) delivered
+  [ADR 017](docs/adr/017_add_minimal_kotlin_frontend.md)
+  ([020 log](docs/reports/020_minimal_kotlin_frontend_progress.md)).
+  [Plan 021](docs/plans/021_minimal_swift_frontend.md) (Swift) remains
+  blocked on its own [readiness and acceptance requirements](docs/reports/021_minimal_swift_frontend_progress.md).
 - [Roadmap adoption levels](docs/design/001_project_roadmap.md#adoption-levels)
   prioritize task value, context cost, Java relationships, installation, and
   sustained local sessions, with early memory screening.

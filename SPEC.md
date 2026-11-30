@@ -134,6 +134,7 @@ publishes a contract, and none admits a shared-core `module` or `IMPORTS`.
 | Zig frontend and local MCP preview | [005](docs/adr/005_add_zig_frontend_and_local_mcp_preview.md), [006](docs/adr/006_allow_narrow_zig_member_definitions_and_local_import_calls.md) | [004](docs/plans/004_zig_frontend_and_mcp_preview.md), [006](docs/plans/006_zig_dogfood_semantic_coverage.md) | [004](docs/reports/004_zig_frontend_and_mcp_preview_progress.md), [006](docs/reports/006_zig_dogfood_semantic_coverage_progress.md) |
 | Minimal Python frontend | [015](docs/adr/015_add_minimal_python_frontend.md) | [018](docs/plans/018_minimal_python_frontend.md) | [018](docs/reports/018_minimal_python_frontend_progress.md) |
 | Minimal Elixir frontend | [016](docs/adr/016_add_minimal_elixir_frontend.md) | [019](docs/plans/019_minimal_elixir_frontend.md) | [019](docs/reports/019_minimal_elixir_frontend_progress.md) |
+| Minimal Kotlin frontend | [017](docs/adr/017_add_minimal_kotlin_frontend.md) | [020](docs/plans/020_minimal_kotlin_frontend.md) | [020](docs/reports/020_minimal_kotlin_frontend_progress.md) |
 
 A new slice adds one row here and states its coverage in the capability matrix.
 

@@ -184,15 +184,30 @@ pub fn analyze(builder: *contract.BatchBuilder, input: contract.FrontendInput, t
     var unsupported: Unsupported = .{};
     defer unsupported.seen.deinit(builder.gpa);
     var bindings = try UnitBindings.collect(builder.gpa, root, source);
-    defer bindings.names.deinit(builder.gpa);
+    defer bindings.deinit(builder.gpa);
     if (bindings.unsupported_context) {
         try builder.addDiagnostic(.analysis_failed, "the pinned Kotlin parser does not support context clauses");
         return;
     }
-    var declarations = root.namedChildren();
-    while (declarations.next()) |node| {
+    var type_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    defer type_counts.deinit(builder.gpa);
+    var types = root.namedChildren();
+    while (types.next()) |node| {
+        if (typeRole(node, source) == null) continue;
+        const name = identifierText(node.childByFieldName("name").?, source);
+        const entry = try type_counts.getOrPut(builder.gpa, name);
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        entry.value_ptr.* += 1;
+        if (entry.value_ptr.* == 2) try builder.addDiagnostic(.unsupported_construct, try builder.print(
+            "Kotlin type name collision in file scope: {s}",
+            .{name},
+        ));
+    }
+    types = root.namedChildren();
+    while (types.next()) |node| {
         const role = typeRole(node, source) orelse continue;
         const name = identifierText(node.childByFieldName("name").?, source);
+        if (type_counts.get(name).? != 1) continue;
         const index = try addDefinition(builder, node, name, role, null, null, package, source);
         if (child(node, "primary_constructor") != null) try unsupported.note(builder, "primary_constructor");
         if (child(node, "class_body")) |body| {
@@ -350,32 +365,38 @@ fn addVariableNames(names: *NameSet, gpa: Allocator, declaration: ts.Node, sourc
 }
 
 const UnitBindings = struct {
-    names: NameSet = .empty,
+    imports: NameSet = .empty,
+    declarations: NameSet = .empty,
     wildcard: bool = false,
     unsupported_context: bool = false,
 
+    fn deinit(self: *UnitBindings, gpa: Allocator) void {
+        self.imports.deinit(gpa);
+        self.declarations.deinit(gpa);
+    }
+
     fn collect(gpa: Allocator, root: ts.Node, source: []const u8) !UnitBindings {
         var result: UnitBindings = .{};
-        errdefer result.names.deinit(gpa);
+        errdefer result.deinit(gpa);
         var forms = root.namedChildren();
         while (forms.next()) |node| {
             if (kind(node, "import")) {
                 if (child(node, "*") != null) {
                     result.wildcard = true;
                 } else if (child(node, "identifier")) |alias| {
-                    try addNodeName(&result.names, gpa, alias, source);
+                    try addNodeName(&result.imports, gpa, alias, source);
                 } else if (child(node, "qualified_identifier")) |path| {
                     var last: ?ts.Node = null;
                     var parts = path.namedChildren();
                     while (parts.next()) |part| {
                         if (kind(part, "identifier")) last = part;
                     }
-                    try addNodeName(&result.names, gpa, last, source);
+                    try addNodeName(&result.imports, gpa, last, source);
                 }
             } else if (kind(node, "property_declaration")) {
-                try addVariableNames(&result.names, gpa, node, source);
+                try addVariableNames(&result.declarations, gpa, node, source);
             } else if (kind(node, "type_alias")) {
-                try addNodeName(&result.names, gpa, node.childByFieldName("type"), source);
+                try addNodeName(&result.declarations, gpa, node.childByFieldName("type"), source);
             } else if (kind(node, "call_expression")) {
                 // The grammar can misparse legacy `context(Receiver)` at file
                 // scope as a standalone expression. Kotlin permits no such
@@ -386,7 +407,7 @@ const UnitBindings = struct {
                     }
                 }
             } else {
-                try addNodeName(&result.names, gpa, node.childByFieldName("name"), source);
+                try addNodeName(&result.declarations, gpa, node.childByFieldName("name"), source);
             }
         }
         return result;
@@ -556,7 +577,8 @@ fn resolveCall(
     if (callee.shape == .bare) {
         if (locals.contains(callee.name)) return .{ .unresolved = "a local Kotlin binding competes for this name" };
         if (unit.wildcard) return .{ .unresolved = "a Kotlin wildcard import may introduce this name" };
-        if (unit.names.contains(callee.name)) return .{ .unresolved = "a Kotlin import or top-level declaration competes for this name" };
+        if (unit.imports.contains(callee.name)) return .{ .unresolved = "a Kotlin explicit or aliased import introduces this name" };
+        if (unit.declarations.contains(callee.name)) return .{ .unresolved = "a top-level Kotlin declaration competes for this name" };
     }
     const member = scope.members.get(callee.name) orelse return .{ .unresolved = "no Kotlin method of this name is established in the enclosing type" };
     if (member.count != 1) return .{ .unresolved = "the enclosing Kotlin type declares multiple functions with this name" };
@@ -759,9 +781,9 @@ test "Kotlin call evidence preserves reasons and designators for ineligible form
         .{ .run = "fun run() { try {} catch (m: E) { m() } }", .reason = "local Kotlin binding" },
         .{ .run = "fun run() = when (val m = fn) { else -> m() }", .reason = "local Kotlin binding" },
         .{ .preamble = "import a.b.*", .run = "fun run() = m()", .reason = "wildcard import" },
-        .{ .preamble = "import a.b.m", .run = "fun run() = m()", .reason = "import or top-level declaration" },
-        .{ .preamble = "import a.b.x as m", .run = "fun run() = m()", .reason = "import or top-level declaration" },
-        .{ .preamble = "val m = { 1 }", .run = "fun run() = m()", .reason = "import or top-level declaration" },
+        .{ .preamble = "import a.b.m", .run = "fun run() = m()", .reason = "explicit or aliased import" },
+        .{ .preamble = "import a.b.x as m", .run = "fun run() = m()", .reason = "explicit or aliased import" },
+        .{ .preamble = "val m = { 1 }", .run = "fun run() = m()", .reason = "top-level Kotlin declaration" },
         .{ .run = "fun run() = this@T.m()", .reason = "labeled this" },
         .{ .run = "fun run(a: Any?) = a?.m()", .reason = "unestablished receiver" },
         .{ .run = "fun run(a: Any) = a.m()", .reason = "unestablished receiver" },
@@ -841,4 +863,24 @@ test "the pinned Kotlin parser fails closed on modern and legacy context declara
         try testing.expectEqual(@as(usize, 1), diagnosticCount(batch, .analysis_failed, ""));
         try testing.expectEqual(@as(usize, 0), batch.relationships.items.len);
     }
+}
+
+test "Kotlin withholds colliding type identities and their method scopes" {
+    var batch = try testBatch(
+        \\class T {
+        \\    fun m() = 1
+        \\    fun run() = m()
+        \\}
+        \\class `T` {
+        \\    fun m() = 2
+        \\    fun run() = this.m()
+        \\}
+        \\fun remaining() = 3
+        \\
+    );
+    defer batch.deinit();
+    try testing.expectEqual(@as(usize, 1), batch.entities.items.len);
+    try testing.expectEqualStrings("remaining", batch.entities.items[0].identity.name.?);
+    try testing.expectEqual(@as(usize, 1), batch.relationships.items.len);
+    try testing.expectEqual(@as(usize, 1), diagnosticCount(batch, .unsupported_construct, "type name collision"));
 }

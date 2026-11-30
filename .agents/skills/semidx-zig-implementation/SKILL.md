@@ -28,9 +28,9 @@ not assume APIs from earlier or later Zig releases remain valid.
   tree-sitter headers, grammar sources, frontend-specific syntax, or C ABI.
 - `src/frontend/tree_sitter.zig` is the only layer that talks to tree-sitter
   through the C ABI.
-- `src/frontends/{java,clojure,zig,python,elixir}.zig` translate language parse
-  evidence into shared-core assertions and language-extension payloads; they do
-  not define the shared core.
+- Language frontends under `src/frontends/` translate parse evidence
+  into assertions and language-extension payloads using the shared-core
+  frontend contract.
 - `src/root.zig` assembles indexing behavior. `src/main.zig` is a
   developer-only inspection command; its printed output is not a public
   contract.
@@ -58,8 +58,8 @@ not assume APIs from earlier or later Zig releases remain valid.
   `SPEC.md`.
 - Keep language-specific constructs and meanings in `ExtensionPayload` unless
   shared-core admission has been completed.
-- Treat Java, Clojure, Zig, Python, and Elixir fixture coverage as current
-  evidence for the slice, not as a supported-language roster.
+- Use the [preview capability matrix](../../../docs/spec/capability_matrix.md)
+  for the scope of each frontend's fixture coverage.
 - Keep source-derived outbound behavior local by default; no Zig build, index,
   or verification step should require network access.
 
