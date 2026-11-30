@@ -285,6 +285,10 @@ repo-local skill instead of growing this policy section.
 - To find the active plan and its log, run `scripts/check-plan-status.sh`
   instead of reading every plan's frontmatter. It lists unfinished plans, their
   logs, and any status drift in the working copy.
+- To see all open documentation at once, run `scripts/docs-active.sh`. It reads
+  frontmatter only and lists proposed ADRs, unfinished plans, open follow-ups,
+  open ideas, and numbered documents that carry no status. It is an overview,
+  not a register, and nothing gates on it.
 - If a plan is split into stages, update the log as each stage completes, and
   keep the update in the same commit as the stage implementation when practical.
 - Record stage status, a meaningful summary of what changed, changed files or
