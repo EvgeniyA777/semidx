@@ -5,6 +5,12 @@ lifecycle: "concept"
 status: "proposed"
 agent_action: "use_as_input_for_future_plan_only"
 updated: "2026-11-29"
+summary: "Candidate physical-representation work: parallel frontend analysis with serial integration, incremental snapshot publication, compact assertions using string-pool ids, cheaper working-copy sync, and keyed unit lookup by path."
+origin: "review"
+claims: "none"
+related: ["src/core/graph.zig", "src/core/model.zig", "src/core/relationship_index.zig", "docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md", "docs/plans/016_trustworthy_working_copy_sync.md", "docs/design/001_project_roadmap.md"]
+conflicts: "Candidate 4's metadata prefilter would weaken the content-identity sync preflight that ADR 014 and Plan 016 require, so it needs its own decision."
+promote_when: "Measurement on an external repository such as apache/dubbo splits cold indexing into scan, parse, integrate, and publish, and times sync per read and publish after a one-file edit, naming which candidate dominates."
 ---
 
 # 005: Physical Performance Headroom

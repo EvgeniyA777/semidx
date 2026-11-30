@@ -3,8 +3,15 @@ title: "WASM-Based Modular Language Frontends"
 doc_type: "idea"
 lifecycle: "concept"
 status: "proposed"
-agent_action: "reference_for_context"
-updated: "2026-09-19"
+agent_action: "use_as_input_for_future_plan_only"
+updated: "2026-11-29"
+summary: "Ship each tree-sitter grammar and its frontend as a sandboxed WebAssembly module loaded at run time, to shrink the core binary, isolate parser crashes, and avoid a per-platform distribution matrix."
+origin: "unknown"
+claims: "unchecked"
+claims_as_of: "2026-09-19"
+related: ["docs/adr/002_local_tree_sitter_parser_dependency.md", "docs/followups/004_release_discipline_for_mcp_preview.md", "src/frontend/tree_sitter.zig"]
+conflicts: "It replaces ADR 002 (tree-sitter C sources compiled and linked statically), and fetching language packs on demand contradicts ADR 002 and RULES.md, under which no build or index step uses the network."
+promote_when: "Measured binary size, parser-crash incidents, or a distribution need shows the static build failing users, and an ADR superseding ADR 002 keeps every build and index step offline."
 ---
 
 # 002: WASM-Based Modular Language Frontends

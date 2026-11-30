@@ -4,7 +4,14 @@ doc_type: "idea"
 lifecycle: "concept"
 status: "draft"
 agent_action: "use_as_input_for_future_plan_only"
-updated: "2026-09-29"
+updated: "2026-11-29"
+summary: "Let a decision model choose among graph candidates for unresolved claims; this record keeps only what the constitution admits (consumer-side ranking, an explicit UNKNOWN, calibration) and the graph-only measurement that must come first."
+origin: "conversation"
+claims: "partly_checked"
+claims_as_of: "2026-09-29"
+related: ["docs/adr/013_optional_jev_ranking_projection.md", "docs/plans/015_optional_jev_ranking_projection.md", "docs/plans/017_adoption_baseline_and_priority_selection.md", "docs/ideas/004_jev_project_watch.md", "docs/followups/020_java_external_supertype_leaves_the_chain_open.md"]
+conflicts: "As proposed, accepting a model-selected edge as a relationship contradicts constitution sections 1 and 3, which no ADR can admit; only consumer-side ranking under ADR 013 and Plan 015 is compatible."
+promote_when: "The graph-only measurement on apache/dubbo df9c5e1 shows that graph-producible candidate sets contain the true target for a useful fraction of unresolved calls, followed by an ADR answering constitution section 11 and a plan."
 ---
 
 # 003: Graph Decision Model

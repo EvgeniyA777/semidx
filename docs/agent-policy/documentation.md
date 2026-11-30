@@ -175,8 +175,8 @@ body_language: "ru"
 | `status` | always | `source_intake` for material committed as received (a transcript, raw notes) and not yet distilled; `draft` while it is being written up; `proposed` once distilled; `historical` once promoted or dropped. |
 | `agent_action` | always | `use_as_input_for_future_plan_only` while open; `historical_reference_only` once `historical`. |
 | `summary` | always | One sentence, readable on its own. |
-| `origin` | always | `conversation`, `operator_note`, `review`, or `external_reading`. |
-| `claims` | always | Whether the idea's external facts (releases, sizes, licenses, APIs, prices) were checked against their sources: `none` when it makes no such claim, `unchecked`, or `checked`. |
+| `origin` | always | `conversation`, `operator_note`, `review`, `external_reading`, or `unknown` when neither the file nor its history says. |
+| `claims` | always | Whether the idea's external facts (releases, sizes, licenses, APIs, prices) were checked against their sources: `none` when it makes no such claim, `unchecked`, `partly_checked` when the body names which were checked, or `checked`. |
 | `claims_as_of` | when `claims` is not `none` | The date those facts describe. External facts age; an agent must not reuse them without checking again. |
 | `related` | always | Repository paths the idea bears on, as an inline list; `[]` when none. |
 | `conflicts` | when one exists | A current decision the idea contradicts. It records the contradiction; it does not resolve it, and it does not make the idea actionable. |

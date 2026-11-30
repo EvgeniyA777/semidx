@@ -1,10 +1,15 @@
 ---
 title: "Document and config graph frontend"
 doc_type: "idea"
-lifecycle: "active"
+lifecycle: "concept"
 status: "proposed"
 agent_action: "use_as_input_for_future_plan_only"
-updated: "2026-09-18"
+updated: "2026-11-29"
+summary: "Index Markdown, YAML, and JSON as exact document and config structure (sections, anchors, frontmatter fields, links, object paths, lifecycle relationships), never as retrieval chunks, so project documents become queryable through the graph."
+origin: "unknown"
+claims: "none"
+related: ["docs/agent-policy/documentation.md", "scripts/docs-active.sh", "scripts/check-register-status.sh", "CORE.md"]
+promote_when: "A concrete documentation workflow, such as finding every current document an ADR change obliges a reviewer to revisit, is measured and the extracted structure answers it better than scripts/docs-active.sh and rg do today."
 ---
 
 # Document And Config Graph Frontend
