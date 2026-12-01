@@ -6537,6 +6537,158 @@ test "elixir Upkeep reader hints bound reanalyses on edits, late providers, dupl
     }
 }
 
+test "elixir Upkeep maintains cross-unit ExUnit test callers and open-import providers across edits" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/helpers.ex",
+        \\defmodule App.Helpers do
+        \\  def format(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("lib/service.ex",
+        \\defmodule App.Service do
+        \\  import App.Helpers
+        \\
+        \\  def local_only(x), do: x
+        \\  defp step(x), do: x
+        \\
+        \\  def run(x) do
+        \\    y = x |> format() |> step()
+        \\    local_only(y)
+        \\  end
+        \\end
+        \\
+    );
+    try tree.write("lib/future_importer.ex",
+        \\defmodule App.FutureImporter do
+        \\  import App.FutureHelpers
+        \\  def go(x), do: wanted(x)
+        \\end
+        \\
+    );
+    try tree.write("test/service_test.exs",
+        \\defmodule App.ServiceTest do
+        \\  use ExUnit.Case, async: true
+        \\  alias App.Service
+        \\
+        \\  describe "run/1" do
+        \\    test "formats via open import" do
+        \\      assert Service.run(1) == 1
+        \\    end
+        \\  end
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const fmt = snap.findDefinition("lib/helpers.ex", "format").?;
+        const run = snap.findDefinition("lib/service.ex", "run").?;
+        const step = snap.findDefinition("lib/service.ex", "step").?;
+        const local_only = snap.findDefinition("lib/service.ex", "local_only").?;
+        const ex_test = snap.findDefinition("test/service_test.exs", "test run/1 formats via open import").?;
+
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = ex_test.id,
+            .target = run.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = fmt.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = step.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = local_only.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 1. Adding `lib/future_helpers.ex` wakes `lib/future_importer.ex` (without
+    // touching `lib/service.ex` or `test/service_test.exs`) and upgrades `wanted(x)`.
+    try tree.write("lib/future_helpers.ex",
+        \\defmodule App.FutureHelpers do
+        \\  def wanted(x), do: x + 1
+        \\end
+        \\
+    );
+    const future_added = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), future_added.added);
+    try testing.expectEqual(@as(usize, 1), future_added.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const go = snap.findDefinition("lib/future_importer.ex", "go").?;
+        const wanted = snap.findDefinition("lib/future_helpers.ex", "wanted").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = go.id,
+            .target = wanted.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 2. Adding `def local_only(x)` to `App.Helpers` introduces a local-vs-import
+    // compile conflict in `App.Service.run/1`, downgrading `local_only(y)` to unresolved!
+    try tree.write("lib/helpers.ex",
+        \\defmodule App.Helpers do
+        \\  def format(x), do: x
+        \\  def local_only(x), do: x
+        \\end
+        \\
+    );
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const run = snap.findDefinition("lib/service.ex", "run").?;
+        const local_only = snap.findDefinition("lib/service.ex", "local_only").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = local_only.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 3. Adding an untrusted `use UnknownMacro` to `App.Helpers` opens its exports,
+    // downgrading open-import `format` and `|>` pipe calls in `App.Service.run/1`!
+    try tree.write("lib/helpers.ex",
+        \\defmodule App.Helpers do
+        \\  def format(x), do: x
+        \\  use UnknownMacro
+        \\end
+        \\
+    );
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const run = snap.findDefinition("lib/service.ex", "run").?;
+        const step = snap.findDefinition("lib/service.ex", "step").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = step.id,
+            .resolution = .fact,
+        }));
+    }
+}
+
 test "Swift SwiftPM-shaped indexing records closed-type facts and never resolves calls across files" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();

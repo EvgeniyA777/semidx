@@ -23,7 +23,7 @@ const contract = core.contract;
 
 pub const grammar: ts.Grammar = .elixir;
 
-pub const version = std.fmt.comptimePrint("plan-022.0+ts-abi{d}", .{ts.runtime_abi_version});
+pub const version = std.fmt.comptimePrint("plan-023.0+ts-abi{d}", .{ts.runtime_abi_version});
 
 pub const exports_label_key = "elixir.exports";
 pub const ambiguous_arities_key = "elixir.ambiguous_arities";
@@ -33,20 +33,20 @@ pub const split_key = "elixir.split";
 pub const capabilities: contract.Capabilities = .{
     .language = .elixir,
     .producer = .{ .name = "frontend.elixir", .version = version },
-    .entity_roles = &.{ "defmodule", "function", "macro" },
+    .entity_roles = &.{ "defmodule", "function", "macro", "test", "callback" },
     .relationship_kinds = &.{ .defines, .calls },
     .coverage_note = "`defmodule` calls with an alias head at top level or " ++
         "directly inside another covered module, consecutive clause runs of " ++
         "`def`, `defp`, `defmacro`, and `defmacrop` with identifier heads, " ++
-        "and `defdelegate` definitions directly inside a covered module; " ++
-        "calls in established code positions of covered clauses (including " ++
-        "modules with allowlisted OTP/`ExUnit.Case` `use` directives and " ++
-        "modules containing isolated `if`/`unless`/`for` clause regions), " ++
-        "resolving local calls, explicit `import ..., only:` calls, " ++
+        "`defdelegate` definitions, and `ExUnit.Case` `test`, `setup`, and " ++
+        "`setup_all` definitions; calls in established code positions of " ++
+        "covered clauses, tests, and callbacks (including `ExUnit.Assertions` " ++
+        "expression arguments and isolated `if`/`unless`/`for` clause regions), " ++
+        "resolving local calls, closed open/filtered/`only:` `import` calls, " ++
         "`defdelegate` targets, and alias/`__MODULE__` remote calls within " ++
-        "the unit and across visible `.ex` units; unmatched, ambiguous, " ++
-        "out-of-scope, dynamic, anonymous, and `super` calls stay unresolved, " ++
-        "and every other form is unsupported",
+        "the unit and across visible `.ex` units; unmatched, conflicting, " ++
+        "ambiguous, out-of-scope, dynamic, anonymous, and `super` calls stay " ++
+        "unresolved, and every other form is unsupported",
 };
 
 pub const AritySpan = struct {
@@ -71,6 +71,8 @@ pub const ExternalCallable = struct {
 
 pub const ExternalModule = union(enum) {
     unique: struct {
+        entity: model.EntityId,
+        role: []const u8,
         unit: model.SourceUnitId,
         exports_closed: bool,
         ambiguous_arities: []const AritySpan,
@@ -319,6 +321,84 @@ const kernel_code_macros = [_]NameArity{
     .{ .name = "||", .arity = 2 },
 };
 
+/// Remaining `Kernel.__info__(:macros)` entries in Elixir 1.19.5 (OTP 28)
+/// outside `kernel_code_macros` (`19 + 57 = 76` macros total). Used so any
+/// imported callable colliding with an auto-imported `Kernel` export fails
+/// closed as ambiguous (`ADR 020 §2`).
+const kernel_other_macros = [_]NameArity{
+    .{ .name = "..", .arity = 0 },
+    .{ .name = "..//", .arity = 3 },
+    .{ .name = "@", .arity = 1 },
+    .{ .name = "alias!", .arity = 1 },
+    .{ .name = "binding", .arity = 0 },
+    .{ .name = "binding", .arity = 1 },
+    .{ .name = "dbg", .arity = 0 },
+    .{ .name = "dbg", .arity = 1 },
+    .{ .name = "dbg", .arity = 2 },
+    .{ .name = "def", .arity = 1 },
+    .{ .name = "def", .arity = 2 },
+    .{ .name = "defdelegate", .arity = 2 },
+    .{ .name = "defexception", .arity = 1 },
+    .{ .name = "defguard", .arity = 1 },
+    .{ .name = "defguardp", .arity = 1 },
+    .{ .name = "defimpl", .arity = 2 },
+    .{ .name = "defimpl", .arity = 3 },
+    .{ .name = "defmacro", .arity = 1 },
+    .{ .name = "defmacro", .arity = 2 },
+    .{ .name = "defmacrop", .arity = 1 },
+    .{ .name = "defmacrop", .arity = 2 },
+    .{ .name = "defmodule", .arity = 2 },
+    .{ .name = "defoverridable", .arity = 1 },
+    .{ .name = "defp", .arity = 1 },
+    .{ .name = "defp", .arity = 2 },
+    .{ .name = "defprotocol", .arity = 2 },
+    .{ .name = "defstruct", .arity = 1 },
+    .{ .name = "destructure", .arity = 2 },
+    .{ .name = "get_and_update_in", .arity = 2 },
+    .{ .name = "get_in", .arity = 1 },
+    .{ .name = "is_exception", .arity = 1 },
+    .{ .name = "is_exception", .arity = 2 },
+    .{ .name = "is_nil", .arity = 1 },
+    .{ .name = "is_non_struct_map", .arity = 1 },
+    .{ .name = "is_struct", .arity = 1 },
+    .{ .name = "is_struct", .arity = 2 },
+    .{ .name = "match?", .arity = 2 },
+    .{ .name = "pop_in", .arity = 1 },
+    .{ .name = "put_in", .arity = 2 },
+    .{ .name = "sigil_C", .arity = 2 },
+    .{ .name = "sigil_D", .arity = 2 },
+    .{ .name = "sigil_N", .arity = 2 },
+    .{ .name = "sigil_R", .arity = 2 },
+    .{ .name = "sigil_S", .arity = 2 },
+    .{ .name = "sigil_T", .arity = 2 },
+    .{ .name = "sigil_U", .arity = 2 },
+    .{ .name = "sigil_W", .arity = 2 },
+    .{ .name = "sigil_c", .arity = 2 },
+    .{ .name = "sigil_r", .arity = 2 },
+    .{ .name = "sigil_s", .arity = 2 },
+    .{ .name = "sigil_w", .arity = 2 },
+    .{ .name = "to_char_list", .arity = 1 },
+    .{ .name = "update_in", .arity = 2 },
+    .{ .name = "use", .arity = 1 },
+    .{ .name = "use", .arity = 2 },
+    .{ .name = "var!", .arity = 1 },
+    .{ .name = "var!", .arity = 2 },
+};
+
+const StdlibCalleeKind = enum {
+    regular_fn,
+    single_expr_macro,
+    receive_pattern_macro,
+    non_expr_macro,
+};
+
+const StdlibExport = struct {
+    name: []const u8,
+    arity: u32,
+    is_function: bool,
+    kind: StdlibCalleeKind,
+};
+
 const supervisor_spec_imports = [_]NameArity{
     .{ .name = "supervise", .arity = 2 },
     .{ .name = "supervisor", .arity = 2 },
@@ -326,6 +406,139 @@ const supervisor_spec_imports = [_]NameArity{
     .{ .name = "worker", .arity = 2 },
     .{ .name = "worker", .arity = 3 },
 };
+
+const supervisor_spec_exports = [_]StdlibExport{
+    .{ .name = "supervise", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "supervisor", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "supervisor", .arity = 3, .is_function = true, .kind = .regular_fn },
+    .{ .name = "worker", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "worker", .arity = 3, .is_function = true, .kind = .regular_fn },
+};
+
+/// `ExUnit.Assertions` exports in Elixir 1.19.5 (OTP 28).
+const ex_unit_assertions_exports = [_]StdlibExport{
+    .{ .name = "__equal__?", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__expand_pattern__", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__match__", .arity = 5, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__pins__", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__timeout__", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__timeout__", .arity = 5, .is_function = true, .kind = .regular_fn },
+    .{ .name = "assert", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "assert_in_delta", .arity = 3, .is_function = true, .kind = .regular_fn },
+    .{ .name = "assert_in_delta", .arity = 4, .is_function = true, .kind = .regular_fn },
+    .{ .name = "assert_raise", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "assert_raise", .arity = 3, .is_function = true, .kind = .regular_fn },
+    .{ .name = "flunk", .arity = 0, .is_function = true, .kind = .regular_fn },
+    .{ .name = "flunk", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "refute", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "refute_in_delta", .arity = 3, .is_function = true, .kind = .regular_fn },
+    .{ .name = "refute_in_delta", .arity = 4, .is_function = true, .kind = .regular_fn },
+    .{ .name = "assert", .arity = 1, .is_function = false, .kind = .single_expr_macro },
+    .{ .name = "assert_receive", .arity = 1, .is_function = false, .kind = .receive_pattern_macro },
+    .{ .name = "assert_receive", .arity = 2, .is_function = false, .kind = .receive_pattern_macro },
+    .{ .name = "assert_receive", .arity = 3, .is_function = false, .kind = .receive_pattern_macro },
+    .{ .name = "assert_received", .arity = 1, .is_function = false, .kind = .receive_pattern_macro },
+    .{ .name = "assert_received", .arity = 2, .is_function = false, .kind = .receive_pattern_macro },
+    .{ .name = "catch_error", .arity = 1, .is_function = false, .kind = .single_expr_macro },
+    .{ .name = "catch_exit", .arity = 1, .is_function = false, .kind = .single_expr_macro },
+    .{ .name = "catch_throw", .arity = 1, .is_function = false, .kind = .single_expr_macro },
+    .{ .name = "refute", .arity = 1, .is_function = false, .kind = .single_expr_macro },
+    .{ .name = "refute_receive", .arity = 1, .is_function = false, .kind = .receive_pattern_macro },
+    .{ .name = "refute_receive", .arity = 2, .is_function = false, .kind = .receive_pattern_macro },
+    .{ .name = "refute_receive", .arity = 3, .is_function = false, .kind = .receive_pattern_macro },
+    .{ .name = "refute_received", .arity = 1, .is_function = false, .kind = .receive_pattern_macro },
+    .{ .name = "refute_received", .arity = 2, .is_function = false, .kind = .receive_pattern_macro },
+};
+
+/// `ExUnit.Callbacks` exports in Elixir 1.19.5 (OTP 28).
+const ex_unit_callbacks_exports = [_]StdlibExport{
+    .{ .name = "__callback__", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__callbacks__", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__describe__", .arity = 3, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__describe__", .arity = 4, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__merge__", .arity = 4, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__noop__", .arity = 0, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__register__", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__setup__", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__setup__", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__setup_all__", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__setup_all__", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "on_exit", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "on_exit", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "start_link_supervised!", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "start_link_supervised!", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "start_supervised", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "start_supervised", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "start_supervised!", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "start_supervised!", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "stop_supervised", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "stop_supervised!", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__before_compile__", .arity = 1, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "setup", .arity = 1, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "setup", .arity = 2, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "setup_all", .arity = 1, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "setup_all", .arity = 2, .is_function = false, .kind = .non_expr_macro },
+};
+
+/// `ExUnit.Case` exports and `use ExUnit.Case` explicit `only:` list in Elixir 1.19.5.
+const ex_unit_case_use_only = [_]NameArity{
+    .{ .name = "describe", .arity = 2 },
+    .{ .name = "test", .arity = 1 },
+    .{ .name = "test", .arity = 2 },
+    .{ .name = "test", .arity = 3 },
+};
+
+const ex_unit_case_exports = [_]StdlibExport{
+    .{ .name = "__after_compile__", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__keys__", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__register__", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "get_last_registered_test", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "register_attribute", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "register_attribute", .arity = 3, .is_function = true, .kind = .regular_fn },
+    .{ .name = "register_describe_attribute", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "register_describe_attribute", .arity = 3, .is_function = true, .kind = .regular_fn },
+    .{ .name = "register_module_attribute", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "register_module_attribute", .arity = 3, .is_function = true, .kind = .regular_fn },
+    .{ .name = "register_test", .arity = 4, .is_function = true, .kind = .regular_fn },
+    .{ .name = "register_test", .arity = 6, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__before_compile__", .arity = 1, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "__using__", .arity = 1, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "describe", .arity = 2, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "test", .arity = 1, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "test", .arity = 2, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "test", .arity = 3, .is_function = false, .kind = .non_expr_macro },
+};
+
+/// `ExUnit.DocTest` exports in Elixir 1.19.5 (OTP 28).
+const ex_unit_doctest_exports = [_]StdlibExport{
+    .{ .name = "__doctest_file__", .arity = 3, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__doctests__", .arity = 2, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__error__", .arity = 7, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__file__", .arity = 1, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__inspect__", .arity = 9, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__test__", .arity = 8, .is_function = true, .kind = .regular_fn },
+    .{ .name = "__assert__", .arity = 1, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "doctest", .arity = 1, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "doctest", .arity = 2, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "doctest_file", .arity = 1, .is_function = false, .kind = .non_expr_macro },
+    .{ .name = "doctest_file", .arity = 2, .is_function = false, .kind = .non_expr_macro },
+};
+
+fn lookupStdlibExports(canonical_module: []const u8, allow_supervisor_spec: bool) ?[]const StdlibExport {
+    if (std.mem.eql(u8, canonical_module, "ExUnit.Assertions")) return &ex_unit_assertions_exports;
+    if (std.mem.eql(u8, canonical_module, "ExUnit.Callbacks")) return &ex_unit_callbacks_exports;
+    if (std.mem.eql(u8, canonical_module, "ExUnit.Case")) return &ex_unit_case_exports;
+    if (std.mem.eql(u8, canonical_module, "ExUnit.DocTest")) return &ex_unit_doctest_exports;
+    if (allow_supervisor_spec and std.mem.eql(u8, canonical_module, "Supervisor.Spec")) return &supervisor_spec_exports;
+    return null;
+}
+
+fn findStdlibExport(exports: []const StdlibExport, name: []const u8, arity: u32) ?StdlibExport {
+    for (exports) |entry| {
+        if (entry.arity == arity and std.mem.eql(u8, entry.name, name)) return entry;
+    }
+    return null;
+}
 
 const genserver_callbacks = [_]NameArity{
     .{ .name = "init", .arity = 1 },
@@ -424,6 +637,14 @@ fn isKernelRule4Target(name: []const u8, arity: u32) bool {
     return false;
 }
 
+fn isAnyKernelExport(name: []const u8, arity: u32) bool {
+    if (isKernelRule4Target(name, arity)) return true;
+    for (kernel_other_macros) |entry| {
+        if (entry.arity == arity and std.mem.eql(u8, entry.name, name)) return true;
+    }
+    return false;
+}
+
 fn isKnownModuleLevelForm(name: []const u8) bool {
     return std.mem.eql(u8, name, "defmodule") or
         std.mem.eql(u8, name, "def") or
@@ -448,15 +669,56 @@ const AliasBinding = struct {
     target: ?[]const u8,
 };
 
+const ImportMode = enum {
+    only_list,
+    all,
+    only_functions,
+    only_macros,
+    only_sigils,
+};
+
 const ModuleImport = struct {
     /// `null` means an `import <unreadable>, only: [...]` directive: blocks
     /// Rule 4 and prevents resolving those `(name, arity)` pairs to another
     /// module.
     module: ?[]const u8,
-    items: []const NameArity,
-    /// True when added by `use Supervisor` (`Supervisor.Spec`), which is a
-    /// standard-library helper import rather than an indexed repository target.
-    stdlib_only: bool = false,
+    mode: ImportMode,
+    /// Included `(name, arity)` pairs for `only_list`, or `except:` pairs for
+    /// `all` / `only_functions` / `only_macros` / `only_sigils`.
+    items: []const NameArity = &.{},
+    /// True when added by `use Supervisor` (`Supervisor.Spec`).
+    allow_supervisor_spec: bool = false,
+
+    fn isOpenOrFiltered(self: ModuleImport) bool {
+        return self.mode != .only_list;
+    }
+
+    fn allowsSyntactically(self: ModuleImport, name: []const u8, arity: u32) bool {
+        switch (self.mode) {
+            .only_list => {
+                for (self.items) |it| {
+                    if (it.arity == arity and std.mem.eql(u8, it.name, name)) return true;
+                }
+                return false;
+            },
+            .all, .only_functions, .only_macros, .only_sigils => {
+                if (name.len == 0 or name[0] == '_') return false;
+                if (self.mode == .only_sigils and !std.mem.startsWith(u8, name, "sigil_")) return false;
+                for (self.items) |ex| {
+                    if (ex.arity == arity and std.mem.eql(u8, ex.name, name)) return false;
+                }
+                return true;
+            },
+        }
+    }
+
+    fn matchesCallableKind(self: ModuleImport, is_function: bool) bool {
+        return switch (self.mode) {
+            .only_list, .all, .only_sigils => true,
+            .only_functions => is_function,
+            .only_macros => !is_function,
+        };
+    }
 };
 
 /// Immutable snapshot-friendly lexical scope carried in source order through top
@@ -470,8 +732,8 @@ const LexScope = struct {
     required_modules: []const []const u8 = &.{},
     required_atoms: []const []const u8 = &.{},
     unknown_required_module: bool = false,
-    open_import: bool = false,
-    only_imports: []const ModuleImport = &.{},
+    unknown_import_source: bool = false,
+    imports: []const ModuleImport = &.{},
     in_clause_imported: []const NameArity = &.{},
     in_clause_has_import: bool = false,
     clause_disables_rules_4_5: bool = false,
@@ -482,7 +744,8 @@ const LexScope = struct {
         if (self.first_directive_expansion_byte) |min_byte| {
             if (start_byte > min_byte) {
                 var tainted = self;
-                tainted.open_import = true;
+                tainted.clause_disables_rules_4_5 = true;
+                tainted.unknown_import_source = true;
                 tainted.unknown_alias_binding = true;
                 tainted.unknown_required_module = true;
                 return tainted;
@@ -491,21 +754,33 @@ const LexScope = struct {
         return self;
     }
 
-    fn allowsRule4(self: LexScope, name: []const u8, arity: u32) bool {
-        if (self.open_import or self.in_clause_has_import or self.clause_disables_rules_4_5) return false;
+    /// Superset-safe Rule 4 check used during `referencedPairs` before
+    /// cross-unit `Context` exists: blocks only on unreadable import sources or
+    /// explicit `only: [name: arity]` overrides.
+    fn allowsRule4ForPairScan(self: LexScope, name: []const u8, arity: u32) bool {
+        if (self.unknown_import_source or self.in_clause_has_import or self.clause_disables_rules_4_5) return false;
         if (std.mem.eql(u8, name, "not in") and arity == 2) {
-            return self.allowsRule4("in", 2) and self.allowsRule4("not", 1);
+            return self.allowsRule4ForPairScan("in", 2) and self.allowsRule4ForPairScan("not", 1);
         }
         if (!isKernelRule4Target(name, arity)) return false;
-        for (self.only_imports) |imp| {
-            for (imp.items) |blocked| {
-                if (blocked.arity == arity and std.mem.eql(u8, blocked.name, name)) return false;
-            }
+        for (self.imports) |imp| {
+            if (imp.mode == .only_list and imp.allowsSyntactically(name, arity)) return false;
         }
         for (self.in_clause_imported) |blocked| {
             if (blocked.arity == arity and std.mem.eql(u8, blocked.name, name)) return false;
         }
         return true;
+    }
+
+    fn hasActiveExUnitImport(self: LexScope, mod_name: []const u8, name: []const u8, arity: u32) bool {
+        if (!self.ex_unit_case or self.unknown_import_source) return false;
+        for (self.imports) |imp| {
+            const m = imp.module orelse continue;
+            if (!std.mem.eql(u8, m, mod_name)) continue;
+            if (!imp.allowsSyntactically(name, arity)) return false;
+            return imp.matchesCallableKind(false);
+        }
+        return false;
     }
 
     fn isModuleRequired(self: LexScope, canonical_module: []const u8) bool {
@@ -596,58 +871,6 @@ const LexScope = struct {
         }
         return true;
     }
-
-    /// Resolve a unique canonical module for an unqualified `import ..., only:`
-    /// call of `(name, arity)`, or `null` if open imports, in-clause imports,
-    /// stdlib-only imports, or multiple modules apply.
-    fn uniqueOnlyImportModule(self: LexScope, name: []const u8, arity: u32) union(enum) {
-        none,
-        unique: []const u8,
-        ambiguous_or_open,
-    } {
-        var matched: ?[]const u8 = null;
-        var matches: usize = 0;
-        var unknown_matched = false;
-        var stdlib_matched = false;
-
-        for (self.only_imports) |imp| {
-            var has_item = false;
-            for (imp.items) |item| {
-                if (item.arity == arity and std.mem.eql(u8, item.name, name)) {
-                    has_item = true;
-                    break;
-                }
-            }
-            if (!has_item) continue;
-            if (imp.stdlib_only) {
-                stdlib_matched = true;
-                continue;
-            }
-            if (imp.module) |mod_name| {
-                if (matched) |prev| {
-                    if (!std.mem.eql(u8, prev, mod_name)) matches += 1;
-                } else {
-                    matched = mod_name;
-                    matches = 1;
-                }
-            } else {
-                unknown_matched = true;
-            }
-        }
-
-        for (self.in_clause_imported) |item| {
-            if (item.arity == arity and std.mem.eql(u8, item.name, name)) {
-                unknown_matched = true;
-                break;
-            }
-        }
-
-        if (matches == 0 and !unknown_matched and !stdlib_matched) return .none;
-        if (self.open_import or self.in_clause_has_import or unknown_matched or stdlib_matched or matches != 1) {
-            return .ambiguous_or_open;
-        }
-        return .{ .unique = matched.? };
-    }
 };
 
 fn putAliasBinding(arena: Allocator, current: []const AliasBinding, short: []const u8, target: ?[]const u8) Allocator.Error![]const AliasBinding {
@@ -674,14 +897,31 @@ fn appendUniqueString(arena: Allocator, current: []const []const u8, item: []con
     return next;
 }
 
-fn replaceModuleImport(
+fn clearModuleImport(
     arena: Allocator,
     current: []const ModuleImport,
-    module_name: ?[]const u8,
-    items: ?[]const NameArity,
-    stdlib_only: bool,
+    module_name: []const u8,
 ) Allocator.Error![]const ModuleImport {
-    if (module_name) |mod_name| {
+    var kept: std.ArrayList(ModuleImport) = .empty;
+    for (current) |entry| {
+        if (entry.module) |em| {
+            if (std.mem.eql(u8, em, module_name)) continue;
+        }
+        try kept.append(arena, entry);
+    }
+    return kept.items;
+}
+
+fn upsertModuleImport(
+    arena: Allocator,
+    current: []const ModuleImport,
+    new_imp: ModuleImport,
+) Allocator.Error![]const ModuleImport {
+    if (new_imp.mode == .only_list and new_imp.items.len == 0) {
+        if (new_imp.module) |m| return clearModuleImport(arena, current, m);
+        return current;
+    }
+    if (new_imp.module) |mod_name| {
         var kept: std.ArrayList(ModuleImport) = .empty;
         for (current) |entry| {
             if (entry.module) |em| {
@@ -689,22 +929,13 @@ fn replaceModuleImport(
             }
             try kept.append(arena, entry);
         }
-        if (items) |list| {
-            if (list.len > 0) {
-                try kept.append(arena, .{ .module = mod_name, .items = list, .stdlib_only = stdlib_only });
-            }
-        }
+        try kept.append(arena, new_imp);
         return kept.items;
     }
-    if (items) |list| {
-        if (list.len > 0) {
-            const next = try arena.alloc(ModuleImport, current.len + 1);
-            @memcpy(next[0..current.len], current);
-            next[current.len] = .{ .module = null, .items = list, .stdlib_only = false };
-            return next;
-        }
-    }
-    return current;
+    const next = try arena.alloc(ModuleImport, current.len + 1);
+    @memcpy(next[0..current.len], current);
+    next[current.len] = new_imp;
+    return next;
 }
 
 fn normalizeAliasText(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
@@ -787,6 +1018,41 @@ const ClauseRun = struct {
     split_or_conflict: bool = false,
 };
 
+const SetupCallbackItem = union(enum) {
+    local_atom: struct {
+        atom_node: ts.Node,
+        name: []const u8,
+    },
+    remote_tuple: struct {
+        tuple_node: ts.Node,
+        mod_node: ts.Node,
+        fun_name: []const u8,
+    },
+    dynamic: ts.Node,
+};
+
+const ExUnitBody = union(enum) {
+    none,
+    clause_body: struct {
+        guard: ?ts.Node = null,
+        body: ClauseBody,
+    },
+    callback_items: []const SetupCallbackItem,
+};
+
+const ExUnitDef = struct {
+    role: []const u8,
+    construct: []const u8,
+    is_public: bool,
+    name: []const u8,
+    signature: []const u8,
+    node: ts.Node,
+    body: ExUnitBody,
+    scope: LexScope,
+    entity_index: u32 = 0,
+    split_or_conflict: bool = false,
+};
+
 const NestedModulePending = struct {
     node: ts.Node,
     parsed: ParsedModule,
@@ -800,6 +1066,7 @@ const ModuleRecord = struct {
     module_index: u32,
     untrusted_form: ?[]const u8,
     runs: []ClauseRun,
+    ex_unit_defs: []ExUnitDef,
     withheld_arities: []const AritySpan,
     injected_callbacks: []const NameArity,
 
@@ -950,6 +1217,9 @@ pub fn analyze(
                 }
             }
         }
+        for (mod_rec.ex_unit_defs) |ex_def| {
+            try walkExUnitDef(&state, mod_rec, ex_def);
+        }
     }
 
     try state.uncovered.report(builder);
@@ -975,6 +1245,13 @@ pub fn referencedPairs(
     const arena = scratch.allocator();
 
     var pairs: std.ArrayList(ModulePair) = .empty;
+    errdefer {
+        for (pairs.items) |p| {
+            allocator.free(p.module);
+            allocator.free(p.callable);
+        }
+        pairs.deinit(allocator);
+    }
     var top_scope: LexScope = .{};
     var top_alias_tainted = false;
 
@@ -1010,7 +1287,7 @@ fn appendUniquePair(
     module_name: []const u8,
     callable_name: []const u8,
 ) Allocator.Error!void {
-    if (module_name.len == 0 or callable_name.len == 0) return;
+    if (module_name.len == 0) return;
     if (std.mem.eql(u8, module_name, "Kernel")) return;
     for (pairs.items) |existing| {
         if (std.mem.eql(u8, existing.module, module_name) and
@@ -1023,6 +1300,35 @@ fn appendUniquePair(
         .module = try out_alloc.dupe(u8, module_name),
         .callable = try out_alloc.dupe(u8, callable_name),
     });
+}
+
+fn appendScopeOpenImportModulePairs(
+    out_alloc: Allocator,
+    scope: LexScope,
+    pairs: *std.ArrayList(ModulePair),
+) Allocator.Error!void {
+    for (scope.imports) |imp| {
+        if (!imp.isOpenOrFiltered()) continue;
+        if (imp.module) |mod_name| {
+            try appendUniquePair(out_alloc, pairs, mod_name, "");
+        }
+    }
+}
+
+fn emitUnqualifiedImportPairs(
+    out_alloc: Allocator,
+    scope: LexScope,
+    name: []const u8,
+    arity: u32,
+    pairs: *std.ArrayList(ModulePair),
+) Allocator.Error!void {
+    if (name.len == 0) return;
+    for (scope.imports) |imp| {
+        const mod_name = imp.module orelse continue;
+        if (imp.allowsSyntactically(name, arity)) {
+            try appendUniquePair(out_alloc, pairs, mod_name, name);
+        }
+    }
 }
 
 fn collectModulePairs(
@@ -1040,6 +1346,7 @@ fn collectModulePairs(
     module_scope.untrusted_form = null;
 
     var runs: std.ArrayList(ClauseRun) = .empty;
+    var ex_unit_defs: std.ArrayList(ExUnitDef) = .empty;
     var active_run: ?usize = null;
     var withheld_arities: std.ArrayList(AritySpan) = .empty;
     var injected_callbacks: std.ArrayList(NameArity) = .empty;
@@ -1051,11 +1358,13 @@ fn collectModulePairs(
             var children = block.namedChildren();
             while (children.next()) |form| {
                 try collectModuleFormScratch(
+                    null,
                     arena,
                     source,
                     form,
                     established_name,
                     &runs,
+                    &ex_unit_defs,
                     &active_run,
                     &withheld_arities,
                     &injected_callbacks,
@@ -1071,11 +1380,13 @@ fn collectModulePairs(
                 var children = expr.namedChildren();
                 while (children.next()) |form| {
                     try collectModuleFormScratch(
+                        null,
                         arena,
                         source,
                         form,
                         established_name,
                         &runs,
+                        &ex_unit_defs,
                         &active_run,
                         &withheld_arities,
                         &injected_callbacks,
@@ -1087,11 +1398,13 @@ fn collectModulePairs(
                 }
             } else {
                 try collectModuleFormScratch(
+                    null,
                     arena,
                     source,
                     expr,
                     established_name,
                     &runs,
+                    &ex_unit_defs,
                     &active_run,
                     &withheld_arities,
                     &injected_callbacks,
@@ -1106,8 +1419,10 @@ fn collectModulePairs(
     if (module_scope.untrusted_form == null) module_scope.untrusted_form = inherited_scope.untrusted_form;
 
     if (module_scope.untrusted_form == null) {
+        try appendScopeOpenImportModulePairs(out_alloc, module_scope, pairs);
         for (runs.items) |run| {
             if (run.delegate) |del_info| {
+                try appendScopeOpenImportModulePairs(out_alloc, del_info.scope, pairs);
                 if (try del_info.scope.resolveModuleNode(arena, del_info.to_node, source)) |mod_name| {
                     try appendUniquePair(out_alloc, pairs, mod_name, del_info.target_name);
                 }
@@ -1124,6 +1439,7 @@ fn collectModulePairs(
             } else {
                 for (run.clauses.items) |clause| {
                     var clause_scope = clause.scope;
+                    try appendScopeOpenImportModulePairs(out_alloc, clause_scope, pairs);
                     if (clause.head_args) |args| {
                         var iter = args.namedChildren();
                         while (iter.next()) |param| {
@@ -1148,6 +1464,41 @@ fn collectModulePairs(
                         .keywords => |kw| try scanExprPairs(out_alloc, arena, kw, clause_scope, source, pairs),
                     }
                 }
+            }
+        }
+        for (ex_unit_defs.items) |ex_def| {
+            try appendScopeOpenImportModulePairs(out_alloc, ex_def.scope, pairs);
+            switch (ex_def.body) {
+                .none => {},
+                .clause_body => |cb| {
+                    var body_scope = ex_def.scope;
+                    if (cb.guard) |g| try scanInClauseDirectivesPassA(arena, g, source, &body_scope);
+                    switch (cb.body) {
+                        .none => {},
+                        .do_block => |b| try scanInClauseDirectivesPassA(arena, b, source, &body_scope),
+                        .keywords => |kw| try scanInClauseDirectivesPassA(arena, kw, source, &body_scope),
+                    }
+                    if (cb.guard) |g| try scanExprPairs(out_alloc, arena, g, body_scope, source, pairs);
+                    switch (cb.body) {
+                        .none => {},
+                        .do_block => |b| try scanExprPairs(out_alloc, arena, b, body_scope, source, pairs),
+                        .keywords => |kw| try scanExprPairs(out_alloc, arena, kw, body_scope, source, pairs),
+                    }
+                },
+                .callback_items => |items| {
+                    for (items) |item| {
+                        switch (item) {
+                            .local_atom => |la| try emitUnqualifiedImportPairs(out_alloc, ex_def.scope, la.name, 1, pairs),
+                            .remote_tuple => |rt| {
+                                if (try ex_def.scope.resolveModuleNode(arena, rt.mod_node, source)) |mod_name| {
+                                    try appendUniquePair(out_alloc, pairs, mod_name, rt.fun_name);
+                                }
+                                try scanExprPairs(out_alloc, arena, rt.mod_node, ex_def.scope, source, pairs);
+                            },
+                            .dynamic => |dyn| try scanExprPairs(out_alloc, arena, dyn, ex_def.scope, source, pairs),
+                        }
+                    }
+                },
             }
         }
     }
@@ -1182,10 +1533,7 @@ fn scanExprPairs(
         if (isComment(node)) continue;
         if (std.mem.eql(u8, kind, "identifier")) {
             if (item.piped_arg != null) {
-                switch (scope.uniqueOnlyImportModule(node.text(source), 1)) {
-                    .unique => |mod_name| try appendUniquePair(out_alloc, pairs, mod_name, node.text(source)),
-                    else => {},
-                }
+                try emitUnqualifiedImportPairs(out_alloc, scope, node.text(source), 1, pairs);
             }
             continue;
         }
@@ -1199,10 +1547,7 @@ fn scanExprPairs(
                     if (findChildOfKind(node, "arguments")) |args| arity += countNonCommentChildren(args);
                     if (findChildOfKind(node, "do_block") != null) arity += 1;
                     if (classifySpecialForm(name, arity) == null) {
-                        switch (scope.uniqueOnlyImportModule(name, arity)) {
-                            .unique => |mod_name| try appendUniquePair(out_alloc, pairs, mod_name, name),
-                            else => {},
-                        }
+                        try emitUnqualifiedImportPairs(out_alloc, scope, name, arity, pairs);
                     }
                 } else if (std.mem.eql(u8, tk, "dot")) {
                     if (target.childByFieldName("left")) |left| {
@@ -1217,11 +1562,30 @@ fn scanExprPairs(
                 }
             }
         }
-        if (isBinaryOp(node, source, "|>")) {
-            const left = node.childByFieldName("left");
-            if (node.childByFieldName("right")) |r| try stack.append(arena, .{ .node = r, .piped_arg = left });
-            if (left) |l| try stack.append(arena, .{ .node = l });
-            continue;
+        if (std.mem.eql(u8, kind, "binary_operator")) {
+            if (node.childByFieldName("operator")) |op_node| {
+                const op = op_node.text(source);
+                if (std.mem.eql(u8, op, "not in")) {
+                    try emitUnqualifiedImportPairs(out_alloc, scope, "in", 2, pairs);
+                    try emitUnqualifiedImportPairs(out_alloc, scope, "not", 1, pairs);
+                } else {
+                    try emitUnqualifiedImportPairs(out_alloc, scope, op, 2, pairs);
+                }
+                if (std.mem.eql(u8, op, "|>")) {
+                    const left = node.childByFieldName("left");
+                    if (node.childByFieldName("right")) |r| try stack.append(arena, .{ .node = r, .piped_arg = left });
+                    if (left) |l| try stack.append(arena, .{ .node = l });
+                    continue;
+                }
+            }
+        }
+        if (std.mem.eql(u8, kind, "unary_operator")) {
+            if (node.childByFieldName("operator")) |op_node| {
+                const op = op_node.text(source);
+                if (!std.mem.eql(u8, op, "@") and !std.mem.eql(u8, op, "&") and !std.mem.eql(u8, op, "^")) {
+                    try emitUnqualifiedImportPairs(out_alloc, scope, op, 1, pairs);
+                }
+            }
         }
         var idx = node.namedChildCount();
         while (idx > 0) {
@@ -1249,6 +1613,7 @@ fn collectModuleTree(
     module_scope.untrusted_form = null;
 
     var runs: std.ArrayList(ClauseRun) = .empty;
+    var ex_unit_defs: std.ArrayList(ExUnitDef) = .empty;
     var active_run: ?usize = null;
     var withheld_arities: std.ArrayList(AritySpan) = .empty;
     var injected_callbacks: std.ArrayList(NameArity) = .empty;
@@ -1259,11 +1624,13 @@ fn collectModuleTree(
             var forms = block.namedChildren();
             while (forms.next()) |form| {
                 try collectModuleFormScratch(
+                    state,
                     arena,
                     state.source,
                     form,
                     established_name,
                     &runs,
+                    &ex_unit_defs,
                     &active_run,
                     &withheld_arities,
                     &injected_callbacks,
@@ -1279,11 +1646,13 @@ fn collectModuleTree(
                 var forms = expr.namedChildren();
                 while (forms.next()) |form| {
                     try collectModuleFormScratch(
+                        state,
                         arena,
                         state.source,
                         form,
                         established_name,
                         &runs,
+                        &ex_unit_defs,
                         &active_run,
                         &withheld_arities,
                         &injected_callbacks,
@@ -1295,11 +1664,13 @@ fn collectModuleTree(
                 }
             } else {
                 try collectModuleFormScratch(
+                    state,
                     arena,
                     state.source,
                     expr,
                     established_name,
                     &runs,
+                    &ex_unit_defs,
                     &active_run,
                     &withheld_arities,
                     &injected_callbacks,
@@ -1442,12 +1813,72 @@ fn collectModuleTree(
         state.definitions += 1;
     }
 
+    if (module_scope.untrusted_form == null) {
+        for (ex_unit_defs.items) |*ex_def| {
+            const name = try builder.dupe(ex_def.name);
+            const signature = try builder.dupe(ex_def.signature);
+
+            var ex_labels: [4]model.ExtensionLabel = undefined;
+            var ex_label_count: usize = 0;
+            ex_labels[ex_label_count] = .{ .key = "elixir.construct", .value = ex_def.construct };
+            ex_label_count += 1;
+            if (established_name) |full| {
+                ex_labels[ex_label_count] = .{ .key = "elixir.module", .value = try builder.dupe(full) };
+                ex_label_count += 1;
+            }
+            ex_labels[ex_label_count] = .{
+                .key = visibility_key,
+                .value = if (ex_def.is_public) "public" else "private",
+            };
+            ex_label_count += 1;
+            if (ex_def.split_or_conflict) {
+                ex_labels[ex_label_count] = .{ .key = split_key, .value = "true" };
+                ex_label_count += 1;
+            }
+
+            const entity_index = try builder.addEntity(.{
+                .kind = .definition,
+                .identity = .{
+                    .scope = state.scope,
+                    .language = .elixir,
+                    .role = ex_def.role,
+                    .name = name,
+                    .signature = signature,
+                    .container_path = child_path,
+                },
+                .evidence = evidenceOf(builder, ex_def.node.range(), name),
+                .extension = .{
+                    .namespace = "elixir",
+                    .labels = try builder.labels(ex_labels[0..ex_label_count]),
+                },
+                .resolution = .{ .fact = .{
+                    .method = if (std.mem.eql(u8, ex_def.role, "test"))
+                        "`ExUnit.Case` `test` macro declaration in a covered test module"
+                    else
+                        "`ExUnit.Callbacks` callback declaration in a covered test module",
+                } },
+            });
+            try builder.addRelationship(.{
+                .kind = .defines,
+                .source = .{ .entity = module_index },
+                .target = .{ .local = entity_index },
+                .evidence = evidenceOf(builder, ex_def.node.range(), name),
+                .resolution = .{ .fact = .{
+                    .method = "declared in this `ExUnit.Case` test module",
+                } },
+            });
+            ex_def.entity_index = entity_index;
+            state.definitions += 1;
+        }
+    }
+
     try state.modules.append(arena, .{
         .written = written,
         .established_name = if (established_name) |full| try builder.dupe(full) else null,
         .module_index = module_index,
         .untrusted_form = module_scope.untrusted_form,
         .runs = runs.items,
+        .ex_unit_defs = if (module_scope.untrusted_form == null) ex_unit_defs.items else &.{},
         .withheld_arities = withheld_arities.items,
         .injected_callbacks = injected_callbacks.items,
     });
@@ -1477,11 +1908,13 @@ fn formatAritySpans(builder: *contract.BatchBuilder, spans: []const AritySpan) A
 }
 
 fn collectModuleFormScratch(
+    state: ?*AnalyzeState,
     arena: Allocator,
     source: []const u8,
     form: ts.Node,
     established_name: ?[]const u8,
     runs: *std.ArrayList(ClauseRun),
+    ex_unit_defs: *std.ArrayList(ExUnitDef),
     active_run: *?usize,
     withheld_arities: *std.ArrayList(AritySpan),
     injected_callbacks: *std.ArrayList(NameArity),
@@ -1496,7 +1929,7 @@ fn collectModuleFormScratch(
         if (std.mem.eql(u8, attr_name, "before_compile") and module_scope.untrusted_form == null) {
             module_scope.untrusted_form = "@before_compile";
         }
-        if (!isDocAttribute(attr_name)) {
+        if (!isDocAttribute(attr_name) and !(module_scope.ex_unit_case and isExUnitTagAttribute(attr_name))) {
             uncovered.note("module_attribute", .module_body);
         }
         return;
@@ -1608,10 +2041,29 @@ fn collectModuleFormScratch(
         return;
     }
 
+    // `ExUnit.Case` module forms (`test`, `setup`, `setup_all`, `describe`).
+    if (module_scope.untrusted_form == null and module_scope.ex_unit_case) {
+        if (try tryCollectExUnitForm(
+            arena,
+            source,
+            form,
+            null,
+            runs.items,
+            ex_unit_defs,
+            withheld_arities,
+            module_scope,
+            uncovered,
+            builder,
+        )) {
+            active_run.* = null;
+            return;
+        }
+    }
+
     // Isolated module-level `if`, `unless`, or `for` region holding only
     // comments, doc attributes, and literal `def`/`defp` clauses (ADR 019 §3).
     if (module_scope.untrusted_form == null) {
-        if (try tryCollectIsolatedRegion(arena, form, source, runs.items, module_scope.*, withheld_arities)) |region_kind| {
+        if (try tryCollectIsolatedRegion(state, arena, form, source, runs.items, module_scope.*, withheld_arities)) |region_kind| {
             active_run.* = null;
             uncovered.note(region_kind, .module_body);
             return;
@@ -1632,6 +2084,458 @@ fn collectModuleFormScratch(
     }
 }
 
+fn isExUnitTagAttribute(name: []const u8) bool {
+    return std.mem.eql(u8, name, "tag") or
+        std.mem.eql(u8, name, "describetag") or
+        std.mem.eql(u8, name, "moduletag");
+}
+
+fn hasLocalCoveringRun(runs: []const ClauseRun, name: []const u8, arity: u32) bool {
+    for (runs) |run| {
+        if (std.mem.eql(u8, run.name, name) and arity >= run.min_arity and arity <= run.arity) return true;
+    }
+    return false;
+}
+
+fn tryCollectExUnitForm(
+    arena: Allocator,
+    source: []const u8,
+    node: ts.Node,
+    describe_group: ?[]const u8,
+    runs: []const ClauseRun,
+    ex_unit_defs: *std.ArrayList(ExUnitDef),
+    withheld_arities: *std.ArrayList(AritySpan),
+    scope: *LexScope,
+    uncovered: *Uncovered,
+    builder: ?*contract.BatchBuilder,
+) Allocator.Error!bool {
+    if (!std.mem.eql(u8, node.kind(), "call")) return false;
+    const target = node.childByFieldName("target") orelse return false;
+    if (!std.mem.eql(u8, target.kind(), "identifier")) return false;
+    const name = target.text(source);
+
+    const arguments = findChildOfKind(node, "arguments");
+    const do_block = findChildOfKind(node, "do_block");
+    var arity: u32 = 0;
+    if (arguments) |args| arity += countNonCommentChildren(args);
+    if (do_block != null) arity += 1;
+
+    if (std.mem.eql(u8, name, "test") and arity >= 1 and arity <= 3 and
+        !hasLocalCoveringRun(runs, "test", arity) and
+        scope.hasActiveExUnitImport("ExUnit.Case", "test", arity))
+    {
+        if (try parseExUnitTest(arena, node, arguments, do_block, arity, describe_group, scope.*, source)) |parsed_test| {
+            for (ex_unit_defs.items) |*existing| {
+                if (std.mem.eql(u8, existing.role, "test") and std.mem.eql(u8, existing.name, parsed_test.name)) {
+                    existing.split_or_conflict = true;
+                    if (builder) |b| {
+                        try b.addDiagnostic(.unsupported_construct, try b.print(
+                            "duplicate ExUnit `test` `{s}` in module",
+                            .{parsed_test.name},
+                        ));
+                    }
+                    return true;
+                }
+            }
+            try ex_unit_defs.append(arena, parsed_test);
+        } else {
+            uncovered.note("test", .module_body);
+        }
+        return true;
+    }
+
+    if ((std.mem.eql(u8, name, "setup") or (describe_group == null and std.mem.eql(u8, name, "setup_all"))) and
+        (arity == 1 or arity == 2) and
+        !hasLocalCoveringRun(runs, name, arity) and
+        scope.hasActiveExUnitImport("ExUnit.Callbacks", name, arity))
+    {
+        if (try parseExUnitSetup(arena, node, name, arguments, do_block, arity, describe_group, scope.*, source)) |parsed_setup| {
+            try ex_unit_defs.append(arena, parsed_setup);
+        } else {
+            uncovered.note(name, .module_body);
+        }
+        return true;
+    }
+
+    if (describe_group == null and std.mem.eql(u8, name, "describe") and arity == 2 and
+        !hasLocalCoveringRun(runs, "describe", 2) and
+        scope.hasActiveExUnitImport("ExUnit.Case", "describe", 2))
+    {
+        try collectExUnitDescribe(arena, source, node, arguments, do_block, runs, ex_unit_defs, withheld_arities, scope, uncovered, builder);
+        return true;
+    }
+
+    return false;
+}
+
+fn parseExUnitTest(
+    arena: Allocator,
+    node: ts.Node,
+    arguments: ?ts.Node,
+    do_block: ?ts.Node,
+    arity: u32,
+    describe_group: ?[]const u8,
+    scope: LexScope,
+    source: []const u8,
+) Allocator.Error!?ExUnitDef {
+    const args = arguments orelse return null;
+    const desc_node = nthNonCommentChild(args, 0) orelse return null;
+    const desc = (try extractPlainString(arena, desc_node, source)) orelse return null;
+
+    var guard: ?ts.Node = null;
+    var body: ClauseBody = .none;
+
+    if (arity == 1) {
+        if (do_block != null) return null;
+        body = .none;
+    } else if (arity == 2) {
+        if (do_block) |block| {
+            if (findChildOfKind(block, "stab_clause") != null) return null;
+            body = .{ .do_block = block };
+        } else {
+            const kw = nthNonCommentChild(args, 1) orelse return null;
+            if (!std.mem.eql(u8, kw.kind(), "keywords") or !hasDoKeyword(kw, source)) return null;
+            body = .{ .keywords = kw };
+        }
+    } else if (arity == 3) {
+        const ctx_arg = nthNonCommentChild(args, 1) orelse return null;
+        if (isBinaryOp(ctx_arg, source, "when")) {
+            guard = ctx_arg.childByFieldName("right");
+        }
+        if (do_block) |block| {
+            if (findChildOfKind(block, "stab_clause") != null) return null;
+            body = .{ .do_block = block };
+        } else {
+            const kw = nthNonCommentChild(args, 2) orelse return null;
+            if (!std.mem.eql(u8, kw.kind(), "keywords") or !hasDoKeyword(kw, source)) return null;
+            body = .{ .keywords = kw };
+        }
+    } else return null;
+
+    const full_name = if (describe_group) |grp|
+        try std.fmt.allocPrint(arena, "test {s} {s}", .{ grp, desc })
+    else
+        try std.fmt.allocPrint(arena, "test {s}", .{desc});
+    const sig = try std.fmt.allocPrint(arena, "{s}/1", .{full_name});
+
+    return .{
+        .role = "test",
+        .construct = "test",
+        .is_public = true,
+        .name = full_name,
+        .signature = sig,
+        .node = node,
+        .body = if (arity == 1) .none else .{ .clause_body = .{ .guard = guard, .body = body } },
+        .scope = scope,
+    };
+}
+
+fn parseExUnitSetup(
+    arena: Allocator,
+    node: ts.Node,
+    name: []const u8,
+    arguments: ?ts.Node,
+    do_block: ?ts.Node,
+    arity: u32,
+    describe_group: ?[]const u8,
+    scope: LexScope,
+    source: []const u8,
+) Allocator.Error!?ExUnitDef {
+    const sig = if (describe_group) |grp|
+        try std.fmt.allocPrint(arena, "{s} ({s})/1", .{ name, grp })
+    else
+        try std.fmt.allocPrint(arena, "{s}/1", .{name});
+
+    if (do_block) |block| {
+        if (findChildOfKind(block, "stab_clause") != null) return null;
+        var guard: ?ts.Node = null;
+        if (arity == 2) {
+            const args = arguments orelse return null;
+            const ctx_arg = nthNonCommentChild(args, 0) orelse return null;
+            if (isBinaryOp(ctx_arg, source, "when")) {
+                guard = ctx_arg.childByFieldName("right");
+            }
+        }
+        return .{
+            .role = "callback",
+            .construct = name,
+            .is_public = false,
+            .name = name,
+            .signature = sig,
+            .node = node,
+            .body = .{ .clause_body = .{ .guard = guard, .body = .{ .do_block = block } } },
+            .scope = scope,
+        };
+    }
+
+    const args = arguments orelse return null;
+    if (arity == 2) {
+        const ctx_arg = nthNonCommentChild(args, 0) orelse return null;
+        const kw = nthNonCommentChild(args, 1) orelse return null;
+        if (!std.mem.eql(u8, kw.kind(), "keywords") or !hasDoKeyword(kw, source)) return null;
+        const guard = if (isBinaryOp(ctx_arg, source, "when")) ctx_arg.childByFieldName("right") else null;
+        return .{
+            .role = "callback",
+            .construct = name,
+            .is_public = false,
+            .name = name,
+            .signature = sig,
+            .node = node,
+            .body = .{ .clause_body = .{ .guard = guard, .body = .{ .keywords = kw } } },
+            .scope = scope,
+        };
+    }
+
+    // `arity == 1` without `do_block`: either `setup(do: ...)` or callback
+    // atom/tuple/list (`setup :cb`, `setup {Mod, :cb}`, `setup [:a, {M, :b}]`).
+    const only_arg = nthNonCommentChild(args, 0) orelse return null;
+    if (std.mem.eql(u8, only_arg.kind(), "keywords") and hasDoKeyword(only_arg, source)) {
+        return .{
+            .role = "callback",
+            .construct = name,
+            .is_public = false,
+            .name = name,
+            .signature = sig,
+            .node = node,
+            .body = .{ .clause_body = .{ .guard = null, .body = .{ .keywords = only_arg } } },
+            .scope = scope,
+        };
+    }
+
+    var cb_items: std.ArrayList(SetupCallbackItem) = .empty;
+    if (std.mem.eql(u8, only_arg.kind(), "list")) {
+        var iter = only_arg.namedChildren();
+        while (iter.next()) |elem| {
+            if (isComment(elem)) continue;
+            try cb_items.append(arena, parseSingleCallbackItem(elem, source));
+        }
+    } else {
+        try cb_items.append(arena, parseSingleCallbackItem(only_arg, source));
+    }
+
+    return .{
+        .role = "callback",
+        .construct = name,
+        .is_public = false,
+        .name = name,
+        .signature = sig,
+        .node = node,
+        .body = .{ .callback_items = cb_items.items },
+        .scope = scope,
+    };
+}
+
+fn parseSingleCallbackItem(node: ts.Node, source: []const u8) SetupCallbackItem {
+    if (extractPlainAtomName(node, source)) |atom_name| {
+        return .{ .local_atom = .{ .atom_node = node, .name = atom_name } };
+    }
+    if (std.mem.eql(u8, node.kind(), "tuple") and countNonCommentChildren(node) == 2) {
+        const mod_node = nthNonCommentChild(node, 0).?;
+        const atom_node = nthNonCommentChild(node, 1).?;
+        if (extractPlainAtomName(atom_node, source)) |fun_name| {
+            return .{ .remote_tuple = .{
+                .tuple_node = node,
+                .mod_node = mod_node,
+                .fun_name = fun_name,
+            } };
+        }
+    }
+    return .{ .dynamic = node };
+}
+
+fn collectExUnitDescribe(
+    arena: Allocator,
+    source: []const u8,
+    node: ts.Node,
+    arguments: ?ts.Node,
+    do_block: ?ts.Node,
+    runs: []const ClauseRun,
+    ex_unit_defs: *std.ArrayList(ExUnitDef),
+    withheld_arities: *std.ArrayList(AritySpan),
+    module_scope: *LexScope,
+    uncovered: *Uncovered,
+    builder: ?*contract.BatchBuilder,
+) Allocator.Error!void {
+    const args = arguments orelse {
+        uncovered.note("describe", .module_body);
+        return;
+    };
+    const head_node = nthNonCommentChild(args, 0) orelse {
+        uncovered.note("describe", .module_body);
+        return;
+    };
+    const group_opt = try extractPlainString(arena, head_node, source);
+
+    const body_container: ts.Node = if (do_block) |block| blk: {
+        if (hasExtraBlockSectionsOrStab(block)) {
+            uncovered.note("describe", .module_body);
+            return;
+        }
+        break :blk block;
+    } else blk: {
+        const kw = nthNonCommentChild(args, 1) orelse {
+            uncovered.note("describe", .module_body);
+            return;
+        };
+        if (!std.mem.eql(u8, kw.kind(), "keywords")) {
+            uncovered.note("describe", .module_body);
+            return;
+        }
+        break :blk singleDoKeywordValue(kw, source) orelse {
+            uncovered.note("describe", .module_body);
+            return;
+        };
+    };
+
+    if (group_opt == null) {
+        uncovered.note("describe", .module_body);
+    }
+
+    var desc_scope = module_scope.*;
+    const ck = body_container.kind();
+    if (std.mem.eql(u8, ck, "do_block") or std.mem.eql(u8, ck, "block")) {
+        var iter = body_container.namedChildren();
+        while (iter.next()) |stmt| {
+            try collectDescribeStmt(arena, source, stmt, group_opt, runs, ex_unit_defs, withheld_arities, module_scope, &desc_scope, uncovered, builder);
+        }
+    } else {
+        try collectDescribeStmt(arena, source, body_container, group_opt, runs, ex_unit_defs, withheld_arities, module_scope, &desc_scope, uncovered, builder);
+    }
+    _ = node;
+}
+
+fn collectDescribeStmt(
+    arena: Allocator,
+    source: []const u8,
+    stmt: ts.Node,
+    group_opt: ?[]const u8,
+    runs: []const ClauseRun,
+    ex_unit_defs: *std.ArrayList(ExUnitDef),
+    withheld_arities: *std.ArrayList(AritySpan),
+    module_scope: *LexScope,
+    desc_scope: *LexScope,
+    uncovered: *Uncovered,
+    builder: ?*contract.BatchBuilder,
+) Allocator.Error!void {
+    if (isComment(stmt)) return;
+    if (moduleAttributeName(stmt, source)) |attr| {
+        if (std.mem.eql(u8, attr, "before_compile") or
+            std.mem.eql(u8, attr, "on_definition") or
+            std.mem.eql(u8, attr, "after_compile") or
+            std.mem.eql(u8, attr, "after_verify"))
+        {
+            if (module_scope.untrusted_form == null) module_scope.untrusted_form = "@before_compile";
+        } else if (!isDocAttribute(attr) and !isExUnitTagAttribute(attr)) {
+            uncovered.note("module_attribute", .module_body);
+        }
+        return;
+    }
+
+    if (desc_scope.untrusted_form == null) {
+        if (group_opt) |grp| {
+            if (try tryCollectExUnitForm(arena, source, stmt, grp, runs, ex_unit_defs, withheld_arities, desc_scope, uncovered, builder)) {
+                return;
+            }
+        } else if (std.mem.eql(u8, stmt.kind(), "call")) {
+            if (stmt.childByFieldName("target")) |ct| {
+                if (std.mem.eql(u8, ct.kind(), "identifier")) {
+                    const cname = ct.text(source);
+                    if (std.mem.eql(u8, cname, "test") or std.mem.eql(u8, cname, "setup")) return;
+                }
+            }
+        }
+    }
+
+    if (parseClause(stmt, source, true)) |clause| {
+        if (clause.construct.isFunction() and !clause.has_unquote_splicing) {
+            const min_arity = if (clause.unquoted_params >= clause.min_arity) 0 else clause.min_arity - clause.unquoted_params;
+            try withheld_arities.append(arena, .{ .name = clause.name, .min_arity = min_arity, .arity = clause.arity });
+            uncovered.note(clause.construct.tag(), .module_body);
+            return;
+        }
+        if (module_scope.untrusted_form == null) module_scope.untrusted_form = clause.construct.tag();
+        uncovered.note(clause.construct.tag(), .module_body);
+        return;
+    }
+
+    const consumed = try observeScopeForm(arena, stmt, source, desc_scope, null, null);
+    if (desc_scope.untrusted_form != null and module_scope.untrusted_form == null) {
+        module_scope.untrusted_form = desc_scope.untrusted_form;
+    }
+    if (!consumed) {
+        uncovered.note(uncoveredKind(stmt, source), .module_body);
+    }
+}
+
+fn extractPlainString(arena: Allocator, node: ts.Node, source: []const u8) Allocator.Error!?[]const u8 {
+    if (!std.mem.eql(u8, node.kind(), "string")) return null;
+    const raw = node.text(source);
+    if (raw.len < 2 or raw[0] != '"' or std.mem.startsWith(u8, raw, "\"\"\"")) return null;
+    if (findChildOfKind(node, "interpolation") != null) return null;
+
+    var buf: std.ArrayList(u8) = .empty;
+    var iter = node.namedChildren();
+    while (iter.next()) |child| {
+        const ck = child.kind();
+        if (std.mem.eql(u8, ck, "quoted_content")) {
+            try buf.appendSlice(arena, child.text(source));
+        } else if (std.mem.eql(u8, ck, "escape_sequence")) {
+            try appendDecodedEscape(arena, &buf, child.text(source));
+        } else {
+            return null;
+        }
+    }
+    return buf.items;
+}
+
+fn appendDecodedEscape(arena: Allocator, buf: *std.ArrayList(u8), esc: []const u8) Allocator.Error!void {
+    if (esc.len < 2 or esc[0] != '\\') return;
+    switch (esc[1]) {
+        'a' => try buf.append(arena, 0x07),
+        'b' => try buf.append(arena, 0x08),
+        'd' => try buf.append(arena, 0x7f),
+        'e' => try buf.append(arena, 0x1b),
+        'f' => try buf.append(arena, 0x0c),
+        'n' => try buf.append(arena, '\n'),
+        'r' => try buf.append(arena, '\r'),
+        's' => try buf.append(arena, ' '),
+        't' => try buf.append(arena, '\t'),
+        'v' => try buf.append(arena, 0x0b),
+        '0' => try buf.append(arena, 0x00),
+        '\n' => {},
+        '\r' => {},
+        'x' => {
+            const hex = if (esc.len >= 4 and esc[2] == '{' and esc[esc.len - 1] == '}')
+                esc[3 .. esc.len - 1]
+            else
+                esc[2..];
+            if (std.fmt.parseInt(u21, hex, 16) catch null) |cp| {
+                var u8_buf: [4]u8 = undefined;
+                if (std.unicode.utf8Encode(cp, &u8_buf) catch null) |len| {
+                    try buf.appendSlice(arena, u8_buf[0..len]);
+                    return;
+                }
+            }
+            try buf.appendSlice(arena, esc);
+        },
+        'u' => {
+            const hex = if (esc.len >= 4 and esc[2] == '{' and esc[esc.len - 1] == '}')
+                esc[3 .. esc.len - 1]
+            else
+                esc[2..];
+            if (std.fmt.parseInt(u21, hex, 16) catch null) |cp| {
+                var u8_buf: [4]u8 = undefined;
+                if (std.unicode.utf8Encode(cp, &u8_buf) catch null) |len| {
+                    try buf.appendSlice(arena, u8_buf[0..len]);
+                    return;
+                }
+            }
+            try buf.appendSlice(arena, esc);
+        },
+        else => |ch| try buf.append(arena, ch),
+    }
+}
+
 fn removeCallback(list: *std.ArrayList(NameArity), name: []const u8, arity: u32) void {
     var i: usize = 0;
     while (i < list.items.len) {
@@ -1649,6 +2553,7 @@ fn removeCallback(list: *std.ArrayList(NameArity), name: []const u8, arity: u32)
 /// conservative arity span to `withheld_arities` and returns the construct name
 /// when matched.
 fn tryCollectIsolatedRegion(
+    state: ?*AnalyzeState,
     arena: Allocator,
     node: ts.Node,
     source: []const u8,
@@ -1677,7 +2582,11 @@ fn tryCollectIsolatedRegion(
         container_count = 1;
     } else if (std.mem.eql(u8, name, "if") or std.mem.eql(u8, name, "unless")) {
         if (arity != 2) return null;
-        if (!scope.allowsRule4(name, 2)) return null;
+        const allowed = if (state) |s|
+            try allowsRule4WithState(s, scope, name, 2)
+        else
+            scope.allowsRule4ForPairScan(name, 2);
+        if (!allowed) return null;
         for (existing_runs) |run| {
             if (std.mem.eql(u8, run.name, name) and 2 >= run.min_arity and 2 <= run.arity) return null;
         }
@@ -1861,7 +2770,12 @@ fn tryApplyAllowedUse(
     } else if (std.mem.eql(u8, resolved, "Supervisor")) blk: {
         scope.required_modules = try appendUniqueString(arena, scope.required_modules, "Supervisor");
         scope.required_modules = try appendUniqueString(arena, scope.required_modules, "Supervisor.Spec");
-        scope.only_imports = try replaceModuleImport(arena, scope.only_imports, "Supervisor.Spec", &supervisor_spec_imports, true);
+        scope.imports = try upsertModuleImport(arena, scope.imports, .{
+            .module = "Supervisor.Spec",
+            .mode = .only_list,
+            .items = &supervisor_spec_imports,
+            .allow_supervisor_spec = true,
+        });
         break :blk &child_spec_callback;
     } else if (std.mem.eql(u8, resolved, "Application")) blk: {
         scope.required_modules = try appendUniqueString(arena, scope.required_modules, "Application");
@@ -1876,7 +2790,23 @@ fn tryApplyAllowedUse(
         for ([_][]const u8{ "ExUnit.Assertions", "ExUnit.Callbacks", "ExUnit.Case", "ExUnit.DocTest" }) |req| {
             scope.required_modules = try appendUniqueString(arena, scope.required_modules, req);
         }
-        scope.open_import = true;
+        scope.imports = try upsertModuleImport(arena, scope.imports, .{
+            .module = "ExUnit.Case",
+            .mode = .only_list,
+            .items = &ex_unit_case_use_only,
+        });
+        scope.imports = try upsertModuleImport(arena, scope.imports, .{
+            .module = "ExUnit.Callbacks",
+            .mode = .all,
+        });
+        scope.imports = try upsertModuleImport(arena, scope.imports, .{
+            .module = "ExUnit.Assertions",
+            .mode = .all,
+        });
+        scope.imports = try upsertModuleImport(arena, scope.imports, .{
+            .module = "ExUnit.DocTest",
+            .mode = .all,
+        });
         scope.ex_unit_case = true;
         break :blk &ex_unit_callbacks;
     } else return false;
@@ -2219,6 +3149,48 @@ fn recordRequiredTarget(
     return null;
 }
 
+fn parseNameArityList(
+    arena: Allocator,
+    list_node: ts.Node,
+    source: []const u8,
+) Allocator.Error!?[]const NameArity {
+    if (!std.mem.eql(u8, list_node.kind(), "list")) return null;
+    const list_items = countNonCommentChildren(list_node);
+    if (list_items == 0) return &.{};
+    if (list_items != 1) return null;
+    const inner = firstNonCommentChild(list_node) orelse return null;
+    if (!std.mem.eql(u8, inner.kind(), "keywords")) return null;
+
+    var parsed_items: std.ArrayList(NameArity) = .empty;
+    var pairs = inner.namedChildren();
+    while (pairs.next()) |pair| {
+        if (isComment(pair)) continue;
+        if (!std.mem.eql(u8, pair.kind(), "pair")) return null;
+        const key_name = keywordPairName(pair, source) orelse return null;
+        const val = pair.childByFieldName("value") orelse return null;
+        if (!std.mem.eql(u8, val.kind(), "integer")) return null;
+        const arity = std.fmt.parseInt(u32, val.text(source), 10) catch return null;
+        try parsed_items.append(arena, .{ .name = key_name, .arity = arity });
+    }
+    return parsed_items.items;
+}
+
+fn isOnlyWarnKeywords(kw_node: ts.Node, source: []const u8) bool {
+    if (!std.mem.eql(u8, kw_node.kind(), "keywords")) return false;
+    var iter = kw_node.namedChildren();
+    var saw_warn = false;
+    while (iter.next()) |pair| {
+        if (isComment(pair)) continue;
+        if (!std.mem.eql(u8, pair.kind(), "pair")) return false;
+        const key_name = keywordPairName(pair, source) orelse return false;
+        if (!std.mem.eql(u8, key_name, "warn") or saw_warn) return false;
+        saw_warn = true;
+        const val = pair.childByFieldName("value") orelse return false;
+        if (!std.mem.eql(u8, val.kind(), "boolean")) return false;
+    }
+    return true;
+}
+
 fn observeImportDirective(
     arena: Allocator,
     node: ts.Node,
@@ -2226,42 +3198,52 @@ fn observeImportDirective(
     scope: *LexScope,
 ) Allocator.Error!bool {
     if (findChildOfKind(node, "do_block") != null) {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         scope.unknown_required_module = true;
         return false;
     }
     const arguments = findChildOfKind(node, "arguments") orelse {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         scope.unknown_required_module = true;
         return false;
     };
     const arg_count = countNonCommentChildren(arguments);
     if (arg_count == 0 or arg_count > 2) {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         scope.unknown_required_module = true;
         return false;
     }
     const first = nthNonCommentChild(arguments, 0) orelse {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         scope.unknown_required_module = true;
         return false;
     };
 
-    // Multi-import `import Prefix.{A, B}` (open imports, no options allowed).
+    // Multi-import `import Prefix.{A, B}` (optional `warn: true|false` only).
     if (try parseMultiTargetTuple(arena, first, source, scope.*)) |expanded| {
-        if (arg_count > 1) {
-            if (scope.untrusted_form == null) scope.untrusted_form = "import";
+        if (arg_count == 2) {
+            const opts = nthNonCommentChild(arguments, 1) orelse return false;
+            if (!isOnlyWarnKeywords(opts, source)) {
+                if (scope.untrusted_form == null) scope.untrusted_form = "import";
+                scope.unknown_import_source = true;
+                return false;
+            }
         }
-        scope.open_import = true;
         for (expanded.items) |item| {
             if (item.full) |full| {
                 scope.required_modules = try appendUniqueString(arena, scope.required_modules, full);
-                scope.only_imports = try replaceModuleImport(arena, scope.only_imports, full, null, false);
+                if (!std.mem.eql(u8, full, "Kernel")) {
+                    scope.imports = try upsertModuleImport(arena, scope.imports, .{
+                        .module = full,
+                        .mode = .all,
+                    });
+                }
             } else {
+                scope.unknown_import_source = true;
                 scope.unknown_required_module = true;
             }
         }
-        return false;
+        return expanded.all_known;
     }
 
     const may_be_kernel = try scope.mayDenoteKernel(arena, first, source);
@@ -2271,117 +3253,149 @@ fn observeImportDirective(
     // or other core macros (ADR 016).
     if (arg_count > 1 and may_be_kernel) {
         if (scope.untrusted_form == null) scope.untrusted_form = "import Kernel";
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         if (resolved) |m| {
-            scope.only_imports = try replaceModuleImport(arena, scope.only_imports, m, null, false);
+            scope.imports = try clearModuleImport(arena, scope.imports, m);
         }
         return false;
     }
 
     if (arg_count < 2) {
-        scope.open_import = true;
         if (resolved) |m| {
-            scope.only_imports = try replaceModuleImport(arena, scope.only_imports, m, null, false);
+            if (!std.mem.eql(u8, m, "Kernel")) {
+                scope.imports = try upsertModuleImport(arena, scope.imports, .{
+                    .module = m,
+                    .mode = .all,
+                });
+            }
+            return true;
         }
+        scope.unknown_import_source = true;
         return false;
     }
 
     const second = nthNonCommentChild(arguments, 1) orelse {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         return false;
     };
     if (!std.mem.eql(u8, second.kind(), "keywords")) {
-        scope.open_import = true;
-        if (resolved) |m| {
-            scope.only_imports = try replaceModuleImport(arena, scope.only_imports, m, null, false);
-        }
+        scope.unknown_import_source = true;
+        if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
         return false;
     }
 
-    // Only `only: [name: arity, ...]` (with no `except:` alongside it) is a
-    // closed `only:` import; any other option (`except:`, `only: :functions`,
-    // `only: :macros`, `only: :sigils`) is an open import that still replaces
-    // any earlier `only:` list for `resolved`.
-    if (keywordValue(second, source, "except") != null) {
-        scope.open_import = true;
-        if (resolved) |m| {
-            scope.only_imports = try replaceModuleImport(arena, scope.only_imports, m, null, false);
-        }
-        return false;
-    }
+    var saw_only = false;
+    var saw_except = false;
+    var saw_warn = false;
+    var mode: ImportMode = .all;
+    var only_list_items: ?[]const NameArity = null;
+    var except_items: []const NameArity = &.{};
 
-    const only_value = keywordValue(second, source, "only") orelse {
-        scope.open_import = true;
-        if (resolved) |m| {
-            scope.only_imports = try replaceModuleImport(arena, scope.only_imports, m, null, false);
-        }
-        return false;
-    };
-    if (!std.mem.eql(u8, only_value.kind(), "list")) {
-        scope.open_import = true;
-        if (resolved) |m| {
-            scope.only_imports = try replaceModuleImport(arena, scope.only_imports, m, null, false);
-        }
-        return false;
-    }
-
-    const list_items = countNonCommentChildren(only_value);
-    if (list_items == 0) {
-        // `import Mod, only: []` imports nothing and clears any earlier import of `Mod`.
-        if (resolved) |m| {
-            scope.only_imports = try replaceModuleImport(arena, scope.only_imports, m, &.{}, false);
-            return true;
-        }
-        return false;
-    }
-    if (list_items != 1) {
-        scope.open_import = true;
-        if (resolved) |m| {
-            scope.only_imports = try replaceModuleImport(arena, scope.only_imports, m, null, false);
-        }
-        return false;
-    }
-    const inner = firstNonCommentChild(only_value) orelse {
-        scope.open_import = true;
-        return false;
-    };
-    if (!std.mem.eql(u8, inner.kind(), "keywords")) {
-        scope.open_import = true;
-        if (resolved) |m| {
-            scope.only_imports = try replaceModuleImport(arena, scope.only_imports, m, null, false);
-        }
-        return false;
-    }
-
-    var parsed_items: std.ArrayList(NameArity) = .empty;
-    var pairs = inner.namedChildren();
+    var pairs = second.namedChildren();
     while (pairs.next()) |pair| {
         if (isComment(pair)) continue;
         if (!std.mem.eql(u8, pair.kind(), "pair")) {
-            scope.open_import = true;
+            scope.unknown_import_source = true;
+            if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
             return false;
         }
         const key_name = keywordPairName(pair, source) orelse {
-            scope.open_import = true;
+            scope.unknown_import_source = true;
+            if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
             return false;
         };
         const val = pair.childByFieldName("value") orelse {
-            scope.open_import = true;
+            scope.unknown_import_source = true;
+            if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
             return false;
         };
-        if (!std.mem.eql(u8, val.kind(), "integer")) {
-            scope.open_import = true;
+
+        if (std.mem.eql(u8, key_name, "warn")) {
+            if (saw_warn or !std.mem.eql(u8, val.kind(), "boolean")) {
+                scope.unknown_import_source = true;
+                if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
+                return false;
+            }
+            saw_warn = true;
+        } else if (std.mem.eql(u8, key_name, "only")) {
+            if (saw_only) {
+                scope.unknown_import_source = true;
+                if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
+                return false;
+            }
+            saw_only = true;
+            if (extractPlainAtomName(val, source)) |atom_name| {
+                if (std.mem.eql(u8, atom_name, "functions")) {
+                    mode = .only_functions;
+                } else if (std.mem.eql(u8, atom_name, "macros")) {
+                    mode = .only_macros;
+                } else if (std.mem.eql(u8, atom_name, "sigils")) {
+                    mode = .only_sigils;
+                } else {
+                    scope.unknown_import_source = true;
+                    if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
+                    return false;
+                }
+            } else if (try parseNameArityList(arena, val, source)) |items| {
+                mode = .only_list;
+                only_list_items = items;
+            } else {
+                scope.unknown_import_source = true;
+                if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
+                return false;
+            }
+        } else if (std.mem.eql(u8, key_name, "except")) {
+            if (saw_except) {
+                scope.unknown_import_source = true;
+                if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
+                return false;
+            }
+            saw_except = true;
+            except_items = (try parseNameArityList(arena, val, source)) orelse {
+                scope.unknown_import_source = true;
+                if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
+                return false;
+            };
+        } else {
+            scope.unknown_import_source = true;
+            if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
             return false;
         }
-        const arity = std.fmt.parseInt(u32, val.text(source), 10) catch {
-            scope.open_import = true;
-            return false;
-        };
-        try parsed_items.append(arena, .{ .name = key_name, .arity = arity });
     }
 
-    scope.only_imports = try replaceModuleImport(arena, scope.only_imports, resolved, parsed_items.items, false);
-    return resolved != null;
+    if (mode == .only_list and saw_except) {
+        scope.unknown_import_source = true;
+        if (resolved) |m| scope.imports = try clearModuleImport(arena, scope.imports, m);
+        return false;
+    }
+
+    if (mode == .only_list) {
+        const items = only_list_items.?;
+        if (items.len == 0) {
+            if (resolved) |m| {
+                scope.imports = try clearModuleImport(arena, scope.imports, m);
+                return true;
+            }
+            return false;
+        }
+        scope.imports = try upsertModuleImport(arena, scope.imports, .{
+            .module = resolved,
+            .mode = .only_list,
+            .items = items,
+        });
+        return resolved != null;
+    }
+
+    if (resolved) |m| {
+        scope.imports = try upsertModuleImport(arena, scope.imports, .{
+            .module = m,
+            .mode = mode,
+            .items = except_items,
+        });
+        return true;
+    }
+    scope.unknown_import_source = true;
+    return false;
 }
 
 const WalkItem = struct {
@@ -2513,6 +3527,126 @@ fn walkClauseCalls(
 
     for (roots[0..root_count]) |root_node| {
         try walkCodeRoot(state, mod_rec, clause_scope, caller_index, root_node);
+    }
+}
+
+fn walkExUnitDef(
+    state: *AnalyzeState,
+    mod_rec: *const ModuleRecord,
+    ex_def: ExUnitDef,
+) Allocator.Error!void {
+    switch (ex_def.body) {
+        .none => {},
+        .clause_body => |cb| {
+            var body_scope = ex_def.scope;
+            var roots: [2]ts.Node = undefined;
+            var root_count: usize = 0;
+            if (cb.guard) |g| {
+                roots[root_count] = g;
+                root_count += 1;
+            }
+            switch (cb.body) {
+                .none => {},
+                .do_block => |block| {
+                    roots[root_count] = block;
+                    root_count += 1;
+                },
+                .keywords => |kw| {
+                    roots[root_count] = kw;
+                    root_count += 1;
+                },
+            }
+            for (roots[0..root_count]) |root_node| {
+                try collectInClauseDirectives(state, mod_rec, root_node, &body_scope);
+            }
+            for (roots[0..root_count]) |root_node| {
+                try walkCodeRoot(state, mod_rec, body_scope, ex_def.entity_index, root_node);
+            }
+        },
+        .callback_items => |items| {
+            var dummy_stack: std.ArrayList(WalkItem) = .empty;
+            for (items) |item| {
+                switch (item) {
+                    .local_atom => |la| {
+                        try emitLocalOrImportedCall(
+                            state,
+                            mod_rec,
+                            ex_def.scope,
+                            ex_def.entity_index,
+                            la.atom_node,
+                            la.name,
+                            1,
+                            null,
+                            null,
+                            null,
+                            &dummy_stack,
+                        );
+                    },
+                    .remote_tuple => |rt| {
+                        const written = try state.builder.dupe(rt.tuple_node.text(state.source));
+                        const mod_is_alias = std.mem.eql(u8, rt.mod_node.kind(), "alias");
+                        const designator: model.Designator = .{
+                            .name = try state.builder.dupe(rt.fun_name),
+                            .qualifier = if (mod_is_alias) try state.builder.dupe(rt.mod_node.text(state.source)) else null,
+                        };
+                        if (try ex_def.scope.resolveModuleNode(state.arena, rt.mod_node, state.source)) |resolved_mod| {
+                            if (!std.mem.eql(u8, resolved_mod, "Kernel")) {
+                                const outcome = try resolveModuleCallable(state, resolved_mod, rt.fun_name, 1, ex_def.scope, .delegate);
+                                switch (outcome) {
+                                    .resolved_local => |loc| {
+                                        try state.builder.addRelationship(.{
+                                            .kind = .calls,
+                                            .source = .{ .entity = ex_def.entity_index },
+                                            .target = .{ .local = loc.entity_index },
+                                            .evidence = evidenceOf(state.builder, rt.tuple_node.range(), written),
+                                            .resolution = .{ .fact = .{
+                                                .method = "ExUnit callback `{Module, :function}` resolved to the unique covered public function in this unit",
+                                            } },
+                                        });
+                                    },
+                                    .resolved_external => |ext| {
+                                        try state.builder.addRelationship(.{
+                                            .kind = .calls,
+                                            .source = .{ .entity = ex_def.entity_index },
+                                            .target = .{ .external = ext.target },
+                                            .evidence = evidenceOf(state.builder, rt.tuple_node.range(), written),
+                                            .resolution = .{ .fact = .{
+                                                .method = "ExUnit callback `{Module, :function}` resolved to the unique covered public function of a visible `.ex` unit",
+                                            } },
+                                        });
+                                    },
+                                    .unresolved => |reason| {
+                                        try emitUnresolvedCall(state, ex_def.entity_index, rt.tuple_node, written, designator, reason);
+                                    },
+                                }
+                                continue;
+                            }
+                        }
+                        try emitUnresolvedCall(
+                            state,
+                            ex_def.entity_index,
+                            rt.tuple_node,
+                            written,
+                            designator,
+                            "ExUnit callback `{Module, :function}` module could not be resolved",
+                        );
+                        try walkCodeRoot(state, mod_rec, ex_def.scope, ex_def.entity_index, rt.mod_node);
+                    },
+                    .dynamic => |dyn| {
+                        const written = try state.builder.dupe(dyn.text(state.source));
+                        try emitUnresolvedCall(
+                            state,
+                            ex_def.entity_index,
+                            dyn,
+                            written,
+                            .{ .name = "" },
+                            "dynamic ExUnit callback expression; target function is determined at runtime",
+                        );
+                        try walkCodeRoot(state, mod_rec, ex_def.scope, ex_def.entity_index, dyn);
+                    },
+                }
+            }
+        },
     }
 }
 
@@ -2656,23 +3790,23 @@ fn observeInClauseImport(
     extra_imported: *std.ArrayList(NameArity),
 ) Allocator.Error!void {
     const arguments = findChildOfKind(call, "arguments") orelse {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         scope.unknown_required_module = true;
         return;
     };
     const arg_count = countNonCommentChildren(arguments);
     if (arg_count == 0 or arg_count > 2) {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         scope.unknown_required_module = true;
         return;
     }
     const first = nthNonCommentChild(arguments, 0) orelse {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         scope.unknown_required_module = true;
         return;
     };
     if (try parseMultiTargetTuple(arena, first, source, scope.*)) |expanded| {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         for (expanded.items) |item| {
             if (item.full) |full| {
                 scope.required_modules = try appendUniqueString(arena, scope.required_modules, full);
@@ -2684,59 +3818,25 @@ fn observeInClauseImport(
     }
     _ = try recordRequiredTarget(arena, first, source, scope);
     if (arg_count < 2) {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         return;
     }
     const second = nthNonCommentChild(arguments, 1) orelse {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         return;
     };
     if (!std.mem.eql(u8, second.kind(), "keywords") or keywordValue(second, source, "except") != null) {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         return;
     }
     const only_val = keywordValue(second, source, "only") orelse {
-        scope.open_import = true;
+        scope.unknown_import_source = true;
         return;
     };
-    if (!std.mem.eql(u8, only_val.kind(), "list")) {
-        scope.open_import = true;
-        return;
-    }
-    const list_items = countNonCommentChildren(only_val);
-    if (list_items == 0) return;
-    if (list_items != 1) {
-        scope.open_import = true;
-        return;
-    }
-    const inner = firstNonCommentChild(only_val) orelse {
-        scope.open_import = true;
-        return;
-    };
-    if (!std.mem.eql(u8, inner.kind(), "keywords")) {
-        scope.open_import = true;
-        return;
-    }
-    var pairs = inner.namedChildren();
-    while (pairs.next()) |pair| {
-        if (isComment(pair)) continue;
-        const key_name = keywordPairName(pair, source) orelse {
-            scope.open_import = true;
-            return;
-        };
-        const val = pair.childByFieldName("value") orelse {
-            scope.open_import = true;
-            return;
-        };
-        if (!std.mem.eql(u8, val.kind(), "integer")) {
-            scope.open_import = true;
-            return;
-        }
-        const arity = std.fmt.parseInt(u32, val.text(source), 10) catch {
-            scope.open_import = true;
-            return;
-        };
-        try extra_imported.append(arena, .{ .name = key_name, .arity = arity });
+    if (try parseNameArityList(arena, only_val, source)) |items| {
+        try extra_imported.appendSlice(arena, items);
+    } else {
+        scope.unknown_import_source = true;
     }
 }
 
@@ -2805,7 +3905,6 @@ fn collectInClauseDirectives(
     }
 
     if (first_expansion_byte) |min_byte| {
-        scope.clause_disables_rules_4_5 = true;
         scope.first_directive_expansion_byte = min_byte;
     }
 }
@@ -2845,8 +3944,14 @@ fn mayRemoteCallExpandDirectives(
         if (!scope.mayModuleBeRequired(mod_name)) return false;
         if (!right_is_ident) return true;
         // Even when `mod_name` is required, a call that resolves to a covered
-        // public function (`def`/`defdelegate`) cannot expand into directives.
+        // public function (`def`/`defdelegate`) or an allowlisted stdlib
+        // assertion/callback function or macro cannot expand into directives.
         if (try isKnownCrossModuleFunction(state, mod_name, right_name, arity)) return false;
+        if (lookupStdlibExports(mod_name, false)) |std_exports| {
+            if (findStdlibExport(std_exports, right_name, arity)) |std_exp| {
+                if (std_exp.kind != .non_expr_macro) return false;
+            }
+        }
         return true;
     }
 
@@ -2858,6 +3963,286 @@ fn mayRemoteCallExpandDirectives(
         scope.required_atoms.len > 0;
 }
 
+const ImportCandidateEval = union(enum) {
+    none,
+    unique_module: struct {
+        module_name: []const u8,
+        mode: ImportMode,
+    },
+    unique_stdlib: StdlibExport,
+    open_or_ambiguous,
+};
+
+/// Evaluates all active `ModuleImport` entries in `scope` for `(name, arity)`.
+/// When `record_deps` is true, inspecting a unique external module's closed
+/// export table declares a provider dependency on that `.ex` unit.
+fn evaluateImports(
+    state: *AnalyzeState,
+    scope: LexScope,
+    name: []const u8,
+    arity: u32,
+    record_deps: bool,
+) Allocator.Error!ImportCandidateEval {
+    for (scope.in_clause_imported) |item| {
+        if (item.arity == arity and std.mem.eql(u8, item.name, name)) return .open_or_ambiguous;
+    }
+    if (scope.unknown_import_source or scope.in_clause_has_import) return .open_or_ambiguous;
+
+    var matched_mod: ?[]const u8 = null;
+    var matched_mode: ImportMode = .only_list;
+    var mod_matches: usize = 0;
+
+    var matched_stdlib: ?StdlibExport = null;
+    var stdlib_matches: usize = 0;
+
+    var has_open_or_unknown = false;
+
+    for (scope.imports) |imp| {
+        if (!imp.allowsSyntactically(name, arity)) continue;
+        const mod_name = imp.module orelse {
+            has_open_or_unknown = true;
+            continue;
+        };
+
+        var local_found: ?*const ModuleRecord = null;
+        var local_count: usize = 0;
+        for (state.modules.items) |*m| {
+            const est = m.established_name orelse continue;
+            if (std.mem.eql(u8, est, mod_name)) {
+                local_found = m;
+                local_count += 1;
+            }
+        }
+        const ext_lookup = state.context.lookup(mod_name);
+        const ext_visible_count: usize = if (ext_lookup) |ext| switch (ext) {
+            .unique => 1,
+            .ambiguous => |n| n,
+            .out_of_scope => 0,
+        } else 0;
+        const ext_out_of_scope_count: usize = if (ext_lookup) |ext| switch (ext) {
+            .out_of_scope => |n| n,
+            else => 0,
+        } else 0;
+        const total_visible = local_count + ext_visible_count;
+
+        if (total_visible == 0 and ext_out_of_scope_count == 0) {
+            if (lookupStdlibExports(mod_name, imp.allow_supervisor_spec)) |std_exports| {
+                if (findStdlibExport(std_exports, name, arity)) |std_exp| {
+                    if (imp.matchesCallableKind(std_exp.is_function)) {
+                        matched_stdlib = std_exp;
+                        stdlib_matches += 1;
+                    }
+                } else if (imp.mode == .only_list) {
+                    has_open_or_unknown = true;
+                }
+                continue;
+            }
+            if (imp.mode == .only_list) {
+                if (matched_mod) |prev| {
+                    if (!std.mem.eql(u8, prev, mod_name)) mod_matches += 1;
+                } else {
+                    matched_mod = mod_name;
+                    matched_mode = imp.mode;
+                    mod_matches = 1;
+                }
+            } else {
+                has_open_or_unknown = true;
+            }
+            continue;
+        }
+
+        if (imp.mode == .only_list) {
+            if (matched_mod) |prev| {
+                if (!std.mem.eql(u8, prev, mod_name)) mod_matches += 1;
+            } else {
+                matched_mod = mod_name;
+                matched_mode = imp.mode;
+                mod_matches = 1;
+            }
+            continue;
+        }
+
+        // Open or filtered import (`all`, `only_functions`, `only_macros`, `only_sigils`)
+        // against an indexed module name.
+        if (total_visible != 1) {
+            has_open_or_unknown = true;
+            continue;
+        }
+
+        if (local_count == 1) {
+            const m = local_found.?;
+            if (m.untrusted_form != null or m.hasWithheldArity(name, arity)) {
+                has_open_or_unknown = true;
+                continue;
+            }
+            var pub_matches: usize = 0;
+            var saw_split = false;
+            for (m.runs) |run| {
+                if (!std.mem.eql(u8, run.name, name)) continue;
+                if (arity >= run.min_arity and arity <= run.arity) {
+                    if (run.split_or_conflict) saw_split = true;
+                    if (run.construct.isPublic() and imp.matchesCallableKind(run.construct.isFunction())) {
+                        pub_matches += 1;
+                    }
+                }
+            }
+            if (saw_split) {
+                has_open_or_unknown = true;
+                continue;
+            }
+            if (pub_matches > 0) {
+                if (matched_mod) |prev| {
+                    if (!std.mem.eql(u8, prev, mod_name)) mod_matches += 1;
+                } else {
+                    matched_mod = mod_name;
+                    matched_mode = imp.mode;
+                    mod_matches = 1;
+                }
+            }
+            continue;
+        }
+
+        const ext_mod = ext_lookup.?.unique;
+        if (record_deps) {
+            try state.ensureProviderDependency(ext_mod.unit);
+        }
+        if (!ext_mod.exports_closed) {
+            has_open_or_unknown = true;
+            continue;
+        }
+        var in_ambig = false;
+        for (ext_mod.ambiguous_arities) |span| {
+            if (span.covers(name, arity)) {
+                in_ambig = true;
+                break;
+            }
+        }
+        if (in_ambig) {
+            has_open_or_unknown = true;
+            continue;
+        }
+        var pub_matches: usize = 0;
+        var saw_split = false;
+        for (ext_mod.callables) |c| {
+            if (!std.mem.eql(u8, c.name, name)) continue;
+            if (arity >= c.min_arity and arity <= c.arity) {
+                if (c.split) saw_split = true;
+                if (c.is_public and imp.matchesCallableKind(c.is_function)) {
+                    pub_matches += 1;
+                }
+            }
+        }
+        if (saw_split) {
+            has_open_or_unknown = true;
+            continue;
+        }
+        if (pub_matches > 0) {
+            if (matched_mod) |prev| {
+                if (!std.mem.eql(u8, prev, mod_name)) mod_matches += 1;
+            } else {
+                matched_mod = mod_name;
+                matched_mode = imp.mode;
+                mod_matches = 1;
+            }
+        }
+    }
+
+    const total = mod_matches + stdlib_matches + @intFromBool(has_open_or_unknown);
+    if (total == 0) return .none;
+    if (has_open_or_unknown or total > 1) return .open_or_ambiguous;
+    if (mod_matches == 1) {
+        return .{ .unique_module = .{
+            .module_name = matched_mod.?,
+            .mode = matched_mode,
+        } };
+    }
+    return .{ .unique_stdlib = matched_stdlib.? };
+}
+
+fn hasImportedConflictWithLocal(
+    state: *AnalyzeState,
+    scope: LexScope,
+    name: []const u8,
+    arity: u32,
+) Allocator.Error!bool {
+    for (scope.in_clause_imported) |item| {
+        if (item.arity == arity and std.mem.eql(u8, item.name, name)) return true;
+    }
+    for (scope.imports) |imp| {
+        if (!imp.allowsSyntactically(name, arity)) continue;
+        if (imp.mode == .only_list) return true;
+        const mod_name = imp.module orelse continue;
+
+        var local_found: ?*const ModuleRecord = null;
+        var local_count: usize = 0;
+        for (state.modules.items) |*m| {
+            const est = m.established_name orelse continue;
+            if (std.mem.eql(u8, est, mod_name)) {
+                local_found = m;
+                local_count += 1;
+            }
+        }
+        const ext_lookup = state.context.lookup(mod_name);
+        const ext_visible_count: usize = if (ext_lookup) |ext| switch (ext) {
+            .unique => 1,
+            .ambiguous => |n| n,
+            .out_of_scope => 0,
+        } else 0;
+        const total_visible = local_count + ext_visible_count;
+
+        if (total_visible == 0) {
+            if (lookupStdlibExports(mod_name, imp.allow_supervisor_spec)) |std_exports| {
+                if (findStdlibExport(std_exports, name, arity)) |std_exp| {
+                    if (imp.matchesCallableKind(std_exp.is_function)) return true;
+                }
+            }
+            continue;
+        }
+        if (total_visible != 1) continue;
+
+        if (local_count == 1) {
+            const m = local_found.?;
+            if (m.hasWithheldArity(name, arity)) return true;
+            for (m.runs) |run| {
+                if (std.mem.eql(u8, run.name, name) and arity >= run.min_arity and arity <= run.arity) {
+                    if (run.split_or_conflict or (run.construct.isPublic() and imp.matchesCallableKind(run.construct.isFunction()))) {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        const ext_mod = ext_lookup.?.unique;
+        try state.ensureProviderDependency(ext_mod.unit);
+        for (ext_mod.ambiguous_arities) |span| {
+            if (span.covers(name, arity)) return true;
+        }
+        for (ext_mod.callables) |c| {
+            if (std.mem.eql(u8, c.name, name) and arity >= c.min_arity and arity <= c.arity) {
+                if (c.split or (c.is_public and imp.matchesCallableKind(c.is_function))) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn allowsRule4WithState(
+    state: *AnalyzeState,
+    scope: LexScope,
+    name: []const u8,
+    arity: u32,
+) Allocator.Error!bool {
+    if (scope.unknown_import_source or scope.in_clause_has_import or scope.clause_disables_rules_4_5) return false;
+    if (std.mem.eql(u8, name, "not in") and arity == 2) {
+        return (try allowsRule4WithState(state, scope, "in", 2)) and
+            (try allowsRule4WithState(state, scope, "not", 1));
+    }
+    if (!isKernelRule4Target(name, arity)) return false;
+    const eval = try evaluateImports(state, scope, name, arity, true);
+    return eval == .none;
+}
+
 fn isExpansionFreeLocalCallee(
     state: *AnalyzeState,
     mod_rec: *const ModuleRecord,
@@ -2867,7 +4252,6 @@ fn isExpansionFreeLocalCallee(
 ) Allocator.Error!bool {
     if (std.mem.eql(u8, name, "use")) return false;
     if (classifySpecialForm(name, arity) != null) return true;
-    if (isKernelRule4Target(name, arity)) return true;
 
     // Unconditional local `def`/`defp`/`defdelegate` run (never conditional
     // `if`/`for` region spans, which may compile zero clauses).
@@ -2881,19 +4265,28 @@ fn isExpansionFreeLocalCallee(
                 matches += 1;
             }
         }
-        if (matches == 1 and all_fn) return true;
+        if (matches == 1) {
+            if (all_fn and !(try hasImportedConflictWithLocal(state, scope, name, arity))) return true;
+            return false;
+        }
+        if (matches > 1) return false;
+    } else {
+        return false;
     }
 
-    // Explicit `import Mod, only: [name: arity]` resolving to a known function.
-    if (!mod_rec.hasInjectedCallback(name, arity)) {
-        switch (scope.uniqueOnlyImportModule(name, arity)) {
-            .unique => |mod_name| {
-                if (try isKnownCrossModuleFunction(state, mod_name, name, arity)) return true;
-            },
-            else => {},
-        }
+    const eval = try evaluateImports(state, scope, name, arity, false);
+    switch (eval) {
+        .none => return isKernelRule4Target(name, arity),
+        .unique_module => |um| {
+            if (mod_rec.hasInjectedCallback(name, arity) or isAnyKernelExport(name, arity)) return false;
+            return isKnownCrossModuleFunction(state, um.module_name, name, arity);
+        },
+        .unique_stdlib => |std_exp| {
+            if (mod_rec.hasInjectedCallback(name, arity) or isAnyKernelExport(name, arity)) return false;
+            return std_exp.kind != .non_expr_macro;
+        },
+        .open_or_ambiguous => return isKernelRule4Target(name, arity),
     }
-    return false;
 }
 
 /// Checks without side-effecting diagnostics whether `(mod_name, fun, arity)`
@@ -2915,6 +4308,7 @@ fn isKnownCrossModuleFunction(
 const CallSiteKind = enum {
     remote,
     imported_only,
+    imported_open,
     delegate,
     function_probe,
 };
@@ -2971,6 +4365,7 @@ fn resolveModuleCallable(
         return .{ .unresolved = switch (site_kind) {
             .remote, .function_probe => "remote call through an alias; no indexed Elixir module in scope establishes this module",
             .imported_only => "imported call via `only:`; no indexed Elixir module in scope establishes the imported module",
+            .imported_open => "imported call; no indexed Elixir module in scope establishes the imported module",
             .delegate => "`defdelegate` target module is not established in any visible indexed Elixir unit",
         } };
     }
@@ -3015,7 +4410,7 @@ fn resolveModuleCallable(
                         return .{ .unresolved = "target in the target module is a `defmacro`, and the module is not required in scope" };
                     }
                 },
-                .imported_only => {},
+                .imported_only, .imported_open => {},
             }
         }
         return .{ .resolved_local = .{
@@ -3066,7 +4461,7 @@ fn resolveModuleCallable(
                     return .{ .unresolved = "target in the target module is a `defmacro`, and the module is not required in scope" };
                 }
             },
-            .imported_only => {},
+            .imported_only, .imported_open => {},
         }
     }
     if (site_kind != .function_probe) {
@@ -3189,7 +4584,7 @@ fn handleBinaryOp(
     const right = node.childByFieldName("right");
 
     if (std.mem.eql(u8, op, "|>")) {
-        if (!scope.allowsRule4("|>", 2)) return;
+        if (!try allowsRule4WithState(state, scope.effectiveAt(node.range().start_byte), "|>", 2)) return;
         if (right) |r| try stack.append(arena, .{ .node = r, .piped_arg = left });
         return;
     }
@@ -3212,9 +4607,10 @@ fn handleBinaryOp(
         return;
     }
 
+    const eff_scope = scope.effectiveAt(node.range().start_byte);
     if (std.mem.eql(u8, op, "//")) {
         if (left) |l| {
-            if (isBinaryOp(l, state.source, "..") and scope.allowsRule4("..", 2)) {
+            if (isBinaryOp(l, state.source, "..") and try allowsRule4WithState(state, eff_scope, "..", 2)) {
                 if (right) |r| try stack.append(arena, .{ .node = r });
                 try stack.append(arena, .{ .node = l });
             }
@@ -3222,7 +4618,7 @@ fn handleBinaryOp(
         return;
     }
 
-    if (scope.allowsRule4(op, 2)) {
+    if (try allowsRule4WithState(state, eff_scope, op, 2)) {
         if (right) |r| try stack.append(arena, .{ .node = r });
         if (left) |l| try stack.append(arena, .{ .node = l });
     }
@@ -3253,7 +4649,7 @@ fn handleUnaryOp(
 
     if (std.mem.eql(u8, op, "@")) return;
 
-    if (scope.allowsRule4(op, 1)) {
+    if (try allowsRule4WithState(state, scope.effectiveAt(node.range().start_byte), op, 1)) {
         try stack.append(arena, .{ .node = operand });
     }
 }
@@ -3407,6 +4803,15 @@ fn handleCall(
                                 .qualifier = if (left_is_alias) try state.builder.dupe(l.text(state.source)) else null,
                             };
                             try emitUnresolvedCall(state, caller_index, call, written, designator, reason);
+                            if (lookupStdlibExports(resolved_mod, false)) |std_exports| {
+                                if (findStdlibExport(std_exports, right_name, arity)) |std_exp| {
+                                    if (!scope.clause_disables_rules_4_5) {
+                                        try pushStdlibCalleeArgs(arena, stack, state.source, std_exp.kind, piped_arg, arguments, do_block);
+                                    }
+                                    try stack.append(arena, .{ .node = l });
+                                    return;
+                                }
+                            }
                             const walk_args = try shouldWalkUnresolvedRemoteArgs(state, scope, l, right_is_ident, right_name, arity);
                             if (walk_args) try pushCallArgs(arena, stack, piped_arg, arguments, do_block);
                             try stack.append(arena, .{ .node = l });
@@ -3551,6 +4956,17 @@ fn emitLocalOrImportedCall(
             );
             return;
         }
+        if (try hasImportedConflictWithLocal(state, scope, name, arity)) {
+            try emitUnresolvedCall(
+                state,
+                caller_index,
+                call_node,
+                written,
+                .{ .name = written },
+                "local definition conflicts with an imported callable of the same name and arity",
+            );
+            return;
+        }
 
         try builder.addRelationship(.{
             .kind = .calls,
@@ -3580,58 +4996,109 @@ fn emitLocalOrImportedCall(
         return;
     }
 
-    // No local run matched: check explicit `import Mod, only: [name: arity]`
-    // when not blocked by an OTP-injected callback or open/ambiguous imports.
-    if (!mod_rec.hasInjectedCallback(name, arity)) {
-        switch (scope.uniqueOnlyImportModule(name, arity)) {
-            .unique => |mod_name| {
-                const outcome = try resolveModuleCallable(state, mod_name, name, arity, scope, .imported_only);
-                switch (outcome) {
-                    .resolved_local => |loc| {
-                        try builder.addRelationship(.{
-                            .kind = .calls,
-                            .source = .{ .entity = caller_index },
-                            .target = .{ .local = loc.entity_index },
-                            .evidence = evidenceOf(builder, call_node.range(), written),
-                            .resolution = .{ .fact = .{
-                                .method = "imported call resolved via `import ..., only:` to the unique covered public callable in this unit",
-                            } },
-                        });
-                        if (loc.is_function) try pushCallArgs(arena, stack, piped_arg, arguments, do_block);
-                        return;
-                    },
-                    .resolved_external => |ext| {
-                        try builder.addRelationship(.{
-                            .kind = .calls,
-                            .source = .{ .entity = caller_index },
-                            .target = .{ .external = ext.target },
-                            .evidence = evidenceOf(builder, call_node.range(), written),
-                            .resolution = .{ .fact = .{
-                                .method = "imported call resolved via `import ..., only:` to the unique covered public callable of a visible `.ex` unit",
-                            } },
-                        });
-                        if (ext.is_function) try pushCallArgs(arena, stack, piped_arg, arguments, do_block);
-                        return;
-                    },
-                    .unresolved => |reason| {
-                        try emitUnresolvedCall(state, caller_index, call_node, written, .{ .name = written }, reason);
-                        return;
-                    },
-                }
-            },
-            .ambiguous_or_open => {
+    const eval = try evaluateImports(state, scope, name, arity, true);
+    switch (eval) {
+        .unique_module => |um| {
+            if (mod_rec.hasInjectedCallback(name, arity)) {
                 try emitUnresolvedCall(
                     state,
                     caller_index,
                     call_node,
                     written,
                     .{ .name = written },
-                    "no covered clause run in the enclosing module covers this name and arity, and imports for this name and arity are open, stdlib-only, or ambiguous",
+                    "no covered clause run in the enclosing module covers this name and arity, and imports conflict with an injected callback",
                 );
                 return;
-            },
-            .none => {},
-        }
+            }
+            if (isAnyKernelExport(name, arity)) {
+                try emitUnresolvedCall(
+                    state,
+                    caller_index,
+                    call_node,
+                    written,
+                    .{ .name = written },
+                    "no covered clause run in the enclosing module covers this name and arity, and the imported callable collides with auto-imported `Kernel`",
+                );
+                return;
+            }
+            const site_kind: CallSiteKind = if (um.mode == .only_list) .imported_only else .imported_open;
+            const outcome = try resolveModuleCallable(state, um.module_name, name, arity, scope, site_kind);
+            switch (outcome) {
+                .resolved_local => |loc| {
+                    try builder.addRelationship(.{
+                        .kind = .calls,
+                        .source = .{ .entity = caller_index },
+                        .target = .{ .local = loc.entity_index },
+                        .evidence = evidenceOf(builder, call_node.range(), written),
+                        .resolution = .{ .fact = .{
+                            .method = if (um.mode == .only_list)
+                                "imported call resolved via `import ..., only:` to the unique covered public callable in this unit"
+                            else
+                                "imported call resolved via closed `import` to the unique covered public callable in this unit",
+                        } },
+                    });
+                    if (loc.is_function) try pushCallArgs(arena, stack, piped_arg, arguments, do_block);
+                    return;
+                },
+                .resolved_external => |ext| {
+                    try builder.addRelationship(.{
+                        .kind = .calls,
+                        .source = .{ .entity = caller_index },
+                        .target = .{ .external = ext.target },
+                        .evidence = evidenceOf(builder, call_node.range(), written),
+                        .resolution = .{ .fact = .{
+                            .method = if (um.mode == .only_list)
+                                "imported call resolved via `import ..., only:` to the unique covered public callable of a visible `.ex` unit"
+                            else
+                                "imported call resolved via closed `import` to the unique covered public callable of a visible `.ex` unit",
+                        } },
+                    });
+                    if (ext.is_function) try pushCallArgs(arena, stack, piped_arg, arguments, do_block);
+                    return;
+                },
+                .unresolved => |reason| {
+                    try emitUnresolvedCall(state, caller_index, call_node, written, .{ .name = written }, reason);
+                    return;
+                },
+            }
+        },
+        .unique_stdlib => |std_exp| {
+            if (mod_rec.hasInjectedCallback(name, arity) or isAnyKernelExport(name, arity)) {
+                try emitUnresolvedCall(
+                    state,
+                    caller_index,
+                    call_node,
+                    written,
+                    .{ .name = written },
+                    "no covered clause run in the enclosing module covers this name and arity, and imports are ambiguous with `Kernel` or an injected callback",
+                );
+                return;
+            }
+            try emitUnresolvedCall(
+                state,
+                caller_index,
+                call_node,
+                written,
+                .{ .name = written },
+                "no covered clause run in the enclosing module covers this name and arity; resolves to an unindexed standard-library import",
+            );
+            if (!scope.clause_disables_rules_4_5) {
+                try pushStdlibCalleeArgs(arena, stack, state.source, std_exp.kind, piped_arg, arguments, do_block);
+            }
+            return;
+        },
+        .open_or_ambiguous => {
+            try emitUnresolvedCall(
+                state,
+                caller_index,
+                call_node,
+                written,
+                .{ .name = written },
+                "no covered clause run in the enclosing module covers this name and arity, and imports for this name and arity are open or ambiguous",
+            );
+            return;
+        },
+        .none => {},
     }
 
     try emitUnresolvedCall(
@@ -3643,8 +5110,68 @@ fn emitLocalOrImportedCall(
         "no covered clause run in the enclosing module covers this name and arity; it may be imported, from Kernel, or defined by an uncovered construct",
     );
 
-    if (scope.allowsRule4(name, arity)) {
+    if (try allowsRule4WithState(state, scope, name, arity)) {
         try pushCallArgs(arena, stack, piped_arg, arguments, do_block);
+    }
+}
+
+fn pushStdlibCalleeArgs(
+    arena: Allocator,
+    stack: *std.ArrayList(WalkItem),
+    source: []const u8,
+    kind: StdlibCalleeKind,
+    piped_arg: ?ts.Node,
+    arguments: ?ts.Node,
+    do_block: ?ts.Node,
+) Allocator.Error!void {
+    switch (kind) {
+        .regular_fn, .single_expr_macro => try pushCallArgs(arena, stack, piped_arg, arguments, do_block),
+        .receive_pattern_macro => try pushReceiveAssertionArgs(arena, stack, source, piped_arg, arguments, do_block),
+        .non_expr_macro => {},
+    }
+}
+
+fn pushReceiveAssertionArgs(
+    arena: Allocator,
+    stack: *std.ArrayList(WalkItem),
+    source: []const u8,
+    piped_arg: ?ts.Node,
+    arguments: ?ts.Node,
+    do_block: ?ts.Node,
+) Allocator.Error!void {
+    if (do_block) |block| try stack.append(arena, .{ .node = block });
+    if (piped_arg) |p| {
+        if (arguments) |args| try stack.append(arena, .{ .node = args });
+        if (isBinaryOp(p, source, "when")) {
+            if (p.childByFieldName("right")) |guard| try stack.append(arena, .{ .node = guard });
+        }
+        return;
+    }
+    const args = arguments orelse return;
+    const total = args.namedChildCount();
+    var idx = total;
+    var first_non_comment: ?u32 = null;
+    var scan: u32 = 0;
+    while (scan < total) : (scan += 1) {
+        if (args.namedChild(scan)) |c| {
+            if (!isComment(c)) {
+                first_non_comment = scan;
+                break;
+            }
+        }
+    }
+    const pat_idx = first_non_comment orelse return;
+    while (idx > 0) {
+        idx -= 1;
+        const child = args.namedChild(idx) orelse continue;
+        if (isComment(child)) continue;
+        if (idx == pat_idx) {
+            if (isBinaryOp(child, source, "when")) {
+                if (child.childByFieldName("right")) |guard| try stack.append(arena, .{ .node = guard });
+            }
+        } else {
+            try stack.append(arena, .{ .node = child });
+        }
     }
 }
 

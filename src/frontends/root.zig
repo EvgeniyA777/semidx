@@ -2162,11 +2162,13 @@ test "elixir reports split runs, operator and unquote heads, and no-module scrip
     try testing.expect(hasDiagnostic(&snapshot, "1 module-body `module_attribute`"));
 
     // A script with no `defmodule` reports confirmed absence beside its
-    // uncovered top-level forms.
+    // uncovered top-level forms (`import Config` is a covered directive, while
+    // `import @dyn` and `config :demo` are uncovered).
     var graph2 = try core.Graph.init(testing.allocator, "fixtures");
     defer graph2.deinit();
     const cfg_outcome = try indexElixir(&analyzer, &graph2, "config/config.exs",
         \\import Config
+        \\import @dyn
         \\config :demo, key: :value
         \\
     );
@@ -3409,6 +3411,283 @@ test "the elixir module projection enforces Mix visibility, .ex provider rules, 
     defer snap2.deinit();
     const many_run = snap2.findDefinition("lib/many_defaults.ex", "run").?;
     try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap2, many_run, pub_fn));
+}
+
+test "elixir indexes ExUnit.Case test, setup, setup_all, describe scopes, and ExUnit.Assertions argument walking" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const target_a = try graph.addSourceUnit("lib/target_a.ex", .elixir,
+        \\defmodule App.TargetA do
+        \\  def go(x), do: x + 1
+        \\  def ext_cb(ctx), do: ctx
+        \\end
+        \\
+    );
+    _ = try analyzer.indexUnit(&graph, target_a);
+
+    const target_b = try graph.addSourceUnit("lib/target_b.ex", .elixir,
+        \\defmodule App.TargetB do
+        \\  def go(x), do: x + 2
+        \\  def inner_helper(x), do: x
+        \\end
+        \\
+    );
+    _ = try analyzer.indexUnit(&graph, target_b);
+
+    const suite_unit = try graph.addSourceUnit("test/suite_test.exs", .elixir,
+        \\defmodule App.SuiteTest do
+        \\  use ExUnit.Case, async: true
+        \\  alias App.TargetA, as: T
+        \\
+        \\  defp local_cb(ctx), do: ctx
+        \\  defp helper(x), do: x
+        \\  defp pat_fn(), do: :unused_pattern
+        \\  defp guard_fn(x), do: x > 0
+        \\  defp timeout_fn(), do: 100
+        \\  defp msg_fn(), do: "timeout"
+        \\
+        \\  setup_all do
+        \\    T.go(0)
+        \\    :ok
+        \\  end
+        \\
+        \\  setup [:local_cb, {T, :ext_cb}]
+        \\
+        \\  test "pending stub"
+        \\
+        \\  test "assertions and receive patterns", %{x: x} when guard_fn(x) do
+        \\    assert T.go(x) == 2
+        \\    refute helper(1) == 0
+        \\    assert_raise RuntimeError, fn -> helper(2) end
+        \\    catch_error(helper(3))
+        \\    on_exit(fn -> helper(4) end)
+        \\    assert_receive {:event, pat_fn()} when guard_fn(x), timeout_fn(), msg_fn()
+        \\    refute_received {:event, pat_fn()}, msg_fn()
+        \\  end
+        \\
+        \\  describe "group \"a\"" do
+        \\    alias App.TargetB, as: T
+        \\    import App.TargetB, only: [inner_helper: 1]
+        \\
+        \\    setup do
+        \\      {:ok, v: T.go(10)}
+        \\    end
+        \\
+        \\    @tag :focused
+        \\    test "isolated scope", %{v: v} do
+        \\      assert inner_helper(v) == T.go(v)
+        \\    end
+        \\  end
+        \\
+        \\  test "after describe" do
+        \\    assert T.go(1) == inner_helper(1)
+        \\  end
+        \\
+        \\  test "dup" do
+        \\    :ok
+        \\  end
+        \\  test "dup" do
+        \\    :again
+        \\  end
+        \\
+        \\  test "interp #{1}" do
+        \\    :skip
+        \\  end
+        \\end
+        \\
+    );
+    const out = try analyzer.indexUnit(&graph, suite_unit);
+    try testing.expect(out.applied);
+
+    var snap = try graph.publish();
+    defer snap.deinit();
+
+    const go_a = snap.findDefinition("lib/target_a.ex", "go").?;
+    const ext_cb = snap.findDefinition("lib/target_a.ex", "ext_cb").?;
+    const go_b = snap.findDefinition("lib/target_b.ex", "go").?;
+    const inner_helper = snap.findDefinition("lib/target_b.ex", "inner_helper").?;
+    const local_cb = elixirDefinitionInContainer(&snap, "App.SuiteTest", "local_cb", "function", "local_cb/1").?;
+    const helper = elixirDefinitionInContainer(&snap, "App.SuiteTest", "helper", "function", "helper/1").?;
+    const pat_fn = elixirDefinitionInContainer(&snap, "App.SuiteTest", "pat_fn", "function", "pat_fn/0").?;
+    const guard_fn = elixirDefinitionInContainer(&snap, "App.SuiteTest", "guard_fn", "function", "guard_fn/1").?;
+    const timeout_fn = elixirDefinitionInContainer(&snap, "App.SuiteTest", "timeout_fn", "function", "timeout_fn/0").?;
+    const msg_fn = elixirDefinitionInContainer(&snap, "App.SuiteTest", "msg_fn", "function", "msg_fn/0").?;
+
+    const setup_all_def = elixirDefinitionInContainer(&snap, "App.SuiteTest", "setup_all", "callback", "setup_all/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, setup_all_def, go_a));
+
+    const setup_mod = elixirDefinitionInContainer(&snap, "App.SuiteTest", "setup", "callback", "setup/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, setup_mod, local_cb));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, setup_mod, ext_cb));
+
+    const stub = elixirDefinitionInContainer(&snap, "App.SuiteTest", "test pending stub", "test", "test pending stub/1").?;
+    try testing.expectEqualStrings("public", stub.extension.get("elixir.visibility").?);
+
+    const assertions_test = elixirDefinitionInContainer(
+        &snap,
+        "App.SuiteTest",
+        "test assertions and receive patterns",
+        "test",
+        "test assertions and receive patterns/1",
+    ).?;
+    // `T.go(x)` inside `assert ... == 2` resolved, and subsequent `helper(1..4)` all resolved.
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, assertions_test, go_a));
+    try testing.expectEqual(@as(usize, 4), countElixirCallFacts(&snap, assertions_test, helper));
+    // `pat_fn()` inside `assert_receive` / `refute_received` patterns is NOT walked!
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, assertions_test, pat_fn));
+    // `guard_fn(x)` walked in test head guard + `assert_receive` `when` guard => 2 calls!
+    try testing.expectEqual(@as(usize, 2), countElixirCallFacts(&snap, assertions_test, guard_fn));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, assertions_test, timeout_fn));
+    try testing.expectEqual(@as(usize, 2), countElixirCallFacts(&snap, assertions_test, msg_fn));
+
+    // `describe "group \"a\""` decoded escapes and isolated inner `alias` + `import`.
+    const setup_desc = elixirDefinitionInContainer(&snap, "App.SuiteTest", "setup", "callback", "setup (group \"a\")/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, setup_desc, go_b));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, setup_desc, go_a));
+
+    const desc_test = elixirDefinitionInContainer(
+        &snap,
+        "App.SuiteTest",
+        "test group \"a\" isolated scope",
+        "test",
+        "test group \"a\" isolated scope/1",
+    ).?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, desc_test, inner_helper));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, desc_test, go_b));
+
+    // `after describe` reverts to module-level `T -> App.TargetA` and has no `inner_helper` import.
+    const after_desc = elixirDefinitionInContainer(&snap, "App.SuiteTest", "test after describe", "test", "test after describe/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, after_desc, go_a));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, after_desc, go_b));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, after_desc, inner_helper));
+
+    // Duplicate `test "dup"` marks `elixir.split = "true"` and reports diagnostic; interpolated `test` withheld.
+    const dup_test = elixirDefinitionInContainer(&snap, "App.SuiteTest", "test dup", "test", "test dup/1").?;
+    try testing.expectEqualStrings("true", dup_test.extension.get("elixir.split").?);
+    try testing.expect(hasDiagnostic(&snap, "duplicate ExUnit `test` `test dup`"));
+    try testing.expect(hasDiagnostic(&snap, "1 module-body `test`"));
+}
+
+test "elixir resolves closed open and filtered imports while rejecting leading underscores and Kernel or local conflicts" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/open_imports_closed.ex",
+        \\defmodule HelpersA do
+        \\  def alpha(x), do: x
+        \\  def excluded(x), do: x
+        \\  def shared(x), do: x
+        \\  def clash(x), do: x
+        \\  def _hidden(x), do: x
+        \\  def to_string(x), do: x
+        \\  defmacro mac_a(ast), do: ast
+        \\  def sigil_x(term, _mods), do: term
+        \\end
+        \\
+        \\defmodule HelpersB do
+        \\  def beta(x), do: x
+        \\  def shared(x), do: x
+        \\  defmacro mac_b(ast), do: ast
+        \\end
+        \\
+        \\defmodule OpenConsumer do
+        \\  import HelpersA, except: [excluded: 1]
+        \\  import HelpersB, only: :functions
+        \\
+        \\  def clash(x), do: x
+        \\  def local_clean(x), do: x
+        \\
+        \\  def exercise(x) do
+        \\    y = x |> alpha() |> beta()
+        \\    if y > 0 do
+        \\      local_clean(y)
+        \\    end
+        \\    mac_a(local_clean(x))
+        \\  end
+        \\  def neg_excluded(x), do: excluded(x)
+        \\  def neg_shared(x), do: shared(x)
+        \\  def neg_clash(x), do: clash(x)
+        \\  def neg_hidden(x), do: _hidden(x)
+        \\  def neg_kernel(x), do: to_string(x)
+        \\  def neg_mac_b(x), do: mac_b(local_clean(x))
+        \\end
+        \\
+        \\defmodule FilteredModes do
+        \\  import HelpersB, only: :macros
+        \\  import HelpersA, only: :sigils
+        \\  def pos(x) do
+        \\    _ = sigil_x(x, [])
+        \\    mac_b(x)
+        \\  end
+        \\  def neg_fn(x), do: beta(x)
+        \\end
+        \\
+        \\defmodule ExplicitUnderscore do
+        \\  import HelpersA, only: [_hidden: 1, to_string: 1]
+        \\  def run(x), do: {_hidden(x), to_string(x)}
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snap = try graph.publish();
+    defer snap.deinit();
+
+    const alpha = elixirDefinitionInContainer(&snap, "HelpersA", "alpha", "function", "alpha/1").?;
+    const excluded = elixirDefinitionInContainer(&snap, "HelpersA", "excluded", "function", "excluded/1").?;
+    const hidden = elixirDefinitionInContainer(&snap, "HelpersA", "_hidden", "function", "_hidden/1").?;
+    const h_to_string = elixirDefinitionInContainer(&snap, "HelpersA", "to_string", "function", "to_string/1").?;
+    const mac_a = elixirDefinitionInContainer(&snap, "HelpersA", "mac_a", "macro", "mac_a/1").?;
+    const sigil_x = elixirDefinitionInContainer(&snap, "HelpersA", "sigil_x", "function", "sigil_x/2").?;
+    const beta = elixirDefinitionInContainer(&snap, "HelpersB", "beta", "function", "beta/1").?;
+    const mac_b = elixirDefinitionInContainer(&snap, "HelpersB", "mac_b", "macro", "mac_b/1").?;
+    const local_clash = elixirDefinitionInContainer(&snap, "OpenConsumer", "clash", "function", "clash/1").?;
+    const local_clean = elixirDefinitionInContainer(&snap, "OpenConsumer", "local_clean", "function", "local_clean/1").?;
+    const exercise = elixirDefinitionInContainer(&snap, "OpenConsumer", "exercise", "function", "exercise/1").?;
+
+    // Closed open imports keep `|>` and `if` (`Rule 4`) active!
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, exercise, alpha));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, exercise, beta));
+    // `local_clean` walked inside `if`, and NOT walked inside `mac_a(...)`!
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, exercise, local_clean));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, exercise, mac_a));
+
+    // `HelpersB` was imported with `only: :functions`, so `mac_b` was NOT imported!
+    const neg_mac_b = elixirDefinitionInContainer(&snap, "OpenConsumer", "neg_mac_b", "function", "neg_mac_b/1").?;
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, neg_mac_b, mac_b));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, neg_mac_b, local_clean));
+
+    // Negatives: `except:`, multi-import ambiguity (`shared`), local conflict (`clash`), leading `_` (`_hidden`), and `Kernel` collision (`to_string`).
+    const neg_excluded = elixirDefinitionInContainer(&snap, "OpenConsumer", "neg_excluded", "function", "neg_excluded/1").?;
+    const neg_shared = elixirDefinitionInContainer(&snap, "OpenConsumer", "neg_shared", "function", "neg_shared/1").?;
+    const neg_clash = elixirDefinitionInContainer(&snap, "OpenConsumer", "neg_clash", "function", "neg_clash/1").?;
+    const neg_hidden = elixirDefinitionInContainer(&snap, "OpenConsumer", "neg_hidden", "function", "neg_hidden/1").?;
+    const neg_kernel = elixirDefinitionInContainer(&snap, "OpenConsumer", "neg_kernel", "function", "neg_kernel/1").?;
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, neg_excluded, excluded));
+    try expectElixirCallUnresolved(&snap, neg_shared, "shared", "open or ambiguous");
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, neg_clash, local_clash));
+    try expectElixirCallUnresolved(&snap, neg_clash, "clash", "conflicts with an imported callable");
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, neg_hidden, hidden));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, neg_kernel, h_to_string));
+    try expectElixirCallUnresolved(&snap, neg_kernel, "to_string", "collides with auto-imported `Kernel`");
+
+    // `only: :macros` imports `mac_b` (not `beta`); `only: :sigils` imports `sigil_x`.
+    const filt_pos = elixirDefinitionInContainer(&snap, "FilteredModes", "pos", "function", "pos/1").?;
+    const filt_neg = elixirDefinitionInContainer(&snap, "FilteredModes", "neg_fn", "function", "neg_fn/1").?;
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, filt_neg, beta));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, filt_pos, mac_b));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, filt_pos, sigil_x));
+
+    // Explicit `only: [_hidden: 1, to_string: 1]` resolves `_hidden/1`, while `to_string/1` STILL collides with `Kernel`!
+    const exp_run = elixirDefinitionInContainer(&snap, "ExplicitUnderscore", "run", "function", "run/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, exp_run, hidden));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, exp_run, h_to_string));
+    try expectElixirCallUnresolved(&snap, exp_run, "to_string", "collides with auto-imported `Kernel`");
 }
 
 test "Swift signatures keep overload identities across body edits and report changed ones as lost" {

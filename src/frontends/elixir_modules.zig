@@ -61,17 +61,20 @@ fn isElixirFact(graph: *Graph, id: model.EntityId) bool {
     return std.mem.eql(u8, fact.producer.name, elixir.capabilities.producer.name);
 }
 
-/// One current `defmodule` fact established by a compiled `.ex` unit.
+/// One current `defmodule` or `defprotocol` fact established by a compiled
+/// `.ex` unit.
 pub const DeclaredModule = struct {
     canonical_name: []const u8,
     entity: model.EntityId,
+    role: []const u8,
     unit: model.SourceUnitId,
     exports_closed: bool,
     ambiguous_arities_raw: []const u8,
 };
 
-/// Current `defmodule` facts established by `unit` when `unit` is a live `.ex`
-/// Elixir source unit. Stale, failed, or `.exs` units yield nothing.
+/// Current `defmodule` and `defprotocol` facts established by `unit` when
+/// `unit` is a live `.ex` Elixir source unit. Stale, failed, or `.exs` units
+/// yield nothing.
 pub fn providerModulesOf(
     graph: *Graph,
     unit: model.SourceUnitId,
@@ -90,7 +93,9 @@ pub fn providerModulesOf(
         const entity = graph.entity(id) orelse continue;
         if (!entity.isLive() or entity.kind != .definition) continue;
         if (entity.identity.language != .elixir) continue;
-        if (!std.mem.eql(u8, entity.identity.role, "defmodule")) continue;
+        const is_container = std.mem.eql(u8, entity.identity.role, "defmodule") or
+            std.mem.eql(u8, entity.identity.role, "defprotocol");
+        if (!is_container) continue;
         if (!std.mem.eql(u8, entity.extension.namespace, "elixir")) continue;
         const canonical = entity.extension.get("elixir.module") orelse continue;
         if (canonical.len == 0) continue;
@@ -101,6 +106,7 @@ pub fn providerModulesOf(
         try out.append(gpa, .{
             .canonical_name = canonical,
             .entity = id,
+            .role = entity.identity.role,
             .unit = unit,
             .exports_closed = std.mem.eql(u8, exports_val, "closed"),
             .ambiguous_arities_raw = ambig_raw,
@@ -108,9 +114,9 @@ pub fn providerModulesOf(
     }
 }
 
-/// Canonical Elixir module names attached to any definition in `unit`, used on
-/// path relocation (`recordRenames`) so moving a file across `lib/`, `test/`,
-/// `apps/<app>/`, or `.ex`/`.exs` notifies every reader of its modules.
+/// Canonical Elixir module names attached to any container definition in `unit`,
+/// used on path relocation (`recordRenames`) so moving a file across `lib/`,
+/// `test/`, `apps/<app>/`, or `.ex`/`.exs` notifies every reader of its modules.
 pub fn anyModuleNamesOf(
     graph: *Graph,
     unit: model.SourceUnitId,
@@ -127,7 +133,9 @@ pub fn anyModuleNamesOf(
     for (definitions.items) |id| {
         const entity = graph.entity(id) orelse continue;
         if (entity.kind != .definition or entity.identity.language != .elixir) continue;
-        if (!std.mem.eql(u8, entity.identity.role, "defmodule")) continue;
+        const is_container = std.mem.eql(u8, entity.identity.role, "defmodule") or
+            std.mem.eql(u8, entity.identity.role, "defprotocol");
+        if (!is_container) continue;
         const canonical = entity.extension.get("elixir.module") orelse continue;
         if (canonical.len == 0) continue;
         var seen = false;
@@ -245,6 +253,7 @@ fn callablesOfModule(
 pub const Aspect = struct {
     module: []const u8,
     callable: []const u8,
+    role: []const u8 = "",
     count: u32,
     arity: u32 = 0,
     min_arity: u32 = 0,
@@ -257,6 +266,7 @@ pub const Aspect = struct {
     pub fn sameDescriptor(a: Aspect, b: Aspect) bool {
         return std.mem.eql(u8, a.module, b.module) and
             std.mem.eql(u8, a.callable, b.callable) and
+            std.mem.eql(u8, a.role, b.role) and
             a.arity == b.arity and
             a.min_arity == b.min_arity and
             a.exports_closed == b.exports_closed and
@@ -306,12 +316,15 @@ pub fn aspectsOf(
         if (canonical.len == 0) continue;
         if (!isElixirFact(graph, id)) continue;
 
-        if (std.mem.eql(u8, entity.identity.role, "defmodule")) {
+        if (std.mem.eql(u8, entity.identity.role, "defmodule") or
+            std.mem.eql(u8, entity.identity.role, "defprotocol"))
+        {
             const exports_val = entity.extension.get(elixir.exports_label_key) orelse "open";
             const ambig_raw = entity.extension.get(elixir.ambiguous_arities_key) orelse "";
             try upsertAspect(gpa, out, .{
                 .module = canonical,
                 .callable = "",
+                .role = entity.identity.role,
                 .count = 1,
                 .exports_closed = std.mem.eql(u8, exports_val, "closed"),
                 .ambiguous_arities = ambig_raw,
@@ -409,22 +422,24 @@ pub const Modules = struct {
         }
     }
 
-    /// Remembers that `unit` asked about `module.callable`, at both callable and
-    /// module granularities.
+    /// Remembers that `unit` asked about `module` (when `callable_name` is
+    /// empty) or `module.callable`, at module and optional callable
+    /// granularities.
     pub fn noteReader(
         self: *Modules,
         unit: model.SourceUnitId,
         module_name: []const u8,
         callable_name: []const u8,
     ) Allocator.Error!void {
-        if (module_name.len == 0 or callable_name.len == 0) return;
+        if (module_name.len == 0) return;
+        try self.add(&self.module_readers, module_name, unit);
+        if (callable_name.len == 0) return;
         var buffer: std.ArrayList(u8) = .empty;
         defer buffer.deinit(self.gpa);
         try buffer.appendSlice(self.gpa, module_name);
         try buffer.append(self.gpa, 0);
         try buffer.appendSlice(self.gpa, callable_name);
         try self.add(&self.pairs, buffer.items, unit);
-        try self.add(&self.module_readers, module_name, unit);
     }
 
     /// Units that may read `module.callable` (or any callable of `module` when
@@ -512,6 +527,8 @@ pub const Modules = struct {
                 try entries.append(allocator, .{
                     .name = mod_name,
                     .resolution = .{ .unique = .{
+                        .entity = chosen.entity,
+                        .role = chosen.role,
                         .unit = chosen.unit,
                         .exports_closed = chosen.exports_closed,
                         .ambiguous_arities = ambig_spans,
