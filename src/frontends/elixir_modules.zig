@@ -69,6 +69,7 @@ pub const DeclaredModule = struct {
     role: []const u8,
     unit: model.SourceUnitId,
     exports_closed: bool,
+    has_struct: bool,
     ambiguous_arities_raw: []const u8,
 };
 
@@ -102,6 +103,7 @@ pub fn providerModulesOf(
         if (!isElixirFact(graph, id)) continue;
 
         const exports_val = entity.extension.get(elixir.exports_label_key) orelse "open";
+        const struct_val = entity.extension.get(elixir.struct_label_key) orelse "false";
         const ambig_raw = entity.extension.get(elixir.ambiguous_arities_key) orelse "";
         try out.append(gpa, .{
             .canonical_name = canonical,
@@ -109,6 +111,7 @@ pub fn providerModulesOf(
             .role = entity.identity.role,
             .unit = unit,
             .exports_closed = std.mem.eql(u8, exports_val, "closed"),
+            .has_struct = std.mem.eql(u8, struct_val, "true"),
             .ambiguous_arities_raw = ambig_raw,
         });
     }
@@ -227,6 +230,7 @@ fn callablesOfModule(
             arity;
         const vis = entity.extension.get(elixir.visibility_key) orelse "private";
         const split_val = entity.extension.get(elixir.split_key) orelse "false";
+        const construct_val = entity.extension.get("elixir.construct") orelse "";
 
         try callables.append(allocator, .{
             .name = name,
@@ -234,6 +238,7 @@ fn callablesOfModule(
             .min_arity = min_arity,
             .is_public = std.mem.eql(u8, vis, "public"),
             .is_function = is_function,
+            .is_guard = std.mem.eql(u8, construct_val, "defguard") or std.mem.eql(u8, construct_val, "defguardp"),
             .split = std.mem.eql(u8, split_val, "true"),
             .target = .{ .entity = id, .provider = unit },
         });
@@ -258,9 +263,11 @@ pub const Aspect = struct {
     arity: u32 = 0,
     min_arity: u32 = 0,
     exports_closed: bool = false,
+    has_struct: bool = false,
     ambiguous_arities: []const u8 = "",
     is_public: bool = false,
     is_function: bool = false,
+    is_guard: bool = false,
     split: bool = false,
 
     pub fn sameDescriptor(a: Aspect, b: Aspect) bool {
@@ -270,9 +277,11 @@ pub const Aspect = struct {
             a.arity == b.arity and
             a.min_arity == b.min_arity and
             a.exports_closed == b.exports_closed and
+            a.has_struct == b.has_struct and
             std.mem.eql(u8, a.ambiguous_arities, b.ambiguous_arities) and
             a.is_public == b.is_public and
             a.is_function == b.is_function and
+            a.is_guard == b.is_guard and
             a.split == b.split;
     }
 
@@ -320,6 +329,7 @@ pub fn aspectsOf(
             std.mem.eql(u8, entity.identity.role, "defprotocol"))
         {
             const exports_val = entity.extension.get(elixir.exports_label_key) orelse "open";
+            const struct_val = entity.extension.get(elixir.struct_label_key) orelse "false";
             const ambig_raw = entity.extension.get(elixir.ambiguous_arities_key) orelse "";
             try upsertAspect(gpa, out, .{
                 .module = canonical,
@@ -327,6 +337,7 @@ pub fn aspectsOf(
                 .role = entity.identity.role,
                 .count = 1,
                 .exports_closed = std.mem.eql(u8, exports_val, "closed"),
+                .has_struct = std.mem.eql(u8, struct_val, "true"),
                 .ambiguous_arities = ambig_raw,
             });
             continue;
@@ -346,6 +357,7 @@ pub fn aspectsOf(
             arity;
         const vis = entity.extension.get(elixir.visibility_key) orelse "private";
         const split_val = entity.extension.get(elixir.split_key) orelse "false";
+        const construct_val = entity.extension.get("elixir.construct") orelse "";
 
         try upsertAspect(gpa, out, .{
             .module = canonical,
@@ -355,6 +367,7 @@ pub fn aspectsOf(
             .min_arity = min_arity,
             .is_public = std.mem.eql(u8, vis, "public"),
             .is_function = is_function,
+            .is_guard = std.mem.eql(u8, construct_val, "defguard") or std.mem.eql(u8, construct_val, "defguardp"),
             .split = std.mem.eql(u8, split_val, "true"),
         });
     }
@@ -531,6 +544,7 @@ pub const Modules = struct {
                         .role = chosen.role,
                         .unit = chosen.unit,
                         .exports_closed = chosen.exports_closed,
+                        .has_struct = chosen.has_struct,
                         .ambiguous_arities = ambig_spans,
                         .callables = callables,
                     } },

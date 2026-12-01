@@ -2706,12 +2706,19 @@ test "elixir records unresolved reasons, designators, nested scoping, and non-ca
     }
     try testing.expectEqual(@as(usize, 2), empty_name_calls);
 
-    // Non-calls (`state.field`, `opts[:key]`, `~c"abc"`, `&outer_only/0`, bare
-    // `outer_only`, and `quote do outer_only() end`) produced no call or ref.
+    // Non-calls (`state.field`, `opts[:key]`, `~c"abc"`, bare `outer_only`, and
+    // `quote do outer_only() end`) produce no call, while `&outer_only/0`
+    // resolves as a `REFERENCES` fact (ADR 020 §3) rather than a `CALLS` claim.
     try testing.expect(elixirUnresolvedCall(&snapshot, exercise, "field") == null);
     const outer_only = elixirDefinitionInContainer(&snapshot, "Outer", "outer_only", "function", "outer_only/0").?;
     try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snapshot, exercise, outer_only));
-    try testing.expectEqual(@as(usize, 0), snapshot.countRelationships(.{ .kind = .references }));
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .references,
+        .source = exercise.id,
+        .target = outer_only.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{ .kind = .references }));
     try testing.expect(hasDiagnostic(&snapshot, "1 `quote` inside a clause body"));
 
     // Nested module resolves `same()` to `Inner.same/0` and leaves `outer_only()` unresolved.
@@ -2735,7 +2742,20 @@ test "elixir releases partially collected clause runs on allocation failure" {
         .id = @enumFromInt(0),
         .language = .elixir,
         .path = "probe.ex",
-        .bytes = "defmodule Probe do\n  def run(), do: :ok\nend\n",
+        .bytes =
+        \\defprotocol ProbeProto do
+        \\  def fmt(x)
+        \\end
+        \\defmodule Probe do
+        \\  defstruct [v: 1]
+        \\  defguard ok(x) when is_integer(x)
+        \\  def run(x) when ok(x), do: {%Probe{v: x}, &run/1}
+        \\  defimpl ProbeProto do
+        \\    def fmt(s), do: s.v
+        \\  end
+        \\end
+        \\
+        ,
     } };
     var parser = try ts.Parser.init(.elixir);
     defer parser.deinit();
@@ -3688,6 +3708,336 @@ test "elixir resolves closed open and filtered imports while rejecting leading u
     try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, exp_run, hidden));
     try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, exp_run, h_to_string));
     try expectElixirCallUnresolved(&snap, exp_run, "to_string", "collides with auto-imported `Kernel`");
+}
+
+fn countElixirRefFacts(snapshot: *const core.Snapshot, from: model.Entity, to: model.Entity) usize {
+    return snapshot.countRelationships(.{ .kind = .references, .source = from.id, .target = to.id, .resolution = .fact });
+}
+
+fn elixirUnresolvedRef(snapshot: *const core.Snapshot, from: model.Entity, designator: []const u8) ?model.Assertion {
+    var refs = snapshot.relationships(.{ .kind = .references, .source = from.id, .designator = designator });
+    while (refs.next()) |r| {
+        if (!r.resolution.isFact()) return r;
+    }
+    return null;
+}
+
+fn expectElixirRefUnresolved(snapshot: *const core.Snapshot, from: model.Entity, designator: []const u8, fragment: []const u8) !void {
+    const r = elixirUnresolvedRef(snapshot, from, designator) orelse {
+        std.debug.print("expected unresolved reference `{s}` from `{s}`\n", .{ designator, from.identity.name orelse "?" });
+        return error.TestExpectedReference;
+    };
+    if (std.mem.indexOf(u8, r.resolution.unresolved.explanation, fragment) == null) {
+        std.debug.print("ref {s}: unexpected explanation: {s}\n", .{ designator, r.resolution.unresolved.explanation });
+        return error.TestUnexpectedExplanation;
+    }
+}
+
+test "elixir resolves function captures, defguard/defguardp, defstruct/defexception, and %Struct{} references" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/stage2_features.ex",
+        \\defmodule Clock do
+        \\  def now, do: 100
+        \\  def default_lim, do: 50
+        \\  def transform(a, b \\ 1), do: a + b
+        \\  defp secret(x), do: x
+        \\  defmacro pub_mac(ast), do: ast
+        \\  defguard pub_guard(x) when is_integer(x) and x > 0
+        \\end
+        \\
+        \\defmodule ImpSource do
+        \\  def imported_fn(x), do: x
+        \\end
+        \\
+        \\defmodule PlainNoStruct do
+        \\  def ping, do: :pong
+        \\end
+        \\
+        \\defmodule UntrustedStruct do
+        \\  defstruct [:x]
+        \\  use UnknownSchema
+        \\end
+        \\
+        \\defmodule PreMsgError do
+        \\  def message(_), do: "pre"
+        \\  defexception [:code]
+        \\  def check(e), do: message(e)
+        \\end
+        \\
+        \\defmodule PostMsgError do
+        \\  defexception [:code]
+        \\  def message(_), do: "post"
+        \\  def check(e), do: message(e)
+        \\end
+        \\
+        \\defmodule DefaultError do
+        \\  defexception [:message]
+        \\  def check(e), do: message(e)
+        \\end
+        \\
+        \\defmodule Account do
+        \\  alias Clock, as: C
+        \\  import ImpSource
+        \\
+        \\  defstruct [id: 0, created_at: C.now()]
+        \\
+        \\  defguard zero_ok when 0 == 0
+        \\  defguard bounded(x, max \\ C.default_lim()) when is_integer(x) and x <= max
+        \\  defguardp priv_guard(x) when is_integer(x) and x >= 0
+        \\  defguard bad_body(x), do: x
+        \\  defguard bad_pat(1) when true
+        \\
+        \\  def pub_self(x), do: x
+        \\  defp local_fn(x), do: x
+        \\  defmacrop local_mac(ast), do: ast
+        \\
+        \\  def captures_unreq do
+        \\    {&local_fn/1, &local_mac/1, &priv_guard/1, &imported_fn/1, &C.transform/1, &__MODULE__.pub_self/1, &C.pub_mac/1, &C.pub_guard/1, &C.secret/1, &+/2, &Kernel.+/2}
+        \\  end
+        \\
+        \\  require C
+        \\  def captures_req(x) do
+        \\    anon_div = &((&1 + local_fn(x)) / 2)
+        \\    {anon_div, &C.pub_mac/1, &C.pub_guard/1}
+        \\  end
+        \\
+        \\  def guard_preserves_scope(x) when bounded(x) and priv_guard(x) do
+        \\    C.pub_guard(x)
+        \\    if zero_ok() do
+        \\      C.now()
+        \\    end
+        \\  end
+        \\
+        \\  def structs(existing, x) do
+        \\    s1 = %Account{id: local_fn(x)}
+        \\    s2 = %__MODULE__{s1 | id: 2}
+        \\    s3 = %existing{id: local_fn(x)}
+        \\    _ = {%PlainNoStruct{}, %UntrustedStruct{}, %UnindexedStruct{}}
+        \\    {s2, s3}
+        \\  end
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snap = try graph.publish();
+    defer snap.deinit();
+
+    const clock_now = elixirDefinitionInContainer(&snap, "Clock", "now", "function", "now/0").?;
+    const default_lim = elixirDefinitionInContainer(&snap, "Clock", "default_lim", "function", "default_lim/0").?;
+    const transform = elixirDefinitionInContainer(&snap, "Clock", "transform", "function", "transform/2").?;
+    const pub_mac = elixirDefinitionInContainer(&snap, "Clock", "pub_mac", "macro", "pub_mac/1").?;
+    const pub_guard = elixirDefinitionInContainer(&snap, "Clock", "pub_guard", "macro", "pub_guard/1").?;
+    const imported_fn = elixirDefinitionInContainer(&snap, "ImpSource", "imported_fn", "function", "imported_fn/1").?;
+
+    const account_mod = elixirDefinition(&snap, "Account", "defmodule", null).?;
+    try testing.expectEqualStrings("true", account_mod.extension.get("elixir.struct").?);
+    try testing.expectEqualStrings("closed", account_mod.extension.get("elixir.exports").?);
+
+    const account_struct = elixirDefinitionInContainer(&snap, "Account", "__struct__", "struct", "__struct__/0").?;
+    try testing.expectEqualStrings("defstruct", account_struct.extension.get("elixir.construct").?);
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, account_struct, clock_now));
+
+    // `defguard` / `defguardp` metadata, default expression walking, and invalid forms rejected.
+    const zero_ok = elixirDefinitionInContainer(&snap, "Account", "zero_ok", "macro", "zero_ok/0").?;
+    const bounded = elixirDefinitionInContainer(&snap, "Account", "bounded", "macro", "bounded/2").?;
+    const priv_guard = elixirDefinitionInContainer(&snap, "Account", "priv_guard", "macro", "priv_guard/1").?;
+    try testing.expectEqualStrings("defguard", zero_ok.extension.get("elixir.construct").?);
+    try testing.expectEqualStrings("defguard", bounded.extension.get("elixir.construct").?);
+    try testing.expectEqualStrings("1", bounded.extension.get("elixir.min_arity").?);
+    try testing.expectEqualStrings("defguardp", priv_guard.extension.get("elixir.construct").?);
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, bounded, default_lim));
+    try testing.expect(elixirDefinitionInContainer(&snap, "Account", "bad_body", "macro", "bad_body/1") == null);
+    try testing.expect(elixirDefinitionInContainer(&snap, "Account", "bad_pat", "macro", "bad_pat/1") == null);
+    try testing.expect(hasDiagnostic(&snap, "2 module-body `defguard`"));
+
+    // `defexception` pre/post user `def message/1` resolves without splitting, while injected default stays withheld.
+    const pre_msg = elixirDefinitionInContainer(&snap, "PreMsgError", "message", "function", "message/1").?;
+    const pre_chk = elixirDefinitionInContainer(&snap, "PreMsgError", "check", "function", "check/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, pre_chk, pre_msg));
+    const post_msg = elixirDefinitionInContainer(&snap, "PostMsgError", "message", "function", "message/1").?;
+    const post_chk = elixirDefinitionInContainer(&snap, "PostMsgError", "check", "function", "check/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, post_chk, post_msg));
+    const def_chk = elixirDefinitionInContainer(&snap, "DefaultError", "check", "function", "check/1").?;
+    try expectElixirCallUnresolved(&snap, def_chk, "message", "conditionally or dynamically defines");
+
+    // Captures without `require C`: local/imported/remote functions resolve; remote macro & guard require `require`!
+    const local_fn = elixirDefinitionInContainer(&snap, "Account", "local_fn", "function", "local_fn/1").?;
+    const local_mac = elixirDefinitionInContainer(&snap, "Account", "local_mac", "macro", "local_mac/1").?;
+    const pub_self = elixirDefinitionInContainer(&snap, "Account", "pub_self", "function", "pub_self/1").?;
+    const caps_unreq = elixirDefinitionInContainer(&snap, "Account", "captures_unreq", "function", "captures_unreq/0").?;
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, caps_unreq, local_fn));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, caps_unreq, local_mac));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, caps_unreq, priv_guard));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, caps_unreq, imported_fn));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, caps_unreq, transform));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, caps_unreq, pub_self));
+    try testing.expectEqual(@as(usize, 0), countElixirRefFacts(&snap, caps_unreq, pub_mac));
+    try testing.expectEqual(@as(usize, 0), countElixirRefFacts(&snap, caps_unreq, pub_guard));
+    try expectElixirRefUnresolved(&snap, caps_unreq, "pub_mac", "not required");
+    try expectElixirRefUnresolved(&snap, caps_unreq, "pub_guard", "not required");
+    try expectElixirRefUnresolved(&snap, caps_unreq, "secret", "private");
+    try testing.expectEqualStrings("C", elixirUnresolvedRef(&snap, caps_unreq, "pub_mac").?.claim.relationship.target.designator.qualifier.?);
+
+    // Captures after `require C` + `&((&1 + local_fn(x)) / 2)` division anonymous capture!
+    const caps_req = elixirDefinitionInContainer(&snap, "Account", "captures_req", "function", "captures_req/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, caps_req, local_fn));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, caps_req, pub_mac));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, caps_req, pub_guard));
+
+    // Calling `defguard` / `defguardp` does NOT taint subsequent `if` or alias `C.now()`.
+    const guard_scope = elixirDefinitionInContainer(&snap, "Account", "guard_preserves_scope", "function", "guard_preserves_scope/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, guard_scope, bounded));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, guard_scope, priv_guard));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, guard_scope, pub_guard));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, guard_scope, zero_ok));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, guard_scope, clock_now));
+
+    // `%Account{}` and `%__MODULE__{}` emit 2 `REFERENCES` facts to `Account`, `%existing{}` emits 0, and field calls walk!
+    const structs_fn = elixirDefinitionInContainer(&snap, "Account", "structs", "function", "structs/2").?;
+    try testing.expectEqual(@as(usize, 2), countElixirRefFacts(&snap, structs_fn, account_mod));
+    try testing.expectEqual(@as(usize, 2), countElixirCallFacts(&snap, structs_fn, local_fn));
+    try expectElixirRefUnresolved(&snap, structs_fn, "PlainNoStruct", "does not declare a covered");
+    try expectElixirRefUnresolved(&snap, structs_fn, "UntrustedStruct", "untrusted macro");
+    try expectElixirRefUnresolved(&snap, structs_fn, "UnindexedStruct", "not established");
+    try testing.expectEqual(@as(usize, 3), snap.countRelationships(.{
+        .kind = .references,
+        .source = structs_fn.id,
+        .resolution = .unresolved,
+    }));
+}
+
+test "elixir indexes defprotocol signatures and single-target and inline defimpl containers" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/protocols.ex",
+        \\defprotocol App.Serializable do
+        \\  @doc "encodes item"
+        \\  @fallback_to_any true
+        \\  def encode(item, opts \\ [])
+        \\end
+        \\
+        \\defmodule App.NotAProto do
+        \\  def nope(x), do: x
+        \\end
+        \\
+        \\defmodule App.User do
+        \\  defstruct [:name]
+        \\  def format_name(u), do: u.name
+        \\end
+        \\
+        \\defimpl App.Serializable, for: App.User do
+        \\  def encode(u, _opts), do: App.User.format_name(u)
+        \\end
+        \\
+        \\defimpl App.Serializable, for: Integer do
+        \\  def encode(i, _opts), do: i
+        \\end
+        \\
+        \\defimpl App.Serializable, for: [Atom, BitString] do
+        \\  def encode(x, _opts), do: x
+        \\end
+        \\
+        \\defimpl App.Serializable do
+        \\  def encode(x, _opts), do: x
+        \\end
+        \\
+        \\defimpl App.NotAProto, for: App.User do
+        \\  def nope(u), do: u
+        \\end
+        \\
+        \\defmodule App.Outer do
+        \\  defprotocol InnerProto do
+        \\    def tag(x)
+        \\  end
+        \\
+        \\  defmodule SubItem do
+        \\    defstruct [:k]
+        \\    defimpl App.Serializable do
+        \\      def encode(s, _opts), do: s.k
+        \\    end
+        \\  end
+        \\
+        \\  defimpl InnerProto, for: SubItem do
+        \\    def tag(s), do: s.k
+        \\  end
+        \\
+        \\  def dispatch(x) do
+        \\    {App.Serializable.encode(x), InnerProto.tag(x), &App.Serializable.encode/1}
+        \\  end
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snap = try graph.publish();
+    defer snap.deinit();
+
+    const ser_proto = elixirDefinition(&snap, "App.Serializable", "defprotocol", null).?;
+    try testing.expectEqualStrings("App.Serializable", ser_proto.extension.get("elixir.module").?);
+    try testing.expectEqualStrings("closed", ser_proto.extension.get("elixir.exports").?);
+    const proto_encode = elixirDefinitionInContainer(&snap, "App.Serializable", "encode", "function", "encode/2").?;
+    try testing.expectEqualStrings("1", proto_encode.extension.get("elixir.min_arity").?);
+
+    const user_mod = elixirDefinition(&snap, "App.User", "defmodule", null).?;
+    const fmt_name = elixirDefinitionInContainer(&snap, "App.User", "format_name", "function", "format_name/1").?;
+
+    // Top-level `defimpl App.Serializable, for: App.User` references BOTH protocol and struct module!
+    const user_impl = elixirDefinition(&snap, "App.Serializable.App.User", "defimpl", null).?;
+    try testing.expectEqualStrings("App.Serializable.App.User", user_impl.extension.get("elixir.module").?);
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, user_impl, ser_proto));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, user_impl, user_mod));
+    const user_impl_encode = elixirDefinitionInContainer(&snap, "App.Serializable.App.User", "encode", "function", "encode/2").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, user_impl_encode, fmt_name));
+
+    // Built-in `for: Integer` references `App.Serializable` and emits NO unresolved reference for `Integer`!
+    const int_impl = elixirDefinition(&snap, "App.Serializable.Integer", "defimpl", null).?;
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, int_impl, ser_proto));
+    try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+        .kind = .references,
+        .source = int_impl.id,
+        .resolution = .unresolved,
+    }));
+
+    // Multi-target `for: [Atom, BitString]` and top-level `defimpl` without `for:` reported as `2 top-level defimpl`!
+    try testing.expect(hasDiagnostic(&snap, "2 top-level `defimpl`"));
+
+    // `defimpl App.NotAProto, for: App.User` rejects `defmodule` as protocol target!
+    const bad_proto_impl = elixirDefinition(&snap, "App.NotAProto.App.User", "defimpl", null).?;
+    try expectElixirRefUnresolved(&snap, bad_proto_impl, "App.NotAProto", "not a `defprotocol`");
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, bad_proto_impl, user_mod));
+
+    // Nested `InnerProto` (`App.Outer.InnerProto`), inline `defimpl App.Serializable` inside `SubItem`,
+    // and nested `defimpl InnerProto, for: SubItem` (`App.Outer.InnerProto.App.Outer.SubItem` — NOT double-prefixed!).
+    const inner_proto = elixirDefinition(&snap, "InnerProto", "defprotocol", null).?;
+    try testing.expectEqualStrings("App.Outer.InnerProto", inner_proto.extension.get("elixir.module").?);
+    const inner_tag = elixirDefinitionInContainer(&snap, "InnerProto", "tag", "function", "tag/1").?;
+
+    const sub_item = elixirDefinition(&snap, "SubItem", "defmodule", null).?;
+    const inline_impl = elixirDefinition(&snap, "App.Serializable", "defimpl", null).?;
+    try testing.expectEqualStrings("App.Serializable.App.Outer.SubItem", inline_impl.extension.get("elixir.module").?);
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, inline_impl, ser_proto));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, inline_impl, sub_item));
+
+    const nested_impl = elixirDefinition(&snap, "InnerProto.SubItem", "defimpl", null).?;
+    try testing.expectEqualStrings("App.Outer.InnerProto.App.Outer.SubItem", nested_impl.extension.get("elixir.module").?);
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, nested_impl, inner_proto));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, nested_impl, sub_item));
+
+    // Protocol calls and captures strictly target `defprotocol` signatures, NEVER guessing a `defimpl`!
+    const dispatch = elixirDefinitionInContainer(&snap, "App.Outer", "dispatch", "function", "dispatch/1").?;
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, dispatch, proto_encode));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, dispatch, user_impl_encode));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, dispatch, inner_tag));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, dispatch, proto_encode));
+    try testing.expectEqual(@as(usize, 0), snap.countApproximateAssertions());
 }
 
 test "Swift signatures keep overload identities across body edits and report changed ones as lost" {

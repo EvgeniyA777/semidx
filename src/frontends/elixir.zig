@@ -1,16 +1,21 @@
 //! Elixir frontend.
 //!
-//! Implements the [ADR 016](../../docs/adr/016_add_minimal_elixir_frontend.md)
-//! and [ADR 019](../../docs/adr/019_elixir_cross_unit_calls_and_module_narrowings.md)
-//! slices: modules (`defmodule`), clause runs of functions (`def`/`defp`),
-//! macros (`defmacro`/`defmacrop`), and `defdelegate` definitions with
-//! `name/arity` signatures, containment via `DEFINES`, lexical `alias`,
-//! `require`, and `import ..., only:` resolution, narrowed Rule 5 required-module
+//! Implements the [ADR 016](../../docs/adr/016_add_minimal_elixir_frontend.md),
+//! [ADR 019](../../docs/adr/019_elixir_cross_unit_calls_and_module_narrowings.md),
+//! and [ADR 020](../../docs/adr/020_elixir_exunit_open_imports_captures_and_protocols.md)
+//! slices: modules (`defmodule`), protocols (`defprotocol`), single-target
+//! protocol implementations (`defimpl`), clause runs of functions (`def`/`defp`),
+//! macros (`defmacro`/`defmacrop`), guards (`defguard`/`defguardp`), and
+//! `defdelegate` definitions with `name/arity` signatures, structs and
+//! exceptions (`defstruct`/`defexception`), `ExUnit.Case` tests and callbacks,
+//! containment via `DEFINES`, lexical `alias`, `require`, and closed open/
+//! filtered/`only:` `import` resolution, narrowed Rule 5 required-module
 //! tracking, isolated module-level `if`/`unless`/`for` regions, the pinned
 //! Elixir 1.19.5 OTP/`ExUnit.Case` `use` allowlist, and same-unit plus
-//! cross-unit `CALLS` facts within Mix visibility boundaries. Everything outside
-//! the slice is reported as unsupported or unresolved rather than approximated,
-//! and Elixir vocabulary stays in the `elixir` extension namespace.
+//! cross-unit `CALLS` and `REFERENCES` facts within Mix visibility boundaries.
+//! Everything outside the slice is reported as unsupported or unresolved rather
+//! than approximated, and Elixir vocabulary stays in the `elixir` extension
+//! namespace.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -26,6 +31,7 @@ pub const grammar: ts.Grammar = .elixir;
 pub const version = std.fmt.comptimePrint("plan-023.0+ts-abi{d}", .{ts.runtime_abi_version});
 
 pub const exports_label_key = "elixir.exports";
+pub const struct_label_key = "elixir.struct";
 pub const ambiguous_arities_key = "elixir.ambiguous_arities";
 pub const visibility_key = "elixir.visibility";
 pub const split_key = "elixir.split";
@@ -33,19 +39,21 @@ pub const split_key = "elixir.split";
 pub const capabilities: contract.Capabilities = .{
     .language = .elixir,
     .producer = .{ .name = "frontend.elixir", .version = version },
-    .entity_roles = &.{ "defmodule", "function", "macro", "test", "callback" },
-    .relationship_kinds = &.{ .defines, .calls },
-    .coverage_note = "`defmodule` calls with an alias head at top level or " ++
-        "directly inside another covered module, consecutive clause runs of " ++
-        "`def`, `defp`, `defmacro`, and `defmacrop` with identifier heads, " ++
-        "`defdelegate` definitions, and `ExUnit.Case` `test`, `setup`, and " ++
-        "`setup_all` definitions; calls in established code positions of " ++
-        "covered clauses, tests, and callbacks (including `ExUnit.Assertions` " ++
-        "expression arguments and isolated `if`/`unless`/`for` clause regions), " ++
-        "resolving local calls, closed open/filtered/`only:` `import` calls, " ++
-        "`defdelegate` targets, and alias/`__MODULE__` remote calls within " ++
+    .entity_roles = &.{ "defmodule", "defprotocol", "defimpl", "function", "macro", "test", "callback", "struct" },
+    .relationship_kinds = &.{ .defines, .calls, .references },
+    .coverage_note = "`defmodule`, `defprotocol` (with bodyless `def` signatures), " ++
+        "and single-target or inline `defimpl` containers (`REFERENCES` to " ++
+        "protocol and target module), consecutive clause runs of `def`, `defp`, " ++
+        "`defmacro`, `defmacrop`, `defguard`, and `defguardp` with identifier " ++
+        "heads, `defdelegate` definitions, `defstruct`/`defexception` struct " ++
+        "definitions, and `ExUnit.Case` `test`, `setup`, and `setup_all` " ++
+        "definitions; calls, `&fun/arity` and `&Mod.fun/arity` captures, and " ++
+        "`%Struct{}` references in established code positions (including " ++
+        "`ExUnit.Assertions` expression arguments and isolated `if`/`unless`/" ++
+        "`for` clause regions), resolving local, closed open/filtered/`only:` " ++
+        "`import`, `defdelegate`, and alias/`__MODULE__` remote targets within " ++
         "the unit and across visible `.ex` units; unmatched, conflicting, " ++
-        "ambiguous, out-of-scope, dynamic, anonymous, and `super` calls stay " ++
+        "ambiguous, out-of-scope, dynamic, anonymous, and `super` targets stay " ++
         "unresolved, and every other form is unsupported",
 };
 
@@ -65,6 +73,7 @@ pub const ExternalCallable = struct {
     min_arity: u32,
     is_public: bool,
     is_function: bool,
+    is_guard: bool = false,
     split: bool,
     target: contract.ExternalTarget,
 };
@@ -75,6 +84,7 @@ pub const ExternalModule = union(enum) {
         role: []const u8,
         unit: model.SourceUnitId,
         exports_closed: bool,
+        has_struct: bool = false,
         ambiguous_arities: []const AritySpan,
         callables: []const ExternalCallable,
     },
@@ -164,6 +174,8 @@ pub const Construct = enum {
     defp,
     defmacro,
     defmacrop,
+    defguard,
+    defguardp,
     defdelegate,
 
     fn fromClauseName(name: []const u8) ?Construct {
@@ -171,6 +183,8 @@ pub const Construct = enum {
         if (std.mem.eql(u8, name, "defp")) return .defp;
         if (std.mem.eql(u8, name, "defmacro")) return .defmacro;
         if (std.mem.eql(u8, name, "defmacrop")) return .defmacrop;
+        if (std.mem.eql(u8, name, "defguard")) return .defguard;
+        if (std.mem.eql(u8, name, "defguardp")) return .defguardp;
         return null;
     }
 
@@ -181,21 +195,32 @@ pub const Construct = enum {
     pub fn role(self: Construct) []const u8 {
         return switch (self) {
             .def, .defp, .defdelegate => "function",
-            .defmacro, .defmacrop => "macro",
+            .defmacro, .defmacrop, .defguard, .defguardp => "macro",
         };
     }
 
     pub fn isFunction(self: Construct) bool {
         return switch (self) {
             .def, .defp, .defdelegate => true,
-            .defmacro, .defmacrop => false,
+            .defmacro, .defmacrop, .defguard, .defguardp => false,
         };
+    }
+
+    pub fn isGuard(self: Construct) bool {
+        return switch (self) {
+            .defguard, .defguardp => true,
+            else => false,
+        };
+    }
+
+    pub fn isExpansionFree(self: Construct) bool {
+        return self.isFunction() or self.isGuard();
     }
 
     pub fn isPublic(self: Construct) bool {
         return switch (self) {
-            .def, .defmacro, .defdelegate => true,
-            .defp, .defmacrop => false,
+            .def, .defmacro, .defguard, .defdelegate => true,
+            .defp, .defmacrop, .defguardp => false,
         };
     }
 };
@@ -647,6 +672,8 @@ fn isAnyKernelExport(name: []const u8, arity: u32) bool {
 
 fn isKnownModuleLevelForm(name: []const u8) bool {
     return std.mem.eql(u8, name, "defmodule") or
+        std.mem.eql(u8, name, "defprotocol") or
+        std.mem.eql(u8, name, "defimpl") or
         std.mem.eql(u8, name, "def") or
         std.mem.eql(u8, name, "defp") or
         std.mem.eql(u8, name, "defmacro") or
@@ -660,6 +687,21 @@ fn isKnownModuleLevelForm(name: []const u8) bool {
         std.mem.eql(u8, name, "defguard") or
         std.mem.eql(u8, name, "defguardp") or
         std.mem.eql(u8, name, "defoverridable");
+}
+
+fn isBuiltinProtocolTarget(canonical_name: []const u8) bool {
+    return std.mem.eql(u8, canonical_name, "Any") or
+        std.mem.eql(u8, canonical_name, "Atom") or
+        std.mem.eql(u8, canonical_name, "BitString") or
+        std.mem.eql(u8, canonical_name, "Float") or
+        std.mem.eql(u8, canonical_name, "Function") or
+        std.mem.eql(u8, canonical_name, "Integer") or
+        std.mem.eql(u8, canonical_name, "List") or
+        std.mem.eql(u8, canonical_name, "Map") or
+        std.mem.eql(u8, canonical_name, "PID") or
+        std.mem.eql(u8, canonical_name, "Port") or
+        std.mem.eql(u8, canonical_name, "Reference") or
+        std.mem.eql(u8, canonical_name, "Tuple");
 }
 
 const AliasBinding = struct {
@@ -969,12 +1011,47 @@ fn firstAliasSegment(normalized: []const u8) []const u8 {
     return normalized;
 }
 
+const ContainerKind = enum {
+    defmodule,
+    defprotocol,
+    defimpl,
+
+    fn role(self: ContainerKind) []const u8 {
+        return @tagName(self);
+    }
+
+    fn construct(self: ContainerKind) []const u8 {
+        return @tagName(self);
+    }
+};
+
+const ImplHeader = struct {
+    call_node: ts.Node,
+    proto_node: ts.Node,
+    for_node: ?ts.Node,
+    parent_defmodule_index: ?u32 = null,
+    scope: LexScope = .{},
+};
+
 const ParsedModule = struct {
+    kind: ContainerKind = .defmodule,
     written_alias: []const u8,
+    impl_proto_node: ?ts.Node = null,
+    impl_for_node: ?ts.Node = null,
     body_kind: union(enum) {
         do_block: ts.Node,
         expr: ts.Node,
     },
+};
+
+const StructDef = struct {
+    construct: []const u8,
+    is_exception: bool,
+    node: ts.Node,
+    fields_expr: ts.Node,
+    scope: LexScope,
+    entity_index: u32 = 0,
+    split_or_conflict: bool = false,
 };
 
 const ClauseBody = union(enum) {
@@ -1061,10 +1138,14 @@ const NestedModulePending = struct {
 };
 
 const ModuleRecord = struct {
+    kind: ContainerKind = .defmodule,
     written: []const u8,
     established_name: ?[]const u8,
     module_index: u32,
     untrusted_form: ?[]const u8,
+    has_struct: bool = false,
+    struct_def: ?StructDef = null,
+    impl_header: ?ImplHeader = null,
     runs: []ClauseRun,
     ex_unit_defs: []ExUnitDef,
     withheld_arities: []const AritySpan,
@@ -1141,45 +1222,57 @@ pub fn analyze(
     var top_scope: LexScope = .{};
     var top_alias_tainted = false;
 
-    // Pass 1: collect every covered module and its runs across the whole unit,
-    // emitting entities and `DEFINES` edges before walking calls so forward
-    // and sibling module calls inside the unit have `.local` entity indices.
+    // Pass 1: collect every covered module, protocol, and implementation across
+    // the whole unit, emitting entities and `DEFINES` edges before walking calls
+    // and references so forward and sibling targets inside the unit have `.local`
+    // entity indices.
     var forms = root.namedChildren();
     while (forms.next()) |node| {
         if (isComment(node)) continue;
-        if (parseModule(node, source)) |parsed| {
+        if (try parseContainer(arena, node, source, false)) |parsed| {
             if (top_scope.untrusted_form) |reason| {
                 withheld_module = true;
                 try builder.addDiagnostic(.unsupported_construct, try builder.print(
-                    "module declaration withheld because `{s}` may change defmodule meaning",
-                    .{reason},
+                    "module declaration withheld because `{s}` may change {s} meaning",
+                    .{ reason, parsed.kind.construct() },
                 ));
                 continue;
             }
-            const established = try establishTopModuleName(
-                arena,
-                parsed.written_alias,
-                top_scope,
-                top_alias_tainted,
-                builder,
-            );
+            var eff_top_scope = top_scope;
+            if (top_alias_tainted) eff_top_scope.unknown_alias_binding = true;
+            const established = switch (parsed.kind) {
+                .defmodule, .defprotocol => try establishTopModuleName(
+                    arena,
+                    parsed.written_alias,
+                    top_scope,
+                    top_alias_tainted,
+                    builder,
+                ),
+                .defimpl => if (try establishDefimplNameScratch(arena, parsed, eff_top_scope, null, source)) |s|
+                    try builder.dupe(s)
+                else
+                    null,
+            };
             try collectModuleTree(
                 &state,
                 node,
                 parsed,
                 .unit_container,
+                null,
                 &.{},
                 established,
-                top_scope,
+                eff_top_scope,
             );
-            // A top-level `defmodule First.Rest` (not `Elixir.`-prefixed) also
-            // binds `First` in top-level script scope if needed by later forms.
-            if (established) |est| {
-                const norm = try normalizeAliasText(arena, parsed.written_alias);
-                if (!std.mem.startsWith(u8, norm, "Elixir.")) {
-                    const first = firstAliasSegment(norm);
-                    const est_first = firstAliasSegment(est);
-                    top_scope.aliases = try putAliasBinding(arena, top_scope.aliases, first, est_first);
+            // A top-level `defmodule` or `defprotocol` `First.Rest` (not
+            // `Elixir.`-prefixed) also binds `First` in top-level script scope.
+            if (parsed.kind != .defimpl) {
+                if (established) |est| {
+                    const norm = try normalizeAliasText(arena, parsed.written_alias);
+                    if (!std.mem.startsWith(u8, norm, "Elixir.")) {
+                        const first = firstAliasSegment(norm);
+                        const est_first = firstAliasSegment(est);
+                        top_scope.aliases = try putAliasBinding(arena, top_scope.aliases, first, est_first);
+                    }
                 }
             }
             continue;
@@ -1198,8 +1291,8 @@ pub fn analyze(
         }
     }
 
-    // Pass 2: walk calls in every module whose `Kernel` meaning stayed
-    // established, and emit `defdelegate` outgoing call claims.
+    // Pass 2: walk calls and references in every container whose `Kernel`
+    // meaning stayed established.
     for (state.modules.items) |*mod_rec| {
         if (mod_rec.untrusted_form) |reason| {
             try builder.addDiagnostic(.unsupported_construct, try builder.print(
@@ -1207,6 +1300,12 @@ pub fn analyze(
                 .{ mod_rec.written, reason },
             ));
             continue;
+        }
+        if (mod_rec.impl_header) |ih| {
+            try walkImplHeaderRefs(&state, mod_rec.module_index, ih);
+        }
+        if (mod_rec.struct_def) |sd| {
+            try walkStructDef(&state, mod_rec, sd);
         }
         for (mod_rec.runs) |run| {
             if (run.delegate) |del_info| {
@@ -1258,19 +1357,26 @@ pub fn referencedPairs(
     var forms = root.namedChildren();
     while (forms.next()) |node| {
         if (isComment(node)) continue;
-        if (parseModule(node, source)) |parsed| {
+        if (try parseContainer(arena, node, source, false)) |parsed| {
             if (top_scope.untrusted_form != null) continue;
-            const established = try establishTopModuleNameScratch(
-                arena,
-                parsed.written_alias,
-                top_scope,
-                top_alias_tainted,
-            );
-            try collectModulePairs(allocator, arena, node, parsed, established, top_scope, source, &pairs);
-            if (established) |est| {
-                const norm = try normalizeAliasText(arena, parsed.written_alias);
-                if (!std.mem.startsWith(u8, norm, "Elixir.")) {
-                    top_scope.aliases = try putAliasBinding(arena, top_scope.aliases, firstAliasSegment(norm), firstAliasSegment(est));
+            var eff_top_scope = top_scope;
+            if (top_alias_tainted) eff_top_scope.unknown_alias_binding = true;
+            const established = switch (parsed.kind) {
+                .defmodule, .defprotocol => try establishTopModuleNameScratch(
+                    arena,
+                    parsed.written_alias,
+                    top_scope,
+                    top_alias_tainted,
+                ),
+                .defimpl => try establishDefimplNameScratch(arena, parsed, eff_top_scope, null, source),
+            };
+            try collectModulePairs(allocator, arena, node, parsed, established, eff_top_scope, source, &pairs);
+            if (parsed.kind != .defimpl) {
+                if (established) |est| {
+                    const norm = try normalizeAliasText(arena, parsed.written_alias);
+                    if (!std.mem.startsWith(u8, norm, "Elixir.")) {
+                        top_scope.aliases = try putAliasBinding(arena, top_scope.aliases, firstAliasSegment(norm), firstAliasSegment(est));
+                    }
                 }
             }
             continue;
@@ -1347,6 +1453,7 @@ fn collectModulePairs(
 
     var runs: std.ArrayList(ClauseRun) = .empty;
     var ex_unit_defs: std.ArrayList(ExUnitDef) = .empty;
+    var struct_def: ?StructDef = null;
     var active_run: ?usize = null;
     var withheld_arities: std.ArrayList(AritySpan) = .empty;
     var injected_callbacks: std.ArrayList(NameArity) = .empty;
@@ -1357,14 +1464,16 @@ fn collectModulePairs(
         .do_block => |block| {
             var children = block.namedChildren();
             while (children.next()) |form| {
-                try collectModuleFormScratch(
+                try collectContainerFormScratch(
                     null,
                     arena,
                     source,
                     form,
+                    parsed.kind,
                     established_name,
                     &runs,
                     &ex_unit_defs,
+                    &struct_def,
                     &active_run,
                     &withheld_arities,
                     &injected_callbacks,
@@ -1379,14 +1488,16 @@ fn collectModulePairs(
             if (std.mem.eql(u8, expr.kind(), "block")) {
                 var children = expr.namedChildren();
                 while (children.next()) |form| {
-                    try collectModuleFormScratch(
+                    try collectContainerFormScratch(
                         null,
                         arena,
                         source,
                         form,
+                        parsed.kind,
                         established_name,
                         &runs,
                         &ex_unit_defs,
+                        &struct_def,
                         &active_run,
                         &withheld_arities,
                         &injected_callbacks,
@@ -1397,14 +1508,16 @@ fn collectModulePairs(
                     );
                 }
             } else {
-                try collectModuleFormScratch(
+                try collectContainerFormScratch(
                     null,
                     arena,
                     source,
                     expr,
+                    parsed.kind,
                     established_name,
                     &runs,
                     &ex_unit_defs,
+                    &struct_def,
                     &active_run,
                     &withheld_arities,
                     &injected_callbacks,
@@ -1419,6 +1532,24 @@ fn collectModulePairs(
     if (module_scope.untrusted_form == null) module_scope.untrusted_form = inherited_scope.untrusted_form;
 
     if (module_scope.untrusted_form == null) {
+        if (parsed.kind == .defimpl) {
+            if (parsed.impl_proto_node) |pnode| {
+                if (try inherited_scope.resolveModuleNode(arena, pnode, source)) |pmod| {
+                    try appendUniquePair(out_alloc, pairs, pmod, "");
+                }
+            }
+            if (parsed.impl_for_node) |fnode| {
+                if (try inherited_scope.resolveModuleNode(arena, fnode, source)) |tmod| {
+                    try appendUniquePair(out_alloc, pairs, tmod, "");
+                }
+            }
+        }
+        if (struct_def) |sd| {
+            var sd_scope = sd.scope;
+            try appendScopeOpenImportModulePairs(out_alloc, sd_scope, pairs);
+            try scanInClauseDirectivesPassA(arena, sd.fields_expr, source, &sd_scope);
+            try scanExprPairs(out_alloc, arena, sd.fields_expr, sd_scope, source, pairs);
+        }
         try appendScopeOpenImportModulePairs(out_alloc, module_scope, pairs);
         for (runs.items) |run| {
             if (run.delegate) |del_info| {
@@ -1537,6 +1668,15 @@ fn scanExprPairs(
             }
             continue;
         }
+        if (std.mem.eql(u8, kind, "struct")) {
+            if (firstNonCommentChild(node)) |target_expr| {
+                if (!isRuntimeVarIdentifier(target_expr, source)) {
+                    if (try scope.resolveModuleNode(arena, target_expr, source)) |mod_name| {
+                        try appendUniquePair(out_alloc, pairs, mod_name, "");
+                    }
+                }
+            }
+        }
         if (std.mem.eql(u8, kind, "call")) {
             if (node.childByFieldName("target")) |target| {
                 const tk = target.kind();
@@ -1582,7 +1722,29 @@ fn scanExprPairs(
         if (std.mem.eql(u8, kind, "unary_operator")) {
             if (node.childByFieldName("operator")) |op_node| {
                 const op = op_node.text(source);
-                if (!std.mem.eql(u8, op, "@") and !std.mem.eql(u8, op, "&") and !std.mem.eql(u8, op, "^")) {
+                if (std.mem.eql(u8, op, "&")) {
+                    if (unaryOperand(node)) |operand| {
+                        if (std.mem.eql(u8, operand.kind(), "integer")) continue;
+                        if (parseCaptureRef(operand, source)) |cap| {
+                            switch (cap.target) {
+                                .unqualified => |cname| {
+                                    if (cap.arity) |ca| {
+                                        try emitUnqualifiedImportPairs(out_alloc, scope, cname, ca, pairs);
+                                    }
+                                },
+                                .remote => |rem| {
+                                    if (rem.right_is_ident) {
+                                        if (try scope.resolveModuleNode(arena, rem.left, source)) |mod_name| {
+                                            try appendUniquePair(out_alloc, pairs, mod_name, rem.right_name);
+                                        }
+                                    }
+                                    try scanExprPairs(out_alloc, arena, rem.left, scope, source, pairs);
+                                },
+                            }
+                            continue;
+                        }
+                    }
+                } else if (!std.mem.eql(u8, op, "@") and !std.mem.eql(u8, op, "^")) {
                     try emitUnqualifiedImportPairs(out_alloc, scope, op, 1, pairs);
                 }
             }
@@ -1600,6 +1762,7 @@ fn collectModuleTree(
     module_node: ts.Node,
     parsed: ParsedModule,
     parent_target: contract.LocalRef,
+    parent_defmodule_index: ?u32,
     parent_path: []const []const u8,
     established_name: ?[]const u8,
     inherited_scope: LexScope,
@@ -1614,6 +1777,7 @@ fn collectModuleTree(
 
     var runs: std.ArrayList(ClauseRun) = .empty;
     var ex_unit_defs: std.ArrayList(ExUnitDef) = .empty;
+    var struct_def: ?StructDef = null;
     var active_run: ?usize = null;
     var withheld_arities: std.ArrayList(AritySpan) = .empty;
     var injected_callbacks: std.ArrayList(NameArity) = .empty;
@@ -1623,14 +1787,16 @@ fn collectModuleTree(
         .do_block => |block| {
             var forms = block.namedChildren();
             while (forms.next()) |form| {
-                try collectModuleFormScratch(
+                try collectContainerFormScratch(
                     state,
                     arena,
                     state.source,
                     form,
+                    parsed.kind,
                     established_name,
                     &runs,
                     &ex_unit_defs,
+                    &struct_def,
                     &active_run,
                     &withheld_arities,
                     &injected_callbacks,
@@ -1645,14 +1811,16 @@ fn collectModuleTree(
             if (std.mem.eql(u8, expr.kind(), "block")) {
                 var forms = expr.namedChildren();
                 while (forms.next()) |form| {
-                    try collectModuleFormScratch(
+                    try collectContainerFormScratch(
                         state,
                         arena,
                         state.source,
                         form,
+                        parsed.kind,
                         established_name,
                         &runs,
                         &ex_unit_defs,
+                        &struct_def,
                         &active_run,
                         &withheld_arities,
                         &injected_callbacks,
@@ -1663,14 +1831,16 @@ fn collectModuleTree(
                     );
                 }
             } else {
-                try collectModuleFormScratch(
+                try collectContainerFormScratch(
                     state,
                     arena,
                     state.source,
                     expr,
+                    parsed.kind,
                     established_name,
                     &runs,
                     &ex_unit_defs,
+                    &struct_def,
                     &active_run,
                     &withheld_arities,
                     &injected_callbacks,
@@ -1684,11 +1854,30 @@ fn collectModuleTree(
     }
     if (module_scope.untrusted_form == null) module_scope.untrusted_form = inherited_scope.untrusted_form;
 
-    const exports_closed = module_scope.untrusted_form == null;
+    if (parsed.kind == .defprotocol) {
+        if (!hasLocalCoveringRun(runs.items, "impl_for", 1)) {
+            try withheld_arities.append(arena, .{ .name = "impl_for", .min_arity = 1, .arity = 1 });
+        }
+        if (!hasLocalCoveringRun(runs.items, "impl_for!", 1)) {
+            try withheld_arities.append(arena, .{ .name = "impl_for!", .min_arity = 1, .arity = 1 });
+        }
+    } else if (struct_def) |sd| {
+        if (sd.is_exception) {
+            if (!hasLocalCoveringRun(runs.items, "exception", 1)) {
+                try withheld_arities.append(arena, .{ .name = "exception", .min_arity = 1, .arity = 1 });
+            }
+            if (!hasLocalCoveringRun(runs.items, "message", 1)) {
+                try withheld_arities.append(arena, .{ .name = "message", .min_arity = 1, .arity = 1 });
+            }
+        }
+    }
 
-    var labels_buf: [4]model.ExtensionLabel = undefined;
+    const exports_closed = module_scope.untrusted_form == null;
+    const has_valid_struct = exports_closed and struct_def != null and !struct_def.?.split_or_conflict;
+
+    var labels_buf: [5]model.ExtensionLabel = undefined;
     var label_count: usize = 0;
-    labels_buf[label_count] = .{ .key = "elixir.construct", .value = "defmodule" };
+    labels_buf[label_count] = .{ .key = "elixir.construct", .value = parsed.kind.construct() };
     label_count += 1;
     if (established_name) |full| {
         labels_buf[label_count] = .{ .key = "elixir.module", .value = try builder.dupe(full) };
@@ -1699,6 +1888,10 @@ fn collectModuleTree(
         .value = if (exports_closed) "closed" else "open",
     };
     label_count += 1;
+    if (has_valid_struct) {
+        labels_buf[label_count] = .{ .key = struct_label_key, .value = "true" };
+        label_count += 1;
+    }
     if (withheld_arities.items.len > 0) {
         labels_buf[label_count] = .{
             .key = ambiguous_arities_key,
@@ -1707,12 +1900,27 @@ fn collectModuleTree(
         label_count += 1;
     }
 
+    const container_method: []const u8 = switch (parsed.kind) {
+        .defmodule => if (parent_path.len == 0)
+            "`defmodule` call directly at the top level of the analyzed source unit"
+        else
+            "`defmodule` call directly in the `do` block of a covered Elixir module",
+        .defprotocol => if (parent_path.len == 0)
+            "`defprotocol` call directly at the top level of the analyzed source unit"
+        else
+            "`defprotocol` call directly in the `do` block of a covered Elixir module",
+        .defimpl => if (parent_path.len == 0)
+            "single-target `defimpl` call directly at the top level of the analyzed source unit"
+        else
+            "single-target or inline `defimpl` call directly in the `do` block of a covered Elixir module",
+    };
+
     const module_index = try builder.addEntity(.{
         .kind = .definition,
         .identity = .{
             .scope = state.scope,
             .language = .elixir,
-            .role = "defmodule",
+            .role = parsed.kind.role(),
             .name = written,
             .signature = null,
             .container_path = parent_path,
@@ -1722,12 +1930,7 @@ fn collectModuleTree(
             .namespace = "elixir",
             .labels = try builder.labels(labels_buf[0..label_count]),
         },
-        .resolution = .{ .fact = .{
-            .method = if (parent_path.len == 0)
-                "`defmodule` call directly at the top level of the analyzed source unit"
-            else
-                "`defmodule` call directly in the `do` block of a covered Elixir module",
-        } },
+        .resolution = .{ .fact = .{ .method = container_method } },
     });
     try builder.addRelationship(.{
         .kind = .defines,
@@ -1747,6 +1950,55 @@ fn collectModuleTree(
     @memcpy(child_path_buf[0..parent_path.len], parent_path);
     child_path_buf[parent_path.len] = written;
     const child_path = try builder.dupeSlice(child_path_buf);
+
+    if (exports_closed) {
+        if (struct_def) |*sd| {
+            var st_labels: [4]model.ExtensionLabel = undefined;
+            var st_label_count: usize = 0;
+            st_labels[st_label_count] = .{ .key = "elixir.construct", .value = sd.construct };
+            st_label_count += 1;
+            if (established_name) |full| {
+                st_labels[st_label_count] = .{ .key = "elixir.module", .value = try builder.dupe(full) };
+                st_label_count += 1;
+            }
+            st_labels[st_label_count] = .{ .key = visibility_key, .value = "public" };
+            st_label_count += 1;
+            if (sd.split_or_conflict) {
+                st_labels[st_label_count] = .{ .key = split_key, .value = "true" };
+                st_label_count += 1;
+            }
+            const st_entity = try builder.addEntity(.{
+                .kind = .definition,
+                .identity = .{
+                    .scope = state.scope,
+                    .language = .elixir,
+                    .role = "struct",
+                    .name = "__struct__",
+                    .signature = "__struct__/0",
+                    .container_path = child_path,
+                },
+                .evidence = evidenceOf(builder, sd.node.range(), "__struct__"),
+                .extension = .{
+                    .namespace = "elixir",
+                    .labels = try builder.labels(st_labels[0..st_label_count]),
+                },
+                .resolution = .{ .fact = .{
+                    .method = "`defstruct` or `defexception` declaration directly in the `do` block of a covered Elixir module",
+                } },
+            });
+            try builder.addRelationship(.{
+                .kind = .defines,
+                .source = .{ .entity = module_index },
+                .target = .{ .local = st_entity },
+                .evidence = evidenceOf(builder, sd.node.range(), "__struct__"),
+                .resolution = .{ .fact = .{
+                    .method = "declared directly in the `do` block of this Elixir module",
+                } },
+            });
+            sd.entity_index = st_entity;
+            state.definitions += 1;
+        }
+    }
 
     for (runs.items) |*run| {
         const name = try builder.dupe(run.name);
@@ -1794,7 +2046,9 @@ fn collectModuleTree(
                 .labels = try builder.labels(run_labels[0..run_label_count]),
             },
             .resolution = .{ .fact = .{
-                .method = if (run.construct == .defdelegate)
+                .method = if (parsed.kind == .defprotocol)
+                    "`def` protocol signature directly in the `do` block of a covered `defprotocol`"
+                else if (run.construct == .defdelegate)
                     "`defdelegate` declaration directly in the `do` block of a covered Elixir module"
                 else
                     "covered clause run directly in the `do` block of a covered Elixir module",
@@ -1813,7 +2067,7 @@ fn collectModuleTree(
         state.definitions += 1;
     }
 
-    if (module_scope.untrusted_form == null) {
+    if (exports_closed) {
         for (ex_unit_defs.items) |*ex_def| {
             const name = try builder.dupe(ex_def.name);
             const signature = try builder.dupe(ex_def.signature);
@@ -1872,23 +2126,37 @@ fn collectModuleTree(
         }
     }
 
+    const impl_header: ?ImplHeader = if (parsed.kind == .defimpl and parsed.impl_proto_node != null) .{
+        .call_node = module_node,
+        .proto_node = parsed.impl_proto_node.?,
+        .for_node = parsed.impl_for_node,
+        .parent_defmodule_index = parent_defmodule_index,
+        .scope = inherited_scope,
+    } else null;
+
     try state.modules.append(arena, .{
+        .kind = parsed.kind,
         .written = written,
         .established_name = if (established_name) |full| try builder.dupe(full) else null,
         .module_index = module_index,
         .untrusted_form = module_scope.untrusted_form,
+        .has_struct = has_valid_struct,
+        .struct_def = if (exports_closed) struct_def else null,
+        .impl_header = impl_header,
         .runs = runs.items,
-        .ex_unit_defs = if (module_scope.untrusted_form == null) ex_unit_defs.items else &.{},
+        .ex_unit_defs = if (exports_closed) ex_unit_defs.items else &.{},
         .withheld_arities = withheld_arities.items,
         .injected_callbacks = injected_callbacks.items,
     });
 
+    const child_defmod_idx: ?u32 = if (parsed.kind == .defmodule) module_index else null;
     for (nested_modules.items) |nested| {
         try collectModuleTree(
             state,
             nested.node,
             nested.parsed,
             .{ .entity = module_index },
+            child_defmod_idx,
             child_path,
             nested.established_name,
             nested.inherited_scope,
@@ -1907,14 +2175,119 @@ fn formatAritySpans(builder: *contract.BatchBuilder, spans: []const AritySpan) A
     return builder.dupe(buf.items);
 }
 
+fn collectContainerFormScratch(
+    state: ?*AnalyzeState,
+    arena: Allocator,
+    source: []const u8,
+    form: ts.Node,
+    container_kind: ContainerKind,
+    established_name: ?[]const u8,
+    runs: *std.ArrayList(ClauseRun),
+    ex_unit_defs: *std.ArrayList(ExUnitDef),
+    struct_def: *?StructDef,
+    active_run: *?usize,
+    withheld_arities: *std.ArrayList(AritySpan),
+    injected_callbacks: *std.ArrayList(NameArity),
+    nested_modules: *std.ArrayList(NestedModulePending),
+    module_scope: *LexScope,
+    uncovered: *Uncovered,
+    builder: ?*contract.BatchBuilder,
+) Allocator.Error!void {
+    if (container_kind == .defprotocol) {
+        return collectProtocolFormScratch(arena, source, form, runs, active_run, module_scope, uncovered, builder);
+    }
+    return collectModuleFormScratch(
+        state,
+        arena,
+        source,
+        form,
+        container_kind,
+        established_name,
+        runs,
+        ex_unit_defs,
+        struct_def,
+        active_run,
+        withheld_arities,
+        injected_callbacks,
+        nested_modules,
+        module_scope,
+        uncovered,
+        builder,
+    );
+}
+
+fn collectProtocolFormScratch(
+    arena: Allocator,
+    source: []const u8,
+    form: ts.Node,
+    runs: *std.ArrayList(ClauseRun),
+    active_run: *?usize,
+    module_scope: *LexScope,
+    uncovered: *Uncovered,
+    builder: ?*contract.BatchBuilder,
+) Allocator.Error!void {
+    if (isComment(form)) return;
+    if (moduleAttributeName(form, source)) |attr_name| {
+        if (std.mem.eql(u8, attr_name, "before_compile") and module_scope.untrusted_form == null) {
+            module_scope.untrusted_form = "@before_compile";
+        }
+        if (!isDocAttribute(attr_name) and !std.mem.eql(u8, attr_name, "fallback_to_any")) {
+            uncovered.note("module_attribute", .module_body);
+        }
+        return;
+    }
+
+    if (parseClause(form, source, false)) |base_clause| {
+        if (module_scope.untrusted_form != null) return;
+        active_run.* = null;
+        if (base_clause.construct == .def and base_clause.body == .none and base_clause.guard == null and base_clause.arity >= 1) {
+            var clause = base_clause;
+            clause.scope = module_scope.*;
+            for (runs.items) |*existing| {
+                if (existing.arity == clause.arity and std.mem.eql(u8, existing.name, clause.name)) {
+                    existing.split_or_conflict = true;
+                    if (builder) |b| {
+                        try b.addDiagnostic(.unsupported_construct, try b.print(
+                            "duplicate protocol `def` signature for `{s}/{d}`",
+                            .{ clause.name, clause.arity },
+                        ));
+                    }
+                    return;
+                }
+            }
+            var run: ClauseRun = .{
+                .construct = .def,
+                .name = clause.name,
+                .arity = clause.arity,
+                .min_arity = clause.min_arity,
+                .first_node = clause.node,
+                .last_node = clause.node,
+            };
+            try run.clauses.append(arena, clause);
+            try runs.append(arena, run);
+            return;
+        }
+        uncovered.note(base_clause.construct.tag(), .module_body);
+        return;
+    }
+
+    active_run.* = null;
+    const consumed = try observeScopeForm(arena, form, source, module_scope, null, null);
+    if (!consumed) {
+        uncovered.note(uncoveredKind(form, source), .module_body);
+    }
+}
+
 fn collectModuleFormScratch(
     state: ?*AnalyzeState,
     arena: Allocator,
     source: []const u8,
     form: ts.Node,
+    container_kind: ContainerKind,
     established_name: ?[]const u8,
     runs: *std.ArrayList(ClauseRun),
     ex_unit_defs: *std.ArrayList(ExUnitDef),
+    struct_def: *?StructDef,
     active_run: *?usize,
     withheld_arities: *std.ArrayList(AritySpan),
     injected_callbacks: *std.ArrayList(NameArity),
@@ -1935,14 +2308,17 @@ fn collectModuleFormScratch(
         return;
     }
 
-    if (parseModule(form, source)) |nested| {
+    if (try parseContainer(arena, form, source, container_kind == .defmodule)) |nested| {
         if (module_scope.untrusted_form != null) return;
         active_run.* = null;
-        const nested_established = try establishNestedModuleName(
-            arena,
-            nested.written_alias,
-            established_name,
-        );
+        const nested_established = switch (nested.kind) {
+            .defmodule, .defprotocol => try establishNestedModuleName(
+                arena,
+                nested.written_alias,
+                established_name,
+            ),
+            .defimpl => try establishDefimplNameScratch(arena, nested, module_scope.*, established_name, source),
+        };
         try nested_modules.append(arena, .{
             .node = form,
             .parsed = nested,
@@ -1950,17 +2326,38 @@ fn collectModuleFormScratch(
             .inherited_scope = module_scope.*,
         });
         // Elixir auto-aliases `First -> Outer.First` in `Outer` after a nested
-        // non-`Elixir.`-prefixed `defmodule First.Rest` (ADR 019 §1).
-        const norm = try normalizeAliasText(arena, nested.written_alias);
-        if (!std.mem.startsWith(u8, norm, "Elixir.")) {
-            const first = firstAliasSegment(norm);
-            const target = if (established_name) |est|
-                try std.fmt.allocPrint(arena, "{s}.{s}", .{ est, first })
-            else
-                null;
-            module_scope.aliases = try putAliasBinding(arena, module_scope.aliases, first, target);
+        // non-`Elixir.`-prefixed `defmodule` or `defprotocol` `First.Rest`.
+        if (nested.kind != .defimpl) {
+            const norm = try normalizeAliasText(arena, nested.written_alias);
+            if (!std.mem.startsWith(u8, norm, "Elixir.")) {
+                const first = firstAliasSegment(norm);
+                const target = if (established_name) |est|
+                    try std.fmt.allocPrint(arena, "{s}.{s}", .{ est, first })
+                else
+                    null;
+                module_scope.aliases = try putAliasBinding(arena, module_scope.aliases, first, target);
+            }
         }
         return;
+    }
+
+    if (container_kind == .defmodule) {
+        if (parseStructDef(form, source, module_scope.*)) |parsed_st| {
+            if (module_scope.untrusted_form != null) return;
+            active_run.* = null;
+            if (struct_def.*) |*existing_st| {
+                existing_st.split_or_conflict = true;
+                if (builder) |b| {
+                    try b.addDiagnostic(.unsupported_construct, try b.print(
+                        "duplicate `{s}` declaration in module",
+                        .{parsed_st.construct},
+                    ));
+                }
+            } else {
+                struct_def.* = parsed_st;
+            }
+            return;
+        }
     }
 
     if (parseClause(form, source, false)) |base_clause| {
@@ -3403,6 +3800,268 @@ const WalkItem = struct {
     piped_arg: ?ts.Node = null,
 };
 
+const ResolvedContainer = union(enum) {
+    resolved_local: u32,
+    resolved_external: contract.ExternalTarget,
+    not_found,
+    unresolved: []const u8,
+};
+
+fn resolveContainerEntity(
+    state: *AnalyzeState,
+    canonical_mod: []const u8,
+    expected_kind: ContainerKind,
+    require_struct: bool,
+) Allocator.Error!ResolvedContainer {
+    var local_found: ?*const ModuleRecord = null;
+    var local_count: usize = 0;
+    for (state.modules.items) |*m| {
+        const est = m.established_name orelse continue;
+        if (std.mem.eql(u8, est, canonical_mod)) {
+            local_found = m;
+            local_count += 1;
+        }
+    }
+
+    const ext_lookup = state.context.lookup(canonical_mod);
+    const ext_visible_count: usize = if (ext_lookup) |ext| switch (ext) {
+        .unique => 1,
+        .ambiguous => |n| n,
+        .out_of_scope => 0,
+    } else 0;
+    const ext_out_of_scope_count: usize = if (ext_lookup) |ext| switch (ext) {
+        .out_of_scope => |n| n,
+        else => 0,
+    } else 0;
+
+    const total_visible = local_count + ext_visible_count;
+    if (total_visible > 1) {
+        return .{ .unresolved = "more than one indexed Elixir module in scope establishes this module name, so the target is ambiguous" };
+    }
+    if (total_visible == 0) {
+        if (ext_out_of_scope_count > 0) {
+            return .{ .unresolved = "target Elixir module is declared only outside this unit's Mix visibility scope" };
+        }
+        return .not_found;
+    }
+
+    if (local_count == 1) {
+        const m = local_found.?;
+        if (m.kind != expected_kind) {
+            return .{ .unresolved = if (expected_kind == .defprotocol)
+                "target module in this unit is not a `defprotocol`"
+            else
+                "target container in this unit is not a `defmodule`" };
+        }
+        if (require_struct) {
+            if (m.untrusted_form != null) {
+                return .{ .unresolved = "target module contains an untrusted macro or directive that may alter its struct definition" };
+            }
+            if (!m.has_struct) {
+                return .{ .unresolved = "target module does not declare a covered `defstruct` or `defexception`" };
+            }
+        }
+        return .{ .resolved_local = m.module_index };
+    }
+
+    const ext_mod = ext_lookup.?.unique;
+    if (!std.mem.eql(u8, ext_mod.role, expected_kind.role())) {
+        return .{ .unresolved = if (expected_kind == .defprotocol)
+            "target module in visible `.ex` unit is not a `defprotocol`"
+        else
+            "target container in visible `.ex` unit is not a `defmodule`" };
+    }
+    if (require_struct) {
+        if (!ext_mod.exports_closed) {
+            return .{ .unresolved = "target module contains an untrusted macro or directive that may alter its struct definition" };
+        }
+        if (!ext_mod.has_struct) {
+            return .{ .unresolved = "target module does not declare a covered `defstruct` or `defexception`" };
+        }
+    }
+    try state.ensureProviderDependency(ext_mod.unit);
+    return .{ .resolved_external = .{ .entity = ext_mod.entity, .provider = ext_mod.unit } };
+}
+
+fn moduleNodeDesignator(
+    builder: *contract.BatchBuilder,
+    arena: Allocator,
+    node: ts.Node,
+    source: []const u8,
+    scope: LexScope,
+) Allocator.Error!model.Designator {
+    if (std.mem.eql(u8, node.kind(), "alias")) {
+        const norm = try normalizeAliasText(arena, node.text(source));
+        return .{ .name = try builder.dupe(norm) };
+    }
+    if (isModuleEnvNode(node, source)) {
+        if (scope.enclosing_module) |enc| {
+            return .{ .name = try builder.dupe(enc) };
+        }
+        return .{ .name = "" };
+    }
+    if (std.mem.eql(u8, node.kind(), "dot")) {
+        if (node.childByFieldName("right")) |right| {
+            if (std.mem.eql(u8, right.kind(), "alias")) {
+                const norm = try normalizeAliasText(arena, right.text(source));
+                return .{ .name = try builder.dupe(norm) };
+            }
+        }
+    }
+    if (extractPlainAtomName(node, source)) |atom_name| {
+        const clean = if (std.mem.startsWith(u8, atom_name, "Elixir.") and atom_name.len > "Elixir.".len)
+            atom_name["Elixir.".len..]
+        else
+            atom_name;
+        return .{ .name = try builder.dupe(clean) };
+    }
+    return .{ .name = "" };
+}
+
+fn walkImplHeaderRefs(
+    state: *AnalyzeState,
+    impl_entity_index: u32,
+    ih: ImplHeader,
+) Allocator.Error!void {
+    const builder = state.builder;
+    const arena = state.arena;
+    const source = state.source;
+
+    // 1. Reference to implemented `defprotocol`.
+    const proto_written = try builder.dupe(ih.proto_node.text(source));
+    const proto_desig = try moduleNodeDesignator(builder, arena, ih.proto_node, source, ih.scope);
+    if (try ih.scope.resolveModuleNode(arena, ih.proto_node, source)) |proto_mod| {
+        if (!std.mem.eql(u8, proto_mod, "Kernel")) {
+            switch (try resolveContainerEntity(state, proto_mod, .defprotocol, false)) {
+                .resolved_local => |loc_idx| {
+                    try builder.addRelationship(.{
+                        .kind = .references,
+                        .source = .{ .entity = impl_entity_index },
+                        .target = .{ .local = loc_idx },
+                        .evidence = evidenceOf(builder, ih.proto_node.range(), proto_written),
+                        .resolution = .{ .fact = .{
+                            .method = "`defimpl` protocol resolved through lexical module scope to the unique covered `defprotocol` in this unit",
+                        } },
+                    });
+                },
+                .resolved_external => |ext_target| {
+                    try builder.addRelationship(.{
+                        .kind = .references,
+                        .source = .{ .entity = impl_entity_index },
+                        .target = .{ .external = ext_target },
+                        .evidence = evidenceOf(builder, ih.proto_node.range(), proto_written),
+                        .resolution = .{ .fact = .{
+                            .method = "`defimpl` protocol resolved through lexical module scope to the unique covered `defprotocol` of a visible `.ex` unit",
+                        } },
+                    });
+                },
+                .not_found => {
+                    try emitUnresolvedReference(
+                        state,
+                        impl_entity_index,
+                        ih.proto_node,
+                        proto_written,
+                        proto_desig,
+                        "`defimpl` protocol is not established in any visible indexed Elixir unit",
+                    );
+                },
+                .unresolved => |reason| {
+                    try emitUnresolvedReference(state, impl_entity_index, ih.proto_node, proto_written, proto_desig, reason);
+                },
+            }
+        } else {
+            try emitUnresolvedReference(state, impl_entity_index, ih.proto_node, proto_written, proto_desig, "`Kernel` is not a protocol");
+        }
+    } else {
+        try emitUnresolvedReference(
+            state,
+            impl_entity_index,
+            ih.proto_node,
+            proto_written,
+            proto_desig,
+            "`defimpl` protocol alias binding could not be resolved",
+        );
+    }
+
+    // 2. Reference to target `defmodule` (inline enclosing `defmodule` or `for:` target).
+    if (ih.for_node) |for_node| {
+        const for_written = try builder.dupe(for_node.text(source));
+        const for_desig = try moduleNodeDesignator(builder, arena, for_node, source, ih.scope);
+        if (try ih.scope.resolveModuleNode(arena, for_node, source)) |target_mod| {
+            if (std.mem.eql(u8, target_mod, "Kernel")) return;
+            switch (try resolveContainerEntity(state, target_mod, .defmodule, false)) {
+                .resolved_local => |loc_idx| {
+                    try builder.addRelationship(.{
+                        .kind = .references,
+                        .source = .{ .entity = impl_entity_index },
+                        .target = .{ .local = loc_idx },
+                        .evidence = evidenceOf(builder, for_node.range(), for_written),
+                        .resolution = .{ .fact = .{
+                            .method = "`defimpl` `for:` target resolved through lexical module scope to the unique covered `defmodule` in this unit",
+                        } },
+                    });
+                },
+                .resolved_external => |ext_target| {
+                    try builder.addRelationship(.{
+                        .kind = .references,
+                        .source = .{ .entity = impl_entity_index },
+                        .target = .{ .external = ext_target },
+                        .evidence = evidenceOf(builder, for_node.range(), for_written),
+                        .resolution = .{ .fact = .{
+                            .method = "`defimpl` `for:` target resolved through lexical module scope to the unique covered `defmodule` of a visible `.ex` unit",
+                        } },
+                    });
+                },
+                .not_found => {
+                    if (!isBuiltinProtocolTarget(target_mod)) {
+                        try emitUnresolvedReference(
+                            state,
+                            impl_entity_index,
+                            for_node,
+                            for_written,
+                            for_desig,
+                            "`defimpl` `for:` target module is not established in any visible indexed Elixir unit",
+                        );
+                    }
+                },
+                .unresolved => |reason| {
+                    try emitUnresolvedReference(state, impl_entity_index, for_node, for_written, for_desig, reason);
+                },
+            }
+        } else {
+            try emitUnresolvedReference(
+                state,
+                impl_entity_index,
+                for_node,
+                for_written,
+                for_desig,
+                "`defimpl` `for:` target module or alias binding could not be resolved",
+            );
+        }
+    } else if (ih.parent_defmodule_index) |parent_idx| {
+        const call_written = try builder.dupe(ih.proto_node.text(source));
+        try builder.addRelationship(.{
+            .kind = .references,
+            .source = .{ .entity = impl_entity_index },
+            .target = .{ .local = parent_idx },
+            .evidence = evidenceOf(builder, ih.call_node.range(), call_written),
+            .resolution = .{ .fact = .{
+                .method = "inline `defimpl` without `:for` targets its enclosing `defmodule`",
+            } },
+        });
+    }
+}
+
+fn walkStructDef(
+    state: *AnalyzeState,
+    mod_rec: *const ModuleRecord,
+    sd: StructDef,
+) Allocator.Error!void {
+    var sd_scope = sd.scope;
+    try collectInClauseDirectives(state, mod_rec, sd.fields_expr, &sd_scope);
+    try walkCodeRoot(state, mod_rec, sd_scope, sd.entity_index, sd.fields_expr);
+}
+
 fn walkDelegateCalls(
     state: *AnalyzeState,
     mod_rec: *const ModuleRecord,
@@ -3668,6 +4327,22 @@ fn scanInClauseDirectivesPassA(
     try extra_imported.appendSlice(arena, scope.in_clause_imported);
 
     while (stack.pop()) |current| {
+        if (std.mem.eql(u8, current.kind(), "unary_operator")) {
+            if (current.childByFieldName("operator")) |op_node| {
+                if (std.mem.eql(u8, op_node.text(source), "&")) {
+                    if (unaryOperand(current)) |operand| {
+                        if (std.mem.eql(u8, operand.kind(), "integer")) continue;
+                        if (parseCaptureRef(operand, source)) |cap| {
+                            switch (cap.target) {
+                                .unqualified => {},
+                                .remote => |rem| try stack.append(arena, rem.left),
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         if (std.mem.eql(u8, current.kind(), "call")) {
             if (current.childByFieldName("target")) |target| {
                 if (std.mem.eql(u8, target.kind(), "identifier")) {
@@ -3860,6 +4535,22 @@ fn collectInClauseDirectives(
     while (stack.pop()) |item| {
         const current = item.node;
         const effective_byte = if (item.piped_arg) |p| p.range().start_byte else current.range().start_byte;
+        if (std.mem.eql(u8, current.kind(), "unary_operator")) {
+            if (current.childByFieldName("operator")) |op_node| {
+                if (std.mem.eql(u8, op_node.text(source), "&")) {
+                    if (unaryOperand(current)) |operand| {
+                        if (std.mem.eql(u8, operand.kind(), "integer")) continue;
+                        if (parseCaptureRef(operand, source)) |cap| {
+                            switch (cap.target) {
+                                .unqualified => {},
+                                .remote => |rem| try stack.append(arena, .{ .node = rem.left }),
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         if (std.mem.eql(u8, current.kind(), "call")) {
             if (current.childByFieldName("target")) |target| {
                 if (std.mem.eql(u8, target.kind(), "identifier")) {
@@ -3944,9 +4635,10 @@ fn mayRemoteCallExpandDirectives(
         if (!scope.mayModuleBeRequired(mod_name)) return false;
         if (!right_is_ident) return true;
         // Even when `mod_name` is required, a call that resolves to a covered
-        // public function (`def`/`defdelegate`) or an allowlisted stdlib
-        // assertion/callback function or macro cannot expand into directives.
-        if (try isKnownCrossModuleFunction(state, mod_name, right_name, arity)) return false;
+        // public function or guard (`def`/`defdelegate`/`defguard`) or an
+        // allowlisted stdlib assertion/callback function or macro cannot expand
+        // into lexical directives.
+        if (try isKnownExpansionFreeCrossModuleCallable(state, mod_name, right_name, arity, scope)) return false;
         if (lookupStdlibExports(mod_name, false)) |std_exports| {
             if (findStdlibExport(std_exports, right_name, arity)) |std_exp| {
                 if (std_exp.kind != .non_expr_macro) return false;
@@ -4253,20 +4945,20 @@ fn isExpansionFreeLocalCallee(
     if (std.mem.eql(u8, name, "use")) return false;
     if (classifySpecialForm(name, arity) != null) return true;
 
-    // Unconditional local `def`/`defp`/`defdelegate` run (never conditional
-    // `if`/`for` region spans, which may compile zero clauses).
+    // Unconditional local `def`/`defp`/`defdelegate`/`defguard`/`defguardp` run
+    // (never conditional `if`/`for` region spans, which may compile zero clauses).
     if (!mod_rec.hasWithheldArity(name, arity)) {
         var matches: usize = 0;
-        var all_fn = true;
+        var all_safe = true;
         for (mod_rec.runs) |run| {
             if (!std.mem.eql(u8, run.name, name)) continue;
             if (arity >= run.min_arity and arity <= run.arity) {
-                if (run.split_or_conflict or !run.construct.isFunction()) all_fn = false;
+                if (run.split_or_conflict or !run.construct.isExpansionFree()) all_safe = false;
                 matches += 1;
             }
         }
         if (matches == 1) {
-            if (all_fn and !(try hasImportedConflictWithLocal(state, scope, name, arity))) return true;
+            if (all_safe and !(try hasImportedConflictWithLocal(state, scope, name, arity))) return true;
             return false;
         }
         if (matches > 1) return false;
@@ -4279,7 +4971,7 @@ fn isExpansionFreeLocalCallee(
         .none => return isKernelRule4Target(name, arity),
         .unique_module => |um| {
             if (mod_rec.hasInjectedCallback(name, arity) or isAnyKernelExport(name, arity)) return false;
-            return isKnownCrossModuleFunction(state, um.module_name, name, arity);
+            return isKnownExpansionFreeCrossModuleCallable(state, um.module_name, name, arity, scope);
         },
         .unique_stdlib => |std_exp| {
             if (mod_rec.hasInjectedCallback(name, arity) or isAnyKernelExport(name, arity)) return false;
@@ -4290,37 +4982,42 @@ fn isExpansionFreeLocalCallee(
 }
 
 /// Checks without side-effecting diagnostics whether `(mod_name, fun, arity)`
-/// resolves uniquely to a covered public function (`def` or `defdelegate`).
-fn isKnownCrossModuleFunction(
+/// resolves uniquely to a covered public function or `defguard` (which cannot
+/// expand into `alias`/`import`/`require`/`use`).
+fn isKnownExpansionFreeCrossModuleCallable(
     state: *AnalyzeState,
     mod_name: []const u8,
     fun: []const u8,
     arity: u32,
+    scope: LexScope,
 ) Allocator.Error!bool {
-    const res = try resolveModuleCallable(state, mod_name, fun, arity, .{}, .function_probe);
+    const res = try resolveModuleCallable(state, mod_name, fun, arity, scope, .expansion_probe);
     return switch (res) {
-        .resolved_local => |loc| loc.is_function,
-        .resolved_external => |ext| ext.is_function,
+        .resolved_local => |loc| loc.is_function or loc.is_guard,
+        .resolved_external => |ext| ext.is_function or ext.is_guard,
         .unresolved => false,
     };
 }
 
 const CallSiteKind = enum {
     remote,
+    remote_capture,
     imported_only,
     imported_open,
     delegate,
-    function_probe,
+    expansion_probe,
 };
 
 const ResolvedCallable = union(enum) {
     resolved_local: struct {
         entity_index: u32,
         is_function: bool,
+        is_guard: bool = false,
     },
     resolved_external: struct {
         target: contract.ExternalTarget,
         is_function: bool,
+        is_guard: bool = false,
     },
     unresolved: []const u8,
 };
@@ -4363,7 +5060,8 @@ fn resolveModuleCallable(
             return .{ .unresolved = "target Elixir module is declared only outside this unit's Mix visibility scope" };
         }
         return .{ .unresolved = switch (site_kind) {
-            .remote, .function_probe => "remote call through an alias; no indexed Elixir module in scope establishes this module",
+            .remote, .expansion_probe => "remote call through an alias; no indexed Elixir module in scope establishes this module",
+            .remote_capture => "remote function capture through an alias; no indexed Elixir module in scope establishes this module",
             .imported_only => "imported call via `only:`; no indexed Elixir module in scope establishes the imported module",
             .imported_open => "imported call; no indexed Elixir module in scope establishes the imported module",
             .delegate => "`defdelegate` target module is not established in any visible indexed Elixir unit",
@@ -4398,16 +5096,21 @@ fn resolveModuleCallable(
             return .{ .unresolved = "target module has a split or conflicting definition for this name and arity" };
         }
         if (!run.construct.isPublic()) {
-            return .{ .unresolved = "target definition in the target module is private (`defp`/`defmacrop`)" };
+            return .{ .unresolved = "target definition in the target module is private (`defp`/`defmacrop`/`defguardp`)" };
         }
         if (!run.construct.isFunction()) {
             switch (site_kind) {
-                .delegate, .function_probe => {
+                .delegate => {
                     return .{ .unresolved = "`defdelegate` invokes a runtime function and cannot target a `defmacro`" };
                 },
-                .remote => {
+                .expansion_probe => {
+                    if (!run.construct.isGuard()) {
+                        return .{ .unresolved = "target is a non-guard `defmacro` that may expand into directives" };
+                    }
+                },
+                .remote, .remote_capture => {
                     if (!scope.isModuleRequired(canonical_mod)) {
-                        return .{ .unresolved = "target in the target module is a `defmacro`, and the module is not required in scope" };
+                        return .{ .unresolved = "target in the target module is a macro (`defmacro`/`defguard`), and the module is not required in scope" };
                     }
                 },
                 .imported_only, .imported_open => {},
@@ -4416,6 +5119,7 @@ fn resolveModuleCallable(
         return .{ .resolved_local = .{
             .entity_index = run.entity_index,
             .is_function = run.construct.isFunction(),
+            .is_guard = run.construct.isGuard(),
         } };
     }
 
@@ -4449,27 +5153,33 @@ fn resolveModuleCallable(
         return .{ .unresolved = "target module has a split or conflicting definition for this name and arity" };
     }
     if (!chosen.is_public) {
-        return .{ .unresolved = "target definition in the target module is private (`defp`/`defmacrop`)" };
+        return .{ .unresolved = "target definition in the target module is private (`defp`/`defmacrop`/`defguardp`)" };
     }
     if (!chosen.is_function) {
         switch (site_kind) {
-            .delegate, .function_probe => {
+            .delegate => {
                 return .{ .unresolved = "`defdelegate` invokes a runtime function and cannot target a `defmacro`" };
             },
-            .remote => {
+            .expansion_probe => {
+                if (!chosen.is_guard) {
+                    return .{ .unresolved = "target is a non-guard `defmacro` that may expand into directives" };
+                }
+            },
+            .remote, .remote_capture => {
                 if (!scope.isModuleRequired(canonical_mod)) {
-                    return .{ .unresolved = "target in the target module is a `defmacro`, and the module is not required in scope" };
+                    return .{ .unresolved = "target in the target module is a macro (`defmacro`/`defguard`), and the module is not required in scope" };
                 }
             },
             .imported_only, .imported_open => {},
         }
     }
-    if (site_kind != .function_probe) {
+    if (site_kind != .expansion_probe) {
         try state.ensureProviderDependency(chosen.target.provider);
     }
     return .{ .resolved_external = .{
         .target = chosen.target,
         .is_function = chosen.is_function,
+        .is_guard = chosen.is_guard,
     } };
 }
 
@@ -4511,7 +5221,12 @@ fn walkCodeRoot(
         }
 
         if (std.mem.eql(u8, kind, "unary_operator")) {
-            try handleUnaryOp(state, scope, node, &stack);
+            try handleUnaryOp(state, mod_rec, scope, caller_index, node, &stack);
+            continue;
+        }
+
+        if (std.mem.eql(u8, kind, "struct")) {
+            try handleStructNode(state, scope.effectiveAt(node.range().start_byte), caller_index, node, &stack);
             continue;
         }
 
@@ -4553,7 +5268,6 @@ fn walkCodeRoot(
             std.mem.eql(u8, kind, "bitstring") or
             std.mem.eql(u8, kind, "map") or
             std.mem.eql(u8, kind, "map_content") or
-            std.mem.eql(u8, kind, "struct") or
             std.mem.eql(u8, kind, "keywords") or
             std.mem.eql(u8, kind, "body") or
             std.mem.eql(u8, kind, "do_block") or
@@ -4569,6 +5283,86 @@ fn walkCodeRoot(
             continue;
         }
     }
+}
+
+fn handleStructNode(
+    state: *AnalyzeState,
+    scope: LexScope,
+    caller_index: u32,
+    struct_node: ts.Node,
+    stack: *std.ArrayList(WalkItem),
+) Allocator.Error!void {
+    const target_expr = firstNonCommentChild(struct_node) orelse return;
+    const source = state.source;
+    const builder = state.builder;
+    const arena = state.arena;
+
+    // Runtime variable struct update/match (`%var{...}`) has no static module target.
+    if (isRuntimeVarIdentifier(target_expr, source)) return;
+
+    // Call expression (`%get_mod(){...}`, excluding `__MODULE__()`) is a call, not a static struct type.
+    if (std.mem.eql(u8, target_expr.kind(), "call") and !isModuleEnvNode(target_expr, source)) {
+        try stack.append(arena, .{ .node = target_expr });
+        return;
+    }
+
+    const written = try builder.dupe(struct_node.text(source));
+    const desig = try moduleNodeDesignator(builder, arena, target_expr, source, scope);
+
+    if (try scope.resolveModuleNode(arena, target_expr, source)) |resolved_mod| {
+        if (!std.mem.eql(u8, resolved_mod, "Kernel")) {
+            switch (try resolveContainerEntity(state, resolved_mod, .defmodule, true)) {
+                .resolved_local => |loc_idx| {
+                    try builder.addRelationship(.{
+                        .kind = .references,
+                        .source = .{ .entity = caller_index },
+                        .target = .{ .local = loc_idx },
+                        .evidence = evidenceOf(builder, struct_node.range(), written),
+                        .resolution = .{ .fact = .{
+                            .method = "`%Struct{}` reference resolved through lexical module scope to the unique covered struct `defmodule` in this unit",
+                        } },
+                    });
+                    return;
+                },
+                .resolved_external => |ext_target| {
+                    try builder.addRelationship(.{
+                        .kind = .references,
+                        .source = .{ .entity = caller_index },
+                        .target = .{ .external = ext_target },
+                        .evidence = evidenceOf(builder, struct_node.range(), written),
+                        .resolution = .{ .fact = .{
+                            .method = "`%Struct{}` reference resolved through lexical module scope to the unique covered struct `defmodule` of a visible `.ex` unit",
+                        } },
+                    });
+                    return;
+                },
+                .not_found => {
+                    try emitUnresolvedReference(
+                        state,
+                        caller_index,
+                        struct_node,
+                        written,
+                        desig,
+                        "struct target module is not established in any visible indexed Elixir unit",
+                    );
+                    return;
+                },
+                .unresolved => |reason| {
+                    try emitUnresolvedReference(state, caller_index, struct_node, written, desig, reason);
+                    return;
+                },
+            }
+        }
+    }
+
+    try emitUnresolvedReference(
+        state,
+        caller_index,
+        struct_node,
+        written,
+        desig,
+        "struct target module or alias binding could not be resolved",
+    );
 }
 
 fn handleBinaryOp(
@@ -4624,20 +5418,47 @@ fn handleBinaryOp(
     }
 }
 
+fn unaryOperand(node: ts.Node) ?ts.Node {
+    if (node.childByFieldName("operand")) |opd| {
+        if (opd.isNamed()) return opd;
+    }
+    var idx = node.namedChildCount();
+    while (idx > 0) {
+        idx -= 1;
+        if (node.namedChild(idx)) |child| {
+            if (!isComment(child)) return child;
+        }
+    }
+    return null;
+}
+
 fn handleUnaryOp(
     state: *AnalyzeState,
+    mod_rec: *const ModuleRecord,
     scope: LexScope,
+    caller_index: u32,
     node: ts.Node,
     stack: *std.ArrayList(WalkItem),
 ) Allocator.Error!void {
     const arena = state.arena;
     const operator = node.childByFieldName("operator") orelse return;
     const op = operator.text(state.source);
-    const operand = node.childByFieldName("operand") orelse return;
+    const operand = unaryOperand(node) orelse return;
 
     if (std.mem.eql(u8, op, "&")) {
         if (std.mem.eql(u8, operand.kind(), "integer")) return;
-        if (isFunctionCaptureRef(operand, state.source)) return;
+        if (parseCaptureRef(operand, state.source)) |cap| {
+            try emitCaptureReference(
+                state,
+                mod_rec,
+                scope.effectiveAt(node.range().start_byte),
+                caller_index,
+                node,
+                cap,
+                stack,
+            );
+            return;
+        }
         try stack.append(arena, .{ .node = operand });
         return;
     }
@@ -4654,10 +5475,321 @@ fn handleUnaryOp(
     }
 }
 
-fn isFunctionCaptureRef(operand: ts.Node, source: []const u8) bool {
-    if (!isBinaryOp(operand, source, "/")) return false;
-    const right = operand.childByFieldName("right") orelse return false;
-    return std.mem.eql(u8, right.kind(), "integer");
+const CaptureTarget = union(enum) {
+    unqualified: []const u8,
+    remote: struct {
+        left: ts.Node,
+        right_name: []const u8,
+        right_is_ident: bool,
+    },
+};
+
+const ParsedCaptureRef = struct {
+    target: CaptureTarget,
+    arity: ?u32,
+};
+
+fn parseElixirUnsignedInt(raw: []const u8) ?u32 {
+    if (raw.len == 0) return null;
+    var acc: u32 = 0;
+    var saw_digit = false;
+    for (raw) |ch| {
+        if (ch == '_') continue;
+        if (ch < '0' or ch > '9') return null;
+        saw_digit = true;
+        acc = std.math.mul(u32, acc, 10) catch return null;
+        acc = std.math.add(u32, acc, ch - '0') catch return null;
+    }
+    return if (saw_digit) acc else null;
+}
+
+fn parseCaptureRef(operand: ts.Node, source: []const u8) ?ParsedCaptureRef {
+    if (!isBinaryOp(operand, source, "/")) return null;
+    const right = operand.childByFieldName("right") orelse return null;
+    if (!std.mem.eql(u8, right.kind(), "integer")) return null;
+    const left = operand.childByFieldName("left") orelse return null;
+    const arity = parseElixirUnsignedInt(right.text(source));
+
+    const lk = left.kind();
+    if (std.mem.eql(u8, lk, "identifier")) {
+        const name = left.text(source);
+        if (isZeroArityEnvForm(name)) return null;
+        return .{ .target = .{ .unqualified = name }, .arity = arity };
+    }
+    if (std.mem.eql(u8, lk, "operator_identifier")) {
+        return .{ .target = .{ .unqualified = left.text(source) }, .arity = arity };
+    }
+    if (std.mem.eql(u8, lk, "call")) {
+        if (findChildOfKind(left, "arguments") != null or findChildOfKind(left, "do_block") != null) return null;
+        const call_target = left.childByFieldName("target") orelse return null;
+        if (!std.mem.eql(u8, call_target.kind(), "dot")) return null;
+        const dot_left = call_target.childByFieldName("left") orelse return null;
+        const dot_right = call_target.childByFieldName("right") orelse return null;
+        const rk = dot_right.kind();
+        const right_is_ident = std.mem.eql(u8, rk, "identifier") or std.mem.eql(u8, rk, "operator_identifier");
+        return .{
+            .target = .{ .remote = .{
+                .left = dot_left,
+                .right_name = dot_right.text(source),
+                .right_is_ident = right_is_ident,
+            } },
+            .arity = arity,
+        };
+    }
+    return null;
+}
+
+fn emitCaptureReference(
+    state: *AnalyzeState,
+    mod_rec: *const ModuleRecord,
+    scope: LexScope,
+    caller_index: u32,
+    capture_node: ts.Node,
+    cap: ParsedCaptureRef,
+    stack: *std.ArrayList(WalkItem),
+) Allocator.Error!void {
+    const builder = state.builder;
+    const arena = state.arena;
+    const written = try builder.dupe(capture_node.text(state.source));
+
+    switch (cap.target) {
+        .unqualified => |name| {
+            const name_duped = try builder.dupe(name);
+            const arity = cap.arity orelse {
+                try emitUnresolvedReference(
+                    state,
+                    caller_index,
+                    capture_node,
+                    written,
+                    .{ .name = name_duped },
+                    "function capture arity literal could not be parsed",
+                );
+                return;
+            };
+
+            if (mod_rec.hasWithheldArity(name, arity)) {
+                try emitUnresolvedReference(
+                    state,
+                    caller_index,
+                    capture_node,
+                    written,
+                    .{ .name = name_duped },
+                    "the enclosing module conditionally or dynamically defines a clause covering this name and arity",
+                );
+                return;
+            }
+
+            var match_count: usize = 0;
+            var matched_run: ?*const ClauseRun = null;
+            for (mod_rec.runs) |*run| {
+                if (!std.mem.eql(u8, run.name, name)) continue;
+                if (arity >= run.min_arity and arity <= run.arity) {
+                    match_count += 1;
+                    matched_run = run;
+                }
+            }
+
+            if (match_count == 1) {
+                const run = matched_run.?;
+                if (run.split_or_conflict) {
+                    try emitUnresolvedReference(
+                        state,
+                        caller_index,
+                        capture_node,
+                        written,
+                        .{ .name = name_duped },
+                        "the enclosing module has a split or conflicting clause for this name and arity",
+                    );
+                    return;
+                }
+                if (try hasImportedConflictWithLocal(state, scope, name, arity)) {
+                    try emitUnresolvedReference(
+                        state,
+                        caller_index,
+                        capture_node,
+                        written,
+                        .{ .name = name_duped },
+                        "local definition conflicts with an imported callable of the same name and arity",
+                    );
+                    return;
+                }
+                try builder.addRelationship(.{
+                    .kind = .references,
+                    .source = .{ .entity = caller_index },
+                    .target = .{ .local = run.entity_index },
+                    .evidence = evidenceOf(builder, capture_node.range(), written),
+                    .resolution = .{ .fact = .{
+                        .method = "unqualified `&name/arity` capture resolved to the enclosing module's unique non-split callable covering its arity",
+                    } },
+                });
+                return;
+            }
+
+            if (match_count > 1) {
+                try emitUnresolvedReference(
+                    state,
+                    caller_index,
+                    capture_node,
+                    written,
+                    .{ .name = name_duped },
+                    "more than one clause run in the enclosing module covers this name and arity through defaults",
+                );
+                return;
+            }
+
+            const eval = try evaluateImports(state, scope, name, arity, true);
+            switch (eval) {
+                .unique_module => |um| {
+                    if (mod_rec.hasInjectedCallback(name, arity)) {
+                        try emitUnresolvedReference(
+                            state,
+                            caller_index,
+                            capture_node,
+                            written,
+                            .{ .name = name_duped },
+                            "no covered clause run in the enclosing module covers this name and arity, and imports conflict with an injected callback",
+                        );
+                        return;
+                    }
+                    if (isAnyKernelExport(name, arity)) {
+                        try emitUnresolvedReference(
+                            state,
+                            caller_index,
+                            capture_node,
+                            written,
+                            .{ .name = name_duped },
+                            "no covered clause run in the enclosing module covers this name and arity, and the imported callable collides with auto-imported `Kernel`",
+                        );
+                        return;
+                    }
+                    const site_kind: CallSiteKind = if (um.mode == .only_list) .imported_only else .imported_open;
+                    switch (try resolveModuleCallable(state, um.module_name, name, arity, scope, site_kind)) {
+                        .resolved_local => |loc| {
+                            try builder.addRelationship(.{
+                                .kind = .references,
+                                .source = .{ .entity = caller_index },
+                                .target = .{ .local = loc.entity_index },
+                                .evidence = evidenceOf(builder, capture_node.range(), written),
+                                .resolution = .{ .fact = .{
+                                    .method = "unqualified `&name/arity` capture resolved via `import` to the unique covered public callable in this unit",
+                                } },
+                            });
+                            return;
+                        },
+                        .resolved_external => |ext| {
+                            try builder.addRelationship(.{
+                                .kind = .references,
+                                .source = .{ .entity = caller_index },
+                                .target = .{ .external = ext.target },
+                                .evidence = evidenceOf(builder, capture_node.range(), written),
+                                .resolution = .{ .fact = .{
+                                    .method = "unqualified `&name/arity` capture resolved via `import` to the unique covered public callable of a visible `.ex` unit",
+                                } },
+                            });
+                            return;
+                        },
+                        .unresolved => |reason| {
+                            try emitUnresolvedReference(state, caller_index, capture_node, written, .{ .name = name_duped }, reason);
+                            return;
+                        },
+                    }
+                },
+                .unique_stdlib => {
+                    try emitUnresolvedReference(
+                        state,
+                        caller_index,
+                        capture_node,
+                        written,
+                        .{ .name = name_duped },
+                        "no covered clause run in the enclosing module covers this name and arity; resolves to an unindexed standard-library import",
+                    );
+                    return;
+                },
+                .open_or_ambiguous => {
+                    try emitUnresolvedReference(
+                        state,
+                        caller_index,
+                        capture_node,
+                        written,
+                        .{ .name = name_duped },
+                        "no covered clause run in the enclosing module covers this name and arity, and imports for this name and arity are open or ambiguous",
+                    );
+                    return;
+                },
+                .none => {
+                    try emitUnresolvedReference(
+                        state,
+                        caller_index,
+                        capture_node,
+                        written,
+                        .{ .name = name_duped },
+                        "no covered clause run in the enclosing module covers this name and arity; it may be from Kernel or defined by an uncovered construct",
+                    );
+                    return;
+                },
+            }
+        },
+        .remote => |rem| {
+            const left_is_alias = std.mem.eql(u8, rem.left.kind(), "alias");
+            const designator: model.Designator = if (rem.right_is_ident) .{
+                .name = try builder.dupe(rem.right_name),
+                .qualifier = if (left_is_alias) try builder.dupe(rem.left.text(state.source)) else null,
+            } else .{ .name = "" };
+
+            try stack.append(arena, .{ .node = rem.left });
+
+            if (rem.right_is_ident) {
+                if (cap.arity) |arity| {
+                    if (try scope.resolveModuleNode(arena, rem.left, state.source)) |resolved_mod| {
+                        if (!std.mem.eql(u8, resolved_mod, "Kernel")) {
+                            switch (try resolveModuleCallable(state, resolved_mod, rem.right_name, arity, scope, .remote_capture)) {
+                                .resolved_local => |loc| {
+                                    try builder.addRelationship(.{
+                                        .kind = .references,
+                                        .source = .{ .entity = caller_index },
+                                        .target = .{ .local = loc.entity_index },
+                                        .evidence = evidenceOf(builder, capture_node.range(), written),
+                                        .resolution = .{ .fact = .{
+                                            .method = "remote `&Mod.name/arity` capture resolved through lexical module scope to the unique covered public callable in this unit",
+                                        } },
+                                    });
+                                    return;
+                                },
+                                .resolved_external => |ext| {
+                                    try builder.addRelationship(.{
+                                        .kind = .references,
+                                        .source = .{ .entity = caller_index },
+                                        .target = .{ .external = ext.target },
+                                        .evidence = evidenceOf(builder, capture_node.range(), written),
+                                        .resolution = .{ .fact = .{
+                                            .method = "remote `&Mod.name/arity` capture resolved through lexical module scope to the unique covered public callable of a visible `.ex` unit",
+                                        } },
+                                    });
+                                    return;
+                                },
+                                .unresolved => |reason| {
+                                    try emitUnresolvedReference(state, caller_index, capture_node, written, designator, reason);
+                                    return;
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+
+            try emitUnresolvedReference(
+                state,
+                caller_index,
+                capture_node,
+                written,
+                designator,
+                if (left_is_alias)
+                    "remote function capture through an alias; target module or alias binding could not be resolved"
+                else
+                    "remote function capture through a non-alias target; dynamic and `Kernel` captures are not resolved",
+            );
+        },
+    }
 }
 
 fn handleCall(
@@ -5175,6 +6307,27 @@ fn pushReceiveAssertionArgs(
     }
 }
 
+fn emitUnresolvedReference(
+    state: *AnalyzeState,
+    source_index: u32,
+    ref_node: ts.Node,
+    written: []const u8,
+    designator: model.Designator,
+    explanation: []const u8,
+) Allocator.Error!void {
+    if (written.len == 0) return;
+    try state.builder.addRelationship(.{
+        .kind = .references,
+        .source = .{ .entity = source_index },
+        .target = .{ .designator = designator },
+        .evidence = evidenceOf(state.builder, ref_node.range(), written),
+        .resolution = .{ .unresolved = .{
+            .missing = .target_entity,
+            .explanation = explanation,
+        } },
+    });
+}
+
 fn emitUnresolvedCall(
     state: *AnalyzeState,
     caller_index: u32,
@@ -5297,8 +6450,9 @@ fn establishNestedModuleName(
     return try std.fmt.allocPrint(arena, "{s}.{s}", .{ parent, norm });
 }
 
-/// Top-level forms other than `defmodule`, `import`, `alias`, and `require`
-/// that may inject arbitrary aliases before a subsequent top-level `defmodule`.
+/// Top-level forms other than `defmodule`, `defprotocol`, `defimpl`, `import`,
+/// `alias`, and `require` that may inject arbitrary aliases before a subsequent
+/// top-level container declaration.
 fn mayTaintTopLevelAlias(node: ts.Node, source: []const u8) bool {
     if (!std.mem.eql(u8, node.kind(), "call")) return false;
     const target = node.childByFieldName("target") orelse return true;
@@ -5306,7 +6460,9 @@ fn mayTaintTopLevelAlias(node: ts.Node, source: []const u8) bool {
         const name = target.text(source);
         if (std.mem.eql(u8, name, "import") or
             std.mem.eql(u8, name, "alias") or
-            std.mem.eql(u8, name, "require"))
+            std.mem.eql(u8, name, "require") or
+            std.mem.eql(u8, name, "defprotocol") or
+            std.mem.eql(u8, name, "defimpl"))
         {
             return false;
         }
@@ -5314,35 +6470,176 @@ fn mayTaintTopLevelAlias(node: ts.Node, source: []const u8) bool {
     return true;
 }
 
-fn parseModule(node: ts.Node, source: []const u8) ?ParsedModule {
+fn establishDefimplNameScratch(
+    arena: Allocator,
+    parsed: ParsedModule,
+    scope: LexScope,
+    parent_defmodule_established: ?[]const u8,
+    source: []const u8,
+) Allocator.Error!?[]const u8 {
+    const pnode = parsed.impl_proto_node orelse return null;
+    const proto_mod = (try scope.resolveModuleNode(arena, pnode, source)) orelse return null;
+    const target_mod = if (parsed.impl_for_node) |fnode|
+        (try scope.resolveModuleNode(arena, fnode, source)) orelse return null
+    else
+        parent_defmodule_established orelse return null;
+    return try std.fmt.allocPrint(arena, "{s}.{s}", .{ proto_mod, target_mod });
+}
+
+fn isStaticModuleRefNode(node: ts.Node, source: []const u8) bool {
+    const k = node.kind();
+    if (std.mem.eql(u8, k, "alias")) return true;
+    if (isModuleEnvNode(node, source)) return true;
+    if (std.mem.eql(u8, k, "dot")) {
+        const left = node.childByFieldName("left") orelse return false;
+        const right = node.childByFieldName("right") orelse return false;
+        return std.mem.eql(u8, right.kind(), "alias") and isStaticModuleRefNode(left, source);
+    }
+    return false;
+}
+
+fn parseContainer(
+    arena: Allocator,
+    node: ts.Node,
+    source: []const u8,
+    allow_omitted_for: bool,
+) Allocator.Error!?ParsedModule {
     if (!std.mem.eql(u8, node.kind(), "call")) return null;
     const target = node.childByFieldName("target") orelse return null;
     if (!std.mem.eql(u8, target.kind(), "identifier")) return null;
-    if (!std.mem.eql(u8, target.text(source), "defmodule")) return null;
+    const tname = target.text(source);
 
-    const arguments = findChildOfKind(node, "arguments") orelse return null;
-    const do_block = findChildOfKind(node, "do_block");
+    if (std.mem.eql(u8, tname, "defmodule") or std.mem.eql(u8, tname, "defprotocol")) {
+        const ckind: ContainerKind = if (std.mem.eql(u8, tname, "defprotocol")) .defprotocol else .defmodule;
+        const arguments = findChildOfKind(node, "arguments") orelse return null;
+        const do_block = findChildOfKind(node, "do_block");
 
-    if (do_block) |block| {
-        if (countNonCommentChildren(arguments) != 1) return null;
-        const alias_node = firstNonCommentChild(arguments) orelse return null;
+        if (do_block) |block| {
+            if (countNonCommentChildren(arguments) != 1) return null;
+            const alias_node = firstNonCommentChild(arguments) orelse return null;
+            if (!std.mem.eql(u8, alias_node.kind(), "alias")) return null;
+            if (hasExtraBlockSectionsOrStab(block)) return null;
+            return .{
+                .kind = ckind,
+                .written_alias = alias_node.text(source),
+                .body_kind = .{ .do_block = block },
+            };
+        }
+
+        if (countNonCommentChildren(arguments) != 2) return null;
+        const alias_node = nthNonCommentChild(arguments, 0) orelse return null;
+        const kw_node = nthNonCommentChild(arguments, 1) orelse return null;
         if (!std.mem.eql(u8, alias_node.kind(), "alias")) return null;
-        if (hasExtraBlockSectionsOrStab(block)) return null;
+        if (!std.mem.eql(u8, kw_node.kind(), "keywords")) return null;
+        const do_value = singleDoKeywordValue(kw_node, source) orelse return null;
         return .{
+            .kind = ckind,
             .written_alias = alias_node.text(source),
-            .body_kind = .{ .do_block = block },
+            .body_kind = .{ .expr = do_value },
         };
     }
 
-    if (countNonCommentChildren(arguments) != 2) return null;
-    const alias_node = nthNonCommentChild(arguments, 0) orelse return null;
-    const kw_node = nthNonCommentChild(arguments, 1) orelse return null;
-    if (!std.mem.eql(u8, alias_node.kind(), "alias")) return null;
-    if (!std.mem.eql(u8, kw_node.kind(), "keywords")) return null;
-    const do_value = singleDoKeywordValue(kw_node, source) orelse return null;
+    if (std.mem.eql(u8, tname, "defimpl")) {
+        const arguments = findChildOfKind(node, "arguments") orelse return null;
+        const do_block = findChildOfKind(node, "do_block");
+        const arg_count = countNonCommentChildren(arguments);
+
+        if (do_block) |block| {
+            if (hasExtraBlockSectionsOrStab(block)) return null;
+            if (arg_count == 1) {
+                if (!allow_omitted_for) return null;
+                const proto_node = firstNonCommentChild(arguments) orelse return null;
+                if (!isStaticModuleRefNode(proto_node, source)) return null;
+                const proto_norm = try normalizeAliasText(arena, proto_node.text(source));
+                return .{
+                    .kind = .defimpl,
+                    .written_alias = proto_norm,
+                    .impl_proto_node = proto_node,
+                    .impl_for_node = null,
+                    .body_kind = .{ .do_block = block },
+                };
+            }
+            if (arg_count == 2) {
+                const proto_node = nthNonCommentChild(arguments, 0) orelse return null;
+                const kw_node = nthNonCommentChild(arguments, 1) orelse return null;
+                if (!isStaticModuleRefNode(proto_node, source)) return null;
+                if (!std.mem.eql(u8, kw_node.kind(), "keywords")) return null;
+                if (countNonCommentChildren(kw_node) != 1) return null;
+                const for_val = keywordValue(kw_node, source, "for") orelse return null;
+                if (!isStaticModuleRefNode(for_val, source)) return null;
+                const proto_norm = try normalizeAliasText(arena, proto_node.text(source));
+                const for_norm = try normalizeAliasText(arena, for_val.text(source));
+                return .{
+                    .kind = .defimpl,
+                    .written_alias = try std.fmt.allocPrint(arena, "{s}.{s}", .{ proto_norm, for_norm }),
+                    .impl_proto_node = proto_node,
+                    .impl_for_node = for_val,
+                    .body_kind = .{ .do_block = block },
+                };
+            }
+            return null;
+        }
+
+        if (arg_count != 2) return null;
+        const proto_node = nthNonCommentChild(arguments, 0) orelse return null;
+        const kw_node = nthNonCommentChild(arguments, 1) orelse return null;
+        if (!isStaticModuleRefNode(proto_node, source)) return null;
+        if (!std.mem.eql(u8, kw_node.kind(), "keywords")) return null;
+
+        const kw_count = countNonCommentChildren(kw_node);
+        const do_val = keywordValue(kw_node, source, "do") orelse return null;
+        if (kw_count == 1) {
+            if (!allow_omitted_for) return null;
+            const proto_norm = try normalizeAliasText(arena, proto_node.text(source));
+            return .{
+                .kind = .defimpl,
+                .written_alias = proto_norm,
+                .impl_proto_node = proto_node,
+                .impl_for_node = null,
+                .body_kind = .{ .expr = do_val },
+            };
+        }
+        if (kw_count == 2) {
+            const for_val = keywordValue(kw_node, source, "for") orelse return null;
+            if (!isStaticModuleRefNode(for_val, source)) return null;
+            const proto_norm = try normalizeAliasText(arena, proto_node.text(source));
+            const for_norm = try normalizeAliasText(arena, for_val.text(source));
+            return .{
+                .kind = .defimpl,
+                .written_alias = try std.fmt.allocPrint(arena, "{s}.{s}", .{ proto_norm, for_norm }),
+                .impl_proto_node = proto_node,
+                .impl_for_node = for_val,
+                .body_kind = .{ .expr = do_val },
+            };
+        }
+        return null;
+    }
+
+    return null;
+}
+
+fn parseStructDef(node: ts.Node, source: []const u8, scope: LexScope) ?StructDef {
+    if (!std.mem.eql(u8, node.kind(), "call")) return null;
+    const target = node.childByFieldName("target") orelse return null;
+    if (!std.mem.eql(u8, target.kind(), "identifier")) return null;
+    const tname = target.text(source);
+    const is_exc = if (std.mem.eql(u8, tname, "defstruct"))
+        false
+    else if (std.mem.eql(u8, tname, "defexception"))
+        true
+    else
+        return null;
+
+    if (findChildOfKind(node, "do_block") != null) return null;
+    const arguments = findChildOfKind(node, "arguments") orelse return null;
+    if (countNonCommentChildren(arguments) != 1) return null;
+    const fields_expr = firstNonCommentChild(arguments) orelse return null;
     return .{
-        .written_alias = alias_node.text(source),
-        .body_kind = .{ .expr = do_value },
+        .construct = if (is_exc) "defexception" else "defstruct",
+        .is_exception = is_exc,
+        .node = node,
+        .fields_expr = fields_expr,
+        .scope = scope,
     };
 }
 
@@ -5492,6 +6789,10 @@ fn parseClause(node: ts.Node, source: []const u8, inspect_unquotes: bool) ?Parse
         guard = head_expr.childByFieldName("right");
     }
 
+    if (construct.isGuard()) {
+        if (body != .none or guard == null) return null;
+    }
+
     const core_kind = head_core.kind();
     if (std.mem.eql(u8, core_kind, "identifier")) {
         const name = head_core.text(source);
@@ -5524,6 +6825,7 @@ fn parseClause(node: ts.Node, source: []const u8, inspect_unquotes: bool) ?Parse
         while (iter.next()) |param| {
             if (isComment(param)) continue;
             if (std.mem.eql(u8, param.kind(), "keywords")) return null;
+            if (construct.isGuard() and !isValidDelegateParam(param, source)) return null;
             arity += 1;
             const is_def = isBinaryOp(param, source, "\\\\");
             if (is_def) defaults += 1;

@@ -6689,6 +6689,191 @@ test "elixir Upkeep maintains cross-unit ExUnit test callers and open-import pro
     }
 }
 
+test "elixir Upkeep maintains cross-unit captures, %Struct{} references, and defprotocol/defimpl across edits" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/serializable.ex",
+        \\defprotocol App.Serializable do
+        \\  def encode(value)
+        \\end
+        \\
+    );
+    try tree.write("lib/user.ex",
+        \\defmodule App.User do
+        \\  defstruct [:id, :name]
+        \\  defguard valid_id?(id) when is_integer(id) and id > 0
+        \\  def label(u), do: u.name
+        \\end
+        \\
+    );
+    try tree.write("lib/draft.ex",
+        \\defmodule App.Draft do
+        \\  def empty, do: :none
+        \\end
+        \\
+    );
+    try tree.write("lib/user_impl.ex",
+        \\defimpl App.Serializable, for: App.User do
+        \\  def encode(u), do: App.User.label(u)
+        \\end
+        \\
+        \\defimpl App.FutureProto, for: App.User do
+        \\  def render(u), do: u
+        \\end
+        \\
+    );
+    try tree.write("lib/service.ex",
+        \\defmodule App.Service do
+        \\  alias App.{Draft, Serializable, User}
+        \\  require User
+        \\
+        \\  def build(id, name) when User.valid_id?(id) do
+        \\    u = %User{id: id, name: name}
+        \\    _ = %Draft{}
+        \\    {Serializable.encode(u), &User.label/1, &User.valid_id?/1, &Serializable.encode/1}
+        \\  end
+        \\end
+        \\
+    );
+    try tree.write("test/user_test.exs",
+        \\defmodule App.UserTest do
+        \\  use ExUnit.Case, async: true
+        \\  alias App.{Service, User}
+        \\
+        \\  test "builds user struct" do
+        \\    assert {%User{}, _, _, _} = elem(Service.build(1, "Ada"), 0) |> then(&{&1, 1, 2, 3})
+        \\  end
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const proto = snap.findDefinition("lib/serializable.ex", "App.Serializable").?;
+        const proto_encode = snap.findDefinition("lib/serializable.ex", "encode").?;
+        const user_mod = snap.findDefinition("lib/user.ex", "App.User").?;
+        const valid_id = snap.findDefinition("lib/user.ex", "valid_id?").?;
+        const label = snap.findDefinition("lib/user.ex", "label").?;
+        const draft_mod = snap.findDefinition("lib/draft.ex", "App.Draft").?;
+        const user_impl = snap.findDefinition("lib/user_impl.ex", "App.Serializable.App.User").?;
+        const future_impl = snap.findDefinition("lib/user_impl.ex", "App.FutureProto.App.User").?;
+        const impl_encode = snap.findDefinition("lib/user_impl.ex", "encode").?;
+        const build = snap.findDefinition("lib/service.ex", "build").?;
+        const user_test = snap.findDefinition("test/user_test.exs", "test builds user struct").?;
+
+        // Cross-unit `defimpl` -> `defprotocol` and `defmodule` `REFERENCES` facts!
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = user_impl.id,
+            .target = proto.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = user_impl.id,
+            .target = user_mod.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = impl_encode.id,
+            .target = label.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = future_impl.id,
+            .designator = "App.FutureProto",
+            .resolution = .unresolved,
+        }));
+
+        // `Service.build/2` resolves guard call, protocol call, `%User{}`, and all 3 captures, while `%Draft{}` stays unresolved!
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = build.id, .target = valid_id.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = build.id, .target = proto_encode.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = user_mod.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = draft_mod.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = label.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = valid_id.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = proto_encode.id, .resolution = .fact }));
+
+        // `test/user_test.exs` resolves both `Service.build/2` (`CALLS`) and `%User{}` (`REFERENCES`)!
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = user_test.id, .target = build.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = user_test.id, .target = user_mod.id, .resolution = .fact }));
+    }
+
+    // 1. Adding `defstruct [:body]` to `lib/draft.ex` wakes `lib/service.ex` via
+    // `(App.Draft, "")` module reader hint and upgrades `%Draft{}` to a `REFERENCES` fact!
+    try tree.write("lib/draft.ex",
+        \\defmodule App.Draft do
+        \\  defstruct [:body]
+        \\  def empty, do: :none
+        \\end
+        \\
+    );
+    const draft_upgraded = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), draft_upgraded.changed);
+    try testing.expectEqual(@as(usize, 1), draft_upgraded.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const draft_mod = snap.findDefinition("lib/draft.ex", "App.Draft").?;
+        const build = snap.findDefinition("lib/service.ex", "build").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = build.id,
+            .target = draft_mod.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 2. Adding `lib/future_proto.ex` wakes `lib/user_impl.ex` and upgrades `defimpl App.FutureProto`!
+    try tree.write("lib/future_proto.ex",
+        \\defprotocol App.FutureProto do
+        \\  def render(x)
+        \\end
+        \\
+    );
+    const proto_added = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), proto_added.added);
+    try testing.expectEqual(@as(usize, 1), proto_added.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const future_proto = snap.findDefinition("lib/future_proto.ex", "App.FutureProto").?;
+        const future_impl = snap.findDefinition("lib/user_impl.ex", "App.FutureProto.App.User").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = future_impl.id,
+            .target = future_proto.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 3. Removing `defstruct` from `lib/draft.ex` downgrades `%Draft{}` back to `unresolved`!
+    try tree.write("lib/draft.ex",
+        \\defmodule App.Draft do
+        \\  def empty, do: :none
+        \\end
+        \\
+    );
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const draft_mod = snap.findDefinition("lib/draft.ex", "App.Draft").?;
+        const build = snap.findDefinition("lib/service.ex", "build").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .references,
+            .source = build.id,
+            .target = draft_mod.id,
+            .resolution = .fact,
+        }));
+    }
+}
+
 test "Swift SwiftPM-shaped indexing records closed-type facts and never resolves calls across files" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();
