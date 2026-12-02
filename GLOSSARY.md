@@ -4,7 +4,7 @@ doc_type: "reference"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-11-29"
+updated: "2026-12-01"
 ---
 
 # semidx Glossary
@@ -63,10 +63,11 @@ reported in the [capability matrix](docs/spec/capability_matrix.md); this entry
 records the concept, not the roster.
 
 **clause run** — In the Elixir frontend, the consecutive `def`, `defp`,
-`defmacro`, or `defmacrop` clauses of one name, arity, and construct, recorded
-as one definition. Clauses of the same name and arity separated from an earlier
-run are *split or conflicting*, and calls to them are not facts
-([ADR 016](docs/adr/016_add_minimal_elixir_frontend.md)).
+`defmacro`, `defmacrop`, `defguard`, or `defguardp` clauses of one name, arity,
+and construct, recorded as one definition. Clauses of the same name and arity
+separated from an earlier run are *split or conflicting*, and calls to them are
+not facts ([ADR 016](docs/adr/016_add_minimal_elixir_frontend.md),
+[ADR 020](docs/adr/020_elixir_exunit_open_imports_captures_and_protocols.md)).
 
 **code position** — A place in Elixir source whose meaning as evaluated code
 the frontend has established. A macro receives syntax and may return it as data,
