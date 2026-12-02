@@ -2,7 +2,7 @@
 title: "Plan 029: Python Level 4 — .pyi Stubs, PEP 420, TYPE_CHECKING, Generics/Protocol/TypeAlias, Decorator Refs, and Coverage"
 doc_type: "plan"
 lifecycle: "active"
-status: "active"
+status: "in_progress"
 agent_action: "execute_when_authorized"
 updated: "2026-12-02"
 ---
@@ -10,6 +10,8 @@ updated: "2026-12-02"
 # Plan 029: Python Level 4 — `.pyi` Stubs, PEP 420, `TYPE_CHECKING`, Generics/`Protocol`/`TypeAlias`, Decorator Refs, and Coverage
 
 Implements [ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md).
+
+[Progress log](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md)
 
 ## Stage 1 — `.pyi` Stub Discovery, PEP 484 Precedence, and PEP 420 Namespace Packages
 
