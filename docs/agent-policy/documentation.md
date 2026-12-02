@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-11-29"
+updated: "2026-12-02"
 ---
 
 # Documentation Policy
@@ -338,9 +338,14 @@ repo-local skill instead of growing this policy section.
 - Record stage status, a meaningful summary of what changed, changed files or
   commit hash when available, verification commands and results, known blockers,
   skipped checks, and environment limitations.
-- Record review findings in the same log, including whether each was accepted,
-  rejected, deferred, or fixed. When fixing one, record the fix summary, changed
-  files or commit hash, and verification results.
+- Use the plan's companion progress log for review findings, including findings
+  from a standalone review of completed work. If the plan requires a companion
+  log and it is missing, create it and link it from the plan. For a review with
+  no applicable progress log and no plan eligible for one, use a numbered
+  review report under `docs/reports/`.
+- Record evidence and the disposition of each finding. Use `open`, `accepted`,
+  `rejected`, `deferred`, or `fixed` as applicable. When fixing a finding,
+  record the fix summary, changed files or commit hash, and verification results.
 - Do not leave progress logs as stale checklists. Label backfilled entries as
   historical notes instead of pretending they were updated live.
 

@@ -116,9 +116,7 @@ Authority and lifecycle ownership are defined in
 | [testing.md](docs/agent-policy/testing.md) | risk-based verification, lanes, local services, isolation and evidence |
 | [tooling.md](docs/agent-policy/tooling.md) | MCP-first retrieval, code reading, editing tools and their required probes, runtime budget for repository tooling |
 
-- Apply the Plan Readiness Gate before executing a staged implementation plan. A
-  hard fail blocks execution until the plan is corrected; when only cosmetic
-  wording or small defensive clarifications remain, stop reviewing and execute.
+- Apply the [Plan Readiness Gate](docs/agent-policy/documentation.md#plan-readiness-gate) before executing a staged implementation plan.
 
 ## Repository Skills
 
@@ -159,6 +157,8 @@ the task:
 
 ## Working Habits
 
+- Record every review finding in the relevant progress log before reporting the
+  review. Follow the [progress log policy](docs/agent-policy/documentation.md#progress-logs).
 - Verify with the narrowest meaningful command first. If a verification command
   cannot be run, say so plainly rather than implying it passed.
 - Stay on the current branch. Do not create, switch, delete, merge, reset,
