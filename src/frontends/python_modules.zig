@@ -92,6 +92,11 @@ pub const AllFilter = union(enum) {
 pub const ModuleSurface = struct {
     all_filter: AllFilter = .none,
     reexports: []const Reexport = &.{},
+    /// Every module-level name bound in this unit (including non-def assignments
+    /// such as `sub = Other()` in `pkg/__init__.py` that shadow submodules).
+    bound_names: []const []const u8 = &.{},
+    /// True if the unit contains `from ... import *`.
+    has_wildcard: bool = false,
 
     pub fn deinit(self: *ModuleSurface, gpa: Allocator) void {
         switch (self.all_filter) {
@@ -107,7 +112,16 @@ pub const ModuleSurface = struct {
             gpa.free(r.target_name);
         }
         if (self.reexports.len > 0) gpa.free(self.reexports);
+        for (self.bound_names) |bn| gpa.free(bn);
+        if (self.bound_names.len > 0) gpa.free(self.bound_names);
         self.* = .{};
+    }
+
+    pub fn bindsName(self: *const ModuleSurface, name: []const u8) bool {
+        for (self.bound_names) |bn| {
+            if (std.mem.eql(u8, bn, name)) return true;
+        }
+        return false;
     }
 
     pub fn allowsName(self: *const ModuleSurface, name: []const u8) bool {
@@ -142,6 +156,8 @@ pub const ModuleResolution = union(enum) {
         unit: model.SourceUnitId,
         is_package: bool,
         all_dynamic: bool,
+        has_wildcard: bool,
+        bound_names: []const []const u8,
         exports: []const ExportedSymbol,
     },
 };
@@ -234,6 +250,24 @@ pub fn aspectsOf(
                 .role = "reexport",
                 .detail = target,
                 .exportable = true,
+            });
+        }
+        if (surf.has_wildcard) {
+            try out.append(gpa, .{
+                .module_name = try gpa.dupe(u8, mod.name),
+                .symbol_name = try gpa.dupe(u8, "*"),
+                .role = "wildcard",
+                .detail = "",
+                .exportable = false,
+            });
+        }
+        for (surf.bound_names) |bn| {
+            try out.append(gpa, .{
+                .module_name = try gpa.dupe(u8, mod.name),
+                .symbol_name = try gpa.dupe(u8, bn),
+                .role = "bound",
+                .detail = "",
+                .exportable = false,
             });
         }
     }
@@ -625,10 +659,20 @@ pub const Modules = struct {
                         }
                     }
 
+                    const has_wildcard = if (surf) |s| s.has_wildcard else false;
+                    var bound_copy: std.ArrayList([]const u8) = .empty;
+                    if (surf) |s| {
+                        for (s.bound_names) |bn| {
+                            try bound_copy.append(allocator, try allocator.dupe(u8, bn));
+                        }
+                    }
+
                     break :blk .{ .unique = .{
                         .unit = prov.unit,
                         .is_package = prov.is_package,
                         .all_dynamic = all_dynamic,
+                        .has_wildcard = has_wildcard,
+                        .bound_names = try bound_copy.toOwnedSlice(allocator),
                         .exports = try exports.toOwnedSlice(allocator),
                     } };
                 },
