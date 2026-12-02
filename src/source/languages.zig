@@ -22,6 +22,7 @@ pub const mappings = [_]Mapping{
     .{ .extension = ".cljc", .language = .clojure },
     .{ .extension = ".zig", .language = .zig },
     .{ .extension = ".py", .language = .python },
+    .{ .extension = ".pyi", .language = .python },
     .{ .extension = ".ex", .language = .elixir },
     .{ .extension = ".exs", .language = .elixir },
     .{ .extension = ".kt", .language = .kotlin },
@@ -46,6 +47,7 @@ test "a path maps to the language its frontend covers" {
     try testing.expectEqual(model.Language.zig, forPath("src/core/graph.zig").?);
     try testing.expectEqual(model.Language.zig, forPath("build.zig").?);
     try testing.expectEqual(model.Language.python, forPath("src/demo/greeter.py").?);
+    try testing.expectEqual(model.Language.python, forPath("src/demo/greeter.pyi").?);
     try testing.expectEqual(model.Language.elixir, forPath("lib/demo/greeter.ex").?);
     try testing.expectEqual(model.Language.elixir, forPath("mix.exs").?);
     try testing.expectEqual(model.Language.kotlin, forPath("Main.kt").?);
@@ -62,8 +64,6 @@ test "an uncovered path is not a source unit" {
     try testing.expect(forPath("build.zig.zon") == null);
     try testing.expect(forPath("Greeter.java.bak") == null);
     try testing.expect(forPath("noextension") == null);
-    // Stub files are not source units of this slice.
-    try testing.expect(forPath("greeter.pyi") == null);
     // Elixir templates are not source units of this slice.
     try testing.expect(forPath("lib/demo/page.eex") == null);
     try testing.expect(forPath("lib/demo/page.heex") == null);

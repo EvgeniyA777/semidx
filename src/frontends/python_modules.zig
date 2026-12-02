@@ -20,12 +20,13 @@ const Graph = core.Graph;
 pub const exportable_key = "python.exportable";
 
 pub fn isPyProviderPath(path: []const u8) bool {
-    return std.mem.endsWith(u8, path, ".py");
+    return std.mem.endsWith(u8, path, ".py") or std.mem.endsWith(u8, path, ".pyi");
 }
 
 pub const ModulePath = struct {
     name: []u8,
     is_package: bool,
+    is_stub: bool = false,
 };
 
 fn isPythonIdentifier(segment: []const u8) bool {
@@ -39,13 +40,15 @@ fn isPythonIdentifier(segment: []const u8) bool {
 }
 
 pub fn moduleNameForPath(allocator: Allocator, path: []const u8) Allocator.Error!?ModulePath {
-    if (!isPyProviderPath(path)) return null;
+    const is_stub = std.mem.endsWith(u8, path, ".pyi");
+    if (!is_stub and !std.mem.endsWith(u8, path, ".py")) return null;
+    const ext_len: usize = if (is_stub) ".pyi".len else ".py".len;
     const stripped_src = if (std.mem.startsWith(u8, path, "src/"))
         path["src/".len..]
     else
         path;
-    if (stripped_src.len <= ".py".len) return null;
-    var stem = stripped_src[0 .. stripped_src.len - ".py".len];
+    if (stripped_src.len <= ext_len) return null;
+    var stem = stripped_src[0 .. stripped_src.len - ext_len];
     var is_package = false;
     if (std.mem.eql(u8, stem, "__init__")) return null;
     if (std.mem.endsWith(u8, stem, "/__init__")) {
@@ -63,7 +66,7 @@ pub fn moduleNameForPath(allocator: Allocator, path: []const u8) Allocator.Error
     for (dotted) |*ch| {
         if (ch.* == '/') ch.* = '.';
     }
-    return .{ .name = dotted, .is_package = is_package };
+    return .{ .name = dotted, .is_package = is_package, .is_stub = is_stub };
 }
 
 fn isPythonFact(graph: *Graph, id: model.EntityId) bool {
@@ -352,21 +355,30 @@ pub const Modules = struct {
         mod_name: []const u8,
         allocator: Allocator,
     ) Allocator.Error!union(enum) { missing, ambiguous: u32, unique: SingleProvider } {
-        var visible_count: u32 = 0;
-        var chosen: SingleProvider = undefined;
+        var stub_count: u32 = 0;
+        var impl_count: u32 = 0;
+        var chosen_stub: SingleProvider = undefined;
+        var chosen_impl: SingleProvider = undefined;
         if (self.providers.get(mod_name)) |unit_list| {
             for (unit_list.items) |u| {
                 const record = graph.unit(u) orelse continue;
                 if (!record.isLive() or record.language != .python) continue;
                 const actual = (try moduleNameForPath(allocator, record.path)) orelse continue;
                 if (!std.mem.eql(u8, actual.name, mod_name)) continue;
-                visible_count += 1;
-                chosen = .{ .unit = u, .is_package = actual.is_package };
+                if (actual.is_stub) {
+                    stub_count += 1;
+                    chosen_stub = .{ .unit = u, .is_package = actual.is_package };
+                } else {
+                    impl_count += 1;
+                    chosen_impl = .{ .unit = u, .is_package = actual.is_package };
+                }
             }
         }
-        if (visible_count == 0) return .missing;
-        if (visible_count > 1) return .{ .ambiguous = visible_count };
-        return .{ .unique = chosen };
+        // PEP 484 stub precedence: 1 `.pyi` stub takes precedence over at most 1 `.py` file.
+        if (stub_count == 1 and impl_count <= 1) return .{ .unique = chosen_stub };
+        if (stub_count == 0 and impl_count == 1) return .{ .unique = chosen_impl };
+        if (stub_count + impl_count == 0) return .missing;
+        return .{ .ambiguous = stub_count + impl_count };
     }
 
     fn resolveExportedSymbol(

@@ -21,7 +21,7 @@ const contract = core.contract;
 pub const grammar: ts.Grammar = .python;
 pub const Context = python_modules.Context;
 
-pub const version = std.fmt.comptimePrint("plan-028+ts-abi{d}", .{ts.runtime_abi_version});
+pub const version = std.fmt.comptimePrint("plan-029+ts-abi{d}", .{ts.runtime_abi_version});
 
 pub const capabilities: contract.Capabilities = .{
     .language = .python,
@@ -30,17 +30,16 @@ pub const capabilities: contract.Capabilities = .{
     .relationship_kinds = &.{ .defines, .calls, .references },
     .coverage_note = "`def`, `async def`, and `class` statements directly in " ++
         "the module, and direct `def`/`async def` methods in top-level " ++
-        "classes; module-level `import` / `from ... import` (including " ++
-        "relative imports and explicit `__init__.py` re-exports with static " ++
-        "`__all__`) resolved via `python_modules`; C3 MRO and `super()` " ++
-        "resolution across local and indexed cross-unit classes; typed " ++
-        "parameter, local-variable, constructor, and `self.attr` receiver " ++
-        "calls; type-annotation and base-class `REFERENCES`; module-level " ++
-        "`CALLS` (`file`); and unshadowed stdlib decorators (`@staticmethod`, " ++
-        "`@classmethod`, `@property`, `@abstractmethod`, `@cache`/`@lru_cache`, " ++
-        "`@override`, `@dataclass`). Every ambiguous, shadowed, wildcard-" ++
-        "imported, open-hierarchy, or dynamic target stays unresolved with an " ++
-        "explicit reason.",
+        "classes; `.py` and `.pyi` (PEP 484 stub precedence) plus PEP 420 " ++
+        "namespace packages; module-level and `if TYPE_CHECKING:` imports " ++
+        "(including relative imports and explicit `__init__.py` re-exports " ++
+        "with static `__all__`) via `python_modules`; C3 MRO and `super()` " ++
+        "via `python_hierarchy` (recognizing stdlib `Protocol`, `ABC`, and " ++
+        "`Generic[T]`); typed receivers, `TypeAlias` (`type X = ...`), " ++
+        "type-annotation, base-class, and decorator `REFERENCES`; module-level " ++
+        "`CALLS` (`file`); and unshadowed stdlib decorators. Every ambiguous, " ++
+        "shadowed, wildcard-imported, open-hierarchy, or dynamic target stays " ++
+        "unresolved with an explicit reason.",
 };
 
 const max_reported_kinds: usize = 16;
@@ -155,11 +154,24 @@ const Binding = union(enum) {
 const ModuleBinding = struct {
     name: []const u8,
     binding: Binding,
+    type_only: bool = false,
+};
+
+const TypeAliasEntry = struct {
+    name: []const u8,
+    target: ts.Node,
+};
+
+const DecoratedItem = struct {
+    entity_index: u32,
+    outer: ts.Node,
 };
 
 const ModuleScope = struct {
     source: []const u8,
     bindings: []const ModuleBinding,
+    binding_counts: *const std.StringHashMapUnmanaged(u32),
+    type_aliases: []const TypeAliasEntry,
     wildcard: bool,
     context: Context,
     classes: []const LocalClass,
@@ -418,6 +430,71 @@ fn extractStaticStringSeq(
     return true;
 }
 
+fn isTypeCheckingIf(source: []const u8, node: ts.Node) bool {
+    if (!std.mem.eql(u8, node.kind(), "if_statement")) return false;
+    const cond = node.childByFieldName("condition") orelse return false;
+    const text = cond.text(source);
+    return std.mem.eql(u8, text, "TYPE_CHECKING") or std.mem.eql(u8, text, "typing.TYPE_CHECKING");
+}
+
+fn collectImportsForRef(
+    allocator: Allocator,
+    node: ts.Node,
+    source: []const u8,
+    current_mod: ?python_modules.ModulePath,
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const kind = node.kind();
+    if (std.mem.eql(u8, kind, "import_statement")) {
+        var children = node.namedChildren();
+        while (children.next()) |child| {
+            const ckind = child.kind();
+            if (std.mem.eql(u8, ckind, "dotted_name")) {
+                const mod_name = child.text(source);
+                try appendUniqueString(allocator, out, mod_name);
+                if (child.namedChild(0)) |first| {
+                    try appendUniqueString(allocator, out, first.text(source));
+                }
+            } else if (std.mem.eql(u8, ckind, "aliased_import")) {
+                if (child.childByFieldName("name")) |name_node| {
+                    try appendUniqueString(allocator, out, name_node.text(source));
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, kind, "import_from_statement")) {
+        const mod_node = node.childByFieldName("module_name") orelse return;
+        const mod_kind = mod_node.kind();
+        var resolved_base: ?[]u8 = null;
+        defer if (resolved_base) |b| allocator.free(b);
+
+        if (std.mem.eql(u8, mod_kind, "dotted_name")) {
+            resolved_base = try allocator.dupe(u8, mod_node.text(source));
+        } else if (std.mem.eql(u8, mod_kind, "relative_import")) {
+            const rel = parseRelativeImport(source, mod_node);
+            resolved_base = try resolveRelativeModule(allocator, current_mod, rel.dots, rel.tail);
+        }
+        const base = resolved_base orelse return;
+        try appendUniqueString(allocator, out, base);
+
+        var children = node.namedChildren();
+        while (children.next()) |child| {
+            if (child.startByte() == mod_node.startByte() and child.endByte() == mod_node.endByte()) continue;
+            const ckind = child.kind();
+            var imported_name: ?[]const u8 = null;
+            if (std.mem.eql(u8, ckind, "dotted_name")) {
+                imported_name = child.text(source);
+            } else if (std.mem.eql(u8, ckind, "aliased_import")) {
+                if (child.childByFieldName("name")) |n| imported_name = n.text(source);
+            }
+            if (imported_name) |iname| {
+                const sub = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ base, iname });
+                defer allocator.free(sub);
+                try appendUniqueString(allocator, out, sub);
+            }
+        }
+    }
+}
+
 pub fn referencedModules(
     allocator: Allocator,
     root: ts.Node,
@@ -431,55 +508,16 @@ pub fn referencedModules(
     var out: std.ArrayList([]const u8) = .empty;
     var statements = root.namedChildren();
     while (statements.next()) |node| {
-        const kind = node.kind();
-        if (std.mem.eql(u8, kind, "import_statement")) {
-            var children = node.namedChildren();
-            while (children.next()) |child| {
-                const ckind = child.kind();
-                if (std.mem.eql(u8, ckind, "dotted_name")) {
-                    const mod_name = child.text(source);
-                    try appendUniqueString(allocator, &out, mod_name);
-                    if (child.namedChild(0)) |first| {
-                        try appendUniqueString(allocator, &out, first.text(source));
-                    }
-                } else if (std.mem.eql(u8, ckind, "aliased_import")) {
-                    if (child.childByFieldName("name")) |name_node| {
-                        try appendUniqueString(allocator, &out, name_node.text(source));
-                    }
+        if (isTypeCheckingIf(source, node)) {
+            if (node.childByFieldName("consequence")) |block| {
+                var inner = block.namedChildren();
+                while (inner.next()) |stmt| {
+                    try collectImportsForRef(allocator, stmt, source, current_mod, &out);
                 }
             }
-        } else if (std.mem.eql(u8, kind, "import_from_statement")) {
-            const mod_node = node.childByFieldName("module_name") orelse continue;
-            const mod_kind = mod_node.kind();
-            var resolved_base: ?[]u8 = null;
-            defer if (resolved_base) |b| allocator.free(b);
-
-            if (std.mem.eql(u8, mod_kind, "dotted_name")) {
-                resolved_base = try allocator.dupe(u8, mod_node.text(source));
-            } else if (std.mem.eql(u8, mod_kind, "relative_import")) {
-                const rel = parseRelativeImport(source, mod_node);
-                resolved_base = try resolveRelativeModule(allocator, current_mod, rel.dots, rel.tail);
-            }
-            const base = resolved_base orelse continue;
-            try appendUniqueString(allocator, &out, base);
-
-            var children = node.namedChildren();
-            while (children.next()) |child| {
-                if (child.startByte() == mod_node.startByte() and child.endByte() == mod_node.endByte()) continue;
-                const ckind = child.kind();
-                var imported_name: ?[]const u8 = null;
-                if (std.mem.eql(u8, ckind, "dotted_name")) {
-                    imported_name = child.text(source);
-                } else if (std.mem.eql(u8, ckind, "aliased_import")) {
-                    if (child.childByFieldName("name")) |n| imported_name = n.text(source);
-                }
-                if (imported_name) |iname| {
-                    const sub = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ base, iname });
-                    defer allocator.free(sub);
-                    try appendUniqueString(allocator, &out, sub);
-                }
-            }
+            continue;
         }
+        try collectImportsForRef(allocator, node, source, current_mod, &out);
     }
     return try out.toOwnedSlice(allocator);
 }
@@ -523,6 +561,10 @@ pub fn analyze(
     }
     var declared_providers: std.ArrayList(model.SourceUnitId) = .empty;
     defer declared_providers.deinit(gpa);
+    var type_aliases: std.ArrayList(TypeAliasEntry) = .empty;
+    defer type_aliases.deinit(gpa);
+    var decorated_items: std.ArrayList(DecoratedItem) = .empty;
+    defer decorated_items.deinit(gpa);
 
     var unit_wide_names: std.ArrayList([]const u8) = .empty;
     defer unit_wide_names.deinit(gpa);
@@ -544,7 +586,7 @@ pub fn analyze(
             if (carriesNothing(node)) continue;
             const kind = node.kind();
             if (std.mem.eql(u8, kind, "import_statement")) {
-                try recordImportStatement(builder, gpa, source, node, &bindings);
+                try recordImportStatement(builder, gpa, source, node, &bindings, false);
                 names.clearRetainingCapacity();
                 try collectBindings(gpa, source, node, .module, &names);
                 for (names.items) |n| {
@@ -555,7 +597,7 @@ pub fn analyze(
                 continue;
             }
             if (std.mem.eql(u8, kind, "import_from_statement")) {
-                try recordImportFromStatement(builder, gpa, source, current_mod, node, &bindings);
+                try recordImportFromStatement(builder, gpa, source, current_mod, node, &bindings, false);
                 names.clearRetainingCapacity();
                 try collectBindings(gpa, source, node, .module, &names);
                 for (names.items) |n| {
@@ -565,6 +607,29 @@ pub fn analyze(
                 }
                 continue;
             }
+            if (isTypeCheckingIf(source, node)) {
+                if (node.childByFieldName("consequence")) |block| {
+                    var inner = block.namedChildren();
+                    while (inner.next()) |stmt| {
+                        const skind = stmt.kind();
+                        if (std.mem.eql(u8, skind, "import_statement")) {
+                            try recordImportStatement(builder, gpa, source, stmt, &bindings, true);
+                        } else if (std.mem.eql(u8, skind, "import_from_statement")) {
+                            try recordImportFromStatement(builder, gpa, source, current_mod, stmt, &bindings, true);
+                        }
+                        names.clearRetainingCapacity();
+                        try collectBindings(gpa, source, stmt, .module, &names);
+                        for (names.items) |n| {
+                            const gop = try binding_counts.getOrPut(gpa, n);
+                            if (!gop.found_existing) gop.value_ptr.* = 0;
+                            gop.value_ptr.* += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            // Collect PEP 695 `type X = Target` and `X: TypeAlias = Target`.
+            try maybeCollectTypeAlias(gpa, source, node, &type_aliases);
             if (statementOf(node)) |stmt| {
                 if (stmt.definition.childByFieldName("name")) |n| {
                     const gop = try binding_counts.getOrPut(gpa, n.text(source));
@@ -599,7 +664,10 @@ pub fn analyze(
     while (statements.next()) |node| {
         if (carriesNothing(node)) continue;
         const kind = node.kind();
-        if (std.mem.eql(u8, kind, "import_statement") or std.mem.eql(u8, kind, "import_from_statement")) {
+        if (std.mem.eql(u8, kind, "import_statement") or
+            std.mem.eql(u8, kind, "import_from_statement") or
+            isTypeCheckingIf(source, node))
+        {
             continue;
         }
 
@@ -652,6 +720,9 @@ pub fn analyze(
             } },
         });
         definitions += 1;
+        if (statement.decorated) {
+            try decorated_items.append(gpa, .{ .entity_index = index, .outer = statement.outer });
+        }
         try bindings.append(gpa, .{
             .name = name,
             .binding = if (decs_allowed) .{ .definition = index } else .decorated,
@@ -715,6 +786,9 @@ pub fn analyze(
                     } },
                 });
                 definitions += 1;
+                if (member.decorated) {
+                    try decorated_items.append(gpa, .{ .entity_index = member_index, .outer = member.outer });
+                }
                 try cls.methods.append(gpa, .{
                     .name = member_name,
                     .target = .{ .local = member_index },
@@ -738,6 +812,8 @@ pub fn analyze(
         const pre_module: ModuleScope = .{
             .source = source,
             .bindings = bindings.items,
+            .binding_counts = &binding_counts,
+            .type_aliases = type_aliases.items,
             .wildcard = wildcard,
             .context = context,
             .classes = classes.items,
@@ -773,6 +849,8 @@ pub fn analyze(
     const module: ModuleScope = .{
         .source = source,
         .bindings = bindings.items,
+        .binding_counts = &binding_counts,
+        .type_aliases = type_aliases.items,
         .wildcard = wildcard,
         .context = context,
         .classes = classes.items,
@@ -780,6 +858,11 @@ pub fn analyze(
         .declared_providers = &declared_providers,
         .gpa = gpa,
     };
+
+    // Emit decorator `REFERENCES` for decorated definitions.
+    for (decorated_items.items) |item| {
+        try emitDecoratorReferences(builder, module, item.entity_index, item.outer);
+    }
 
     // Walk calls and type annotations in covered function and method bodies.
     var locals: std.ArrayList([]const u8) = .empty;
@@ -1025,6 +1108,7 @@ fn recordImportStatement(
     source: []const u8,
     node: ts.Node,
     bindings: *std.ArrayList(ModuleBinding),
+    type_only: bool,
 ) !void {
     var children = node.namedChildren();
     while (children.next()) |child| {
@@ -1039,6 +1123,7 @@ fn recordImportStatement(
                     .module_name = local_name,
                     .dotted_target = if (std.mem.eql(u8, full, local_name)) null else full,
                 } },
+                .type_only = type_only,
             });
         } else if (std.mem.eql(u8, ckind, "aliased_import")) {
             const name_node = child.childByFieldName("name") orelse continue;
@@ -1051,6 +1136,7 @@ fn recordImportStatement(
                     .module_name = mod_name,
                     .dotted_target = null,
                 } },
+                .type_only = type_only,
             });
         }
     }
@@ -1063,6 +1149,7 @@ fn recordImportFromStatement(
     current_mod: ?python_modules.ModulePath,
     node: ts.Node,
     bindings: *std.ArrayList(ModuleBinding),
+    type_only: bool,
 ) !void {
     const mod_node = node.childByFieldName("module_name") orelse return;
     const mod_kind = mod_node.kind();
@@ -1100,6 +1187,7 @@ fn recordImportFromStatement(
             try bindings.append(gpa, .{
                 .name = try builder.dupe(local),
                 .binding = .invalid_relative_import,
+                .type_only = type_only,
             });
             continue;
         }
@@ -1113,7 +1201,86 @@ fn recordImportFromStatement(
                 .member_name = orig_duped,
                 .submodule_name = sub,
             } },
+            .type_only = type_only,
         });
+    }
+}
+
+fn maybeCollectTypeAlias(
+    gpa: Allocator,
+    source: []const u8,
+    node: ts.Node,
+    out: *std.ArrayList(TypeAliasEntry),
+) !void {
+    const kind = node.kind();
+    // PEP 695: `type Alias = Target`
+    if (std.mem.eql(u8, kind, "type_alias_statement")) {
+        const left = node.childByFieldName("left") orelse return;
+        const right = node.childByFieldName("right") orelse return;
+        const lname = unwrapSingleType(left);
+        if (std.mem.eql(u8, lname.kind(), "identifier")) {
+            try out.append(gpa, .{ .name = lname.text(source), .target = right });
+        }
+        return;
+    }
+    // PEP 613: `Alias: TypeAlias = Target`
+    if (std.mem.eql(u8, kind, "expression_statement") and node.namedChildCount() == 1) {
+        const expr = node.namedChild(0).?;
+        if (!std.mem.eql(u8, expr.kind(), "assignment")) return;
+        const left = expr.childByFieldName("left") orelse return;
+        const typ = expr.childByFieldName("type") orelse return;
+        const right = expr.childByFieldName("right") orelse return;
+        if (!std.mem.eql(u8, left.kind(), "identifier")) return;
+        const ttext = typ.text(source);
+        if (std.mem.eql(u8, ttext, "TypeAlias") or std.mem.eql(u8, ttext, "typing.TypeAlias")) {
+            try out.append(gpa, .{ .name = left.text(source), .target = right });
+        }
+    }
+}
+
+fn emitDecoratorReferences(
+    builder: *contract.BatchBuilder,
+    module: ModuleScope,
+    entity_index: u32,
+    outer: ts.Node,
+) !void {
+    if (!std.mem.eql(u8, outer.kind(), "decorated_definition")) return;
+    var children = outer.namedChildren();
+    while (children.next()) |child| {
+        if (!std.mem.eql(u8, child.kind(), "decorator")) continue;
+        const expr = decoratorExprOf(child) orelse continue;
+        const ekind = expr.kind();
+        const written = try builder.dupe(expr.text(module.source));
+        if (written.len == 0) continue;
+
+        const decision: CallDecision = if (std.mem.eql(u8, ekind, "identifier"))
+            try decideBareName(builder, module, &.{}, written, false)
+        else if (std.mem.eql(u8, ekind, "attribute"))
+            try decideAttribute(builder, module, null, &.{}, &.{}, expr, false)
+        else
+            continue;
+
+        switch (decision) {
+            .local => |idx| try builder.addRelationship(.{
+                .kind = .references,
+                .source = .{ .entity = entity_index },
+                .target = .{ .local = idx },
+                .evidence = evidenceOf(builder, expr, written),
+                .resolution = .{ .fact = .{
+                    .method = "decorator referencing a covered definition in the analyzed source unit",
+                } },
+            }),
+            .external => |ext| try builder.addRelationship(.{
+                .kind = .references,
+                .source = .{ .entity = entity_index },
+                .target = .{ .external = ext },
+                .evidence = evidenceOf(builder, expr, written),
+                .resolution = .{ .fact = .{
+                    .method = "decorator referencing an exported definition in an imported Python module",
+                } },
+            }),
+            .unresolved => {},
+        }
     }
 }
 
@@ -1364,10 +1531,32 @@ fn resolveTypeAnnotation(
     raw_type: ts.Node,
     emit_ref_from: ?u32,
 ) Allocator.Error!?ClassId {
+    return resolveTypeAnnotationDepth(builder, module, raw_type, emit_ref_from, 0);
+}
+
+fn resolveTypeAnnotationDepth(
+    builder: *contract.BatchBuilder,
+    module: ModuleScope,
+    raw_type: ts.Node,
+    emit_ref_from: ?u32,
+    depth: usize,
+) Allocator.Error!?ClassId {
+    if (depth >= 8) return null;
     const inner = unwrapTypeNode(module.source, raw_type) orelse return null;
     const kind = inner.kind();
     const written = try builder.dupe(inner.text(module.source));
     if (written.len == 0) return null;
+
+    // Follow PEP 695 / PEP 613 `TypeAlias` when uniquely bound at module level.
+    if (std.mem.eql(u8, kind, "identifier") and !module.wildcard) {
+        if ((module.binding_counts.get(written) orelse 0) == 1) {
+            for (module.type_aliases) |ta| {
+                if (std.mem.eql(u8, ta.name, written)) {
+                    return try resolveTypeAnnotationDepth(builder, module, ta.target, emit_ref_from, depth + 1);
+                }
+            }
+        }
+    }
 
     const decision: CallDecision = if (std.mem.eql(u8, kind, "identifier"))
         try decideBareName(builder, module, &.{}, written, true)
@@ -1433,7 +1622,7 @@ fn unwrapTypeNode(source: []const u8, node: ts.Node) ?ts.Node {
         if (std.mem.eql(u8, left.kind(), "none")) return right;
         return null;
     }
-    // `Optional[T]` or `typing.Optional[T]`
+    // `Optional[T]` or `Box[int]` (generic class application)
     if (std.mem.eql(u8, kind, "subscript") or std.mem.eql(u8, kind, "generic_type")) {
         const val = cur.childByFieldName("value") orelse cur.namedChild(0) orelse return null;
         const val_text = val.text(source);
@@ -1446,8 +1635,17 @@ fn unwrapTypeNode(source: []const u8, node: ts.Node) ?ts.Node {
                 }
                 return unwrapSingleType(tp);
             }
+            return null;
         }
-        return null;
+        // Reject non-class typing wrappers; unwrap generic class applications like `Box[int]` -> `Box`.
+        if (std.mem.eql(u8, val_text, "Union") or std.mem.endsWith(u8, val_text, ".Union") or
+            std.mem.eql(u8, val_text, "Callable") or std.mem.endsWith(u8, val_text, ".Callable") or
+            std.mem.eql(u8, val_text, "Literal") or std.mem.endsWith(u8, val_text, ".Literal") or
+            std.mem.eql(u8, val_text, "Annotated") or std.mem.endsWith(u8, val_text, ".Annotated"))
+        {
+            return null;
+        }
+        return unwrapSingleType(val);
     }
     return cur;
 }
@@ -1531,6 +1729,30 @@ fn emitFunctionTypeRefsAndCollectLocalTypes(
     }
 }
 
+fn isKnownStdlibBaseClass(module: ModuleScope, base_expr: ts.Node) bool {
+    const unwrapped = unwrapTypeNode(module.source, base_expr) orelse base_expr;
+    const kind = unwrapped.kind();
+    if (std.mem.eql(u8, kind, "identifier")) {
+        const name = unwrapped.text(module.source);
+        return isStdlibSymbol(module.bindings, module.binding_counts, module.wildcard, name, "typing", "Protocol") or
+            isStdlibSymbol(module.bindings, module.binding_counts, module.wildcard, name, "typing", "Generic") or
+            isStdlibSymbol(module.bindings, module.binding_counts, module.wildcard, name, "abc", "ABC");
+    }
+    if (std.mem.eql(u8, kind, "attribute")) {
+        const obj = unwrapped.childByFieldName("object") orelse return false;
+        const attr = unwrapped.childByFieldName("attribute") orelse return false;
+        if (!std.mem.eql(u8, obj.kind(), "identifier")) return false;
+        const aname = attr.text(module.source);
+        if (std.mem.eql(u8, aname, "Protocol") or std.mem.eql(u8, aname, "Generic")) {
+            return isStdlibModule(module.bindings, module.binding_counts, module.wildcard, obj.text(module.source), "typing");
+        }
+        if (std.mem.eql(u8, aname, "ABC")) {
+            return isStdlibModule(module.bindings, module.binding_counts, module.wildcard, obj.text(module.source), "abc");
+        }
+    }
+    return false;
+}
+
 fn emitBaseReferences(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
@@ -1540,14 +1762,17 @@ fn emitBaseReferences(
 ) !bool {
     var all_closed = true;
     var children = superclasses.namedChildren();
-    while (children.next()) |base_expr| {
-        const kind = base_expr.kind();
-        if (std.mem.eql(u8, kind, "keyword_argument")) {
-            // e.g. `metaclass=ABCMeta` -> open hierarchy
+    while (children.next()) |raw_base_expr| {
+        const raw_kind = raw_base_expr.kind();
+        if (std.mem.eql(u8, raw_kind, "keyword_argument")) {
             all_closed = false;
             continue;
         }
+        // Stdlib `Protocol`, `ABC`, and `Generic[T]` keep the class hierarchy closed.
+        if (isKnownStdlibBaseClass(module, raw_base_expr)) continue;
 
+        const base_expr = unwrapTypeNode(module.source, raw_base_expr) orelse raw_base_expr;
+        const kind = base_expr.kind();
         const written = try builder.dupe(base_expr.text(module.source));
         if (written.len == 0) continue;
 
@@ -1771,10 +1996,15 @@ fn decideBareName(
 
     var matches: u32 = 0;
     var binding: Binding = .other;
+    var is_type_only = false;
     for (module.bindings) |entry| {
         if (!std.mem.eql(u8, entry.name, name)) continue;
         matches += 1;
         binding = entry.binding;
+        is_type_only = entry.type_only;
+    }
+    if (matches == 1 and is_type_only and !require_class) {
+        return .{ .unresolved = "this name is imported only under `if TYPE_CHECKING:`, so it is not available at runtime" };
     }
     return switch (matches) {
         0 => .{ .unresolved = "nothing in the analyzed source unit binds this name at module level; it may be a builtin" },
@@ -1997,10 +2227,15 @@ fn decideAttribute(
 
     var matches: u32 = 0;
     var binding: Binding = .other;
+    var is_type_only = false;
     for (module.bindings) |entry| {
         if (!std.mem.eql(u8, entry.name, root_ident)) continue;
         matches += 1;
         binding = entry.binding;
+        is_type_only = entry.type_only;
+    }
+    if (matches == 1 and is_type_only and !require_class) {
+        return .{ .unresolved = "this name is imported only under `if TYPE_CHECKING:`, so it is not available at runtime" };
     }
     if (matches == 0) {
         return .{ .unresolved = "the callee is an attribute access; receiver is not bound at module level" };

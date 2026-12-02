@@ -372,9 +372,11 @@ test "a scan finds python units and skips virtual environments" {
     var found = try tree.scan(.{});
     defer found.deinit();
 
-    try testing.expectEqual(@as(usize, 1), found.units.len);
+    try testing.expectEqual(@as(usize, 2), found.units.len);
     try testing.expectEqualStrings("app/main.py", found.units[0].path);
     try testing.expectEqual(model.Language.python, found.units[0].language);
+    try testing.expectEqualStrings("app/types.pyi", found.units[1].path);
+    try testing.expectEqual(model.Language.python, found.units[1].language);
     try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
 }
 

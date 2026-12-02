@@ -1,13 +1,18 @@
 ---
 title: "Python cross-unit, attribute, and module-level calls"
 doc_type: "follow_up"
-lifecycle: "active"
-status: "open"
-agent_action: "use_as_input_for_future_plan_only"
-updated: "2026-10-20"
+lifecycle: "completed"
+status: "resolved"
+agent_action: "historical_record_only"
+updated: "2026-12-02"
 ---
 
 # Python Cross-Unit, Attribute, And Module-Level Calls
+
+> Resolved across Python Levels 2–4:
+> [ADR 024](../adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md) / [Plan 027](../plans/027_python_level_2_imports_closed_classes_and_module_calls.md),
+> [ADR 025](../adr/025_python_mro_super_typed_receivers_and_reexports.md) / [Plan 028](../plans/028_python_level_3_mro_super_typed_receivers_and_reexports.md), and
+> [ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md) / [Plan 029](../plans/029_python_level_4_type_checking_generics_stubs_and_coverage.md).
 
 ## Classification
 

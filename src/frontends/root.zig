@@ -2295,6 +2295,112 @@ test "python Level 3 resolves typed receivers, self.attr, type REFERENCES, __ini
     try expectPythonCallUnresolved(&snapshot, "handle", "foo", "mutates `__all__` dynamically");
 }
 
+test "python Level 4 supports .pyi stub precedence, PEP 420 namespaces, TYPE_CHECKING, Protocol/ABC/Generic/TypeAlias, and decorator REFERENCES" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    // 1. `.pyi` stub + `.py` implementation (PEP 484 precedence: stub wins, not ambiguous).
+    _ = try indexPythonAt(&analyzer, &graph, "stubbed/api.py", "def fetch():\n    return 1\n");
+    _ = try indexPythonAt(&analyzer, &graph, "stubbed/api.pyi", "def fetch() -> int: ...\n");
+
+    // 2. PEP 420 implicit namespace package (no `__init__.py` in `ns/`).
+    _ = try indexPythonAt(&analyzer, &graph, "ns/a.py",
+        \\from typing import Protocol, Generic, TypeVar
+        \\T = TypeVar("T")
+        \\class Store(Protocol):
+        \\    def save(self):
+        \\        pass
+        \\class Box(Generic[T]):
+        \\    def open(self):
+        \\        pass
+        \\
+    );
+    _ = try indexPythonAt(&analyzer, &graph, "ns/b.py",
+        \\from typing import TYPE_CHECKING, TypeAlias
+        \\from abc import ABC
+        \\from stubbed.api import fetch
+        \\
+        \\if TYPE_CHECKING:
+        \\    from .a import Store, Box
+        \\
+        \\type MyBox = Box
+        \\StoreAlias: TypeAlias = Store
+        \\
+        \\def wrap(fn):
+        \\    return fn
+        \\
+        \\class Impl(ABC):
+        \\    def run(self, b: MyBox[int], s: StoreAlias):
+        \\        b.open()
+        \\        s.save()
+        \\        fetch()
+        \\        Store()
+        \\
+        \\@wrap
+        \\def decorated_fn():
+        \\    pass
+        \\
+    );
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    // `fetch()` resolves to the `.pyi` stub (`stubbed/api.pyi`), not ambiguous.
+    const stub_fetch = snapshot.findDefinition("stubbed/api.pyi", "fetch").?;
+    const wrap_fn = pythonDefinition(&snapshot, "wrap", "function").?;
+    const decorated_fn = pythonDefinition(&snapshot, "decorated_fn", "function").?;
+    const box_cls = pythonDefinition(&snapshot, "Box", "class").?;
+    const store_cls = pythonDefinition(&snapshot, "Store", "class").?;
+
+    var impl_run: ?model.Entity = null;
+    var box_open: ?model.Entity = null;
+    var store_save: ?model.Entity = null;
+    for (snapshot.entities) |e| {
+        if (e.kind != .definition) continue;
+        const ename = e.identity.name orelse continue;
+        if (e.identity.container_path.len != 1) continue;
+        if (std.mem.eql(u8, e.identity.container_path[0], "Impl") and std.mem.eql(u8, ename, "run")) impl_run = e;
+        if (std.mem.eql(u8, e.identity.container_path[0], "Box") and std.mem.eql(u8, ename, "open")) box_open = e;
+        if (std.mem.eql(u8, e.identity.container_path[0], "Store") and std.mem.eql(u8, ename, "save")) store_save = e;
+    }
+
+    // `fetch()` -> `stubbed/api.pyi::fetch` (PEP 484 stub precedence).
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, impl_run.?, stub_fetch));
+    // `b.open()` resolves via PEP 695 `type MyBox = Box` + generic `MyBox[int]` + `Generic[T]` closed MRO + `TYPE_CHECKING` + PEP 420 relative import.
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, impl_run.?, box_open.?));
+    // `s.save()` resolves via PEP 613 `StoreAlias: TypeAlias = Store` + `Protocol` closed MRO + `TYPE_CHECKING`.
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, impl_run.?, store_save.?));
+    // Runtime call `Store()` is rejected because `Store` is imported only under `if TYPE_CHECKING:`.
+    var tc_calls = snapshot.relationships(.{ .kind = .calls, .source = impl_run.?.id, .designator = "Store" });
+    const tc_call = tc_calls.next().?;
+    try testing.expect(!tc_call.resolution.isFact());
+    try testing.expect(std.mem.indexOf(u8, tc_call.resolution.unresolved.explanation, "TYPE_CHECKING") != null);
+
+    // Type-annotation `REFERENCES` resolved through `TypeAlias` (`impl_run -> Box` and `impl_run -> Store`).
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .references,
+        .source = impl_run.?.id,
+        .target = box_cls.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .references,
+        .source = impl_run.?.id,
+        .target = store_cls.id,
+        .resolution = .fact,
+    }));
+
+    // Decorator `REFERENCES`: `@wrap` on `decorated_fn` emits `decorated_fn REFERENCES wrap`.
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .references,
+        .source = decorated_fn.id,
+        .target = wrap_fn.id,
+        .resolution = .fact,
+    }));
+}
+
 fn indexElixir(analyzer: *Analyzer, graph: *core.Graph, path: []const u8, source: []const u8) !core.reconcile.Outcome {
     const unit = try graph.addSourceUnit(path, .elixir, source);
     return analyzer.indexUnit(graph, unit);

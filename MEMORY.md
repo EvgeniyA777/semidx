@@ -145,10 +145,10 @@ documents that own history, rationale, and evidence.
   names, with a provider dependency. Receivers, values, package imports, nested
   namespaces, and container-member targets stay unresolved
   ([capability matrix](docs/spec/capability_matrix.md#zig)).
-- Python (Level 3, [ADR 024](docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md), [ADR 025](docs/adr/025_python_mro_super_typed_receivers_and_reexports.md)):
-  `python_modules` + `python_hierarchy` (C3 MRO, `super()`), `__init__.py`
-  re-exports + static `__all__`, typed receivers (`p: Cls`, `x = Cls()`,
-  `self.attr`), type/base `REFERENCES`, module-level `CALLS`, stdlib decorators
+- Python (Level 4, [ADR 024](docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md), [ADR 025](docs/adr/025_python_mro_super_typed_receivers_and_reexports.md), [ADR 026](docs/adr/026_python_type_checking_generics_stubs_and_coverage.md)):
+  `.py`/`.pyi` (PEP 484 precedence), PEP 420, `python_modules` + `python_hierarchy`
+  (C3 MRO, `super()`, `Protocol`/`ABC`/`Generic`), `if TYPE_CHECKING:`, `TypeAlias`,
+  typed receivers, type/base/decorator `REFERENCES`, `python_coverage`
   ([capability matrix](docs/spec/capability_matrix.md#python)).
 - Elixir covers `defmodule`, `defprotocol`, single/inline/multi-target `defimpl`,
   `def`/`defp`/`defmacro`/`defmacrop`/`defguard`/`defguardp`, `defdelegate`,
@@ -231,8 +231,8 @@ documents that own history, rationale, and evidence.
 - No admitted shared-core `module` or `IMPORTS`.
 - Fixture coverage for Java, Clojure, Zig, Python, Elixir, Kotlin, and Swift is
   scoped in the [preview capability matrix](docs/spec/capability_matrix.md).
-- No Python `pyproject.toml`/PEP 420/`.pyi` stubs, `Protocol`/`Generic`/`TypeAlias`,
-  `if TYPE_CHECKING:`, nested `def`, or coverage tool ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
+- Python intentional non-scope: arbitrary runtime-mutating decorators, untyped
+  value receivers, dynamic `importlib`/`__getattr__`, `.venv` packages.
 - No Elixir framework/custom `use` (`Phoenix.*`, `Ecto.*`, `Plug.*`, `__using__/1`),
   `import Kernel, only:`, `Record`, `defoverridable`, `@callback` entities,
   runtime `defimpl` dispatch on `Proto.fun(x)`, templates, or cross-umbrella

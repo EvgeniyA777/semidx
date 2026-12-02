@@ -20,6 +20,11 @@ pub const reconcile = core.reconcile;
 pub const Graph = core.Graph;
 pub const Snapshot = core.Snapshot;
 pub const Analyzer = frontends.Analyzer;
+pub const python_coverage = @import("python_coverage.zig");
+
+test {
+    _ = python_coverage;
+}
 
 /// The language a source unit is presented to analysis as, from its path.
 /// Returns null for paths no frontend in this build covers.
