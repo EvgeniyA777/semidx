@@ -6874,6 +6874,144 @@ test "elixir Upkeep maintains cross-unit captures, %Struct{} references, and def
     }
 }
 
+test "elixir Upkeep maintains cross-unit @behaviour and multi-target defimpl REFERENCES across edits and moves" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/protocol.ex",
+        \\defprotocol App.Display do
+        \\  def render(x)
+        \\end
+        \\
+    );
+    try tree.write("lib/models.ex",
+        \\defmodule App.Alpha do
+        \\  defstruct [:id]
+        \\end
+        \\
+        \\defmodule App.Beta do
+        \\  defstruct [:id]
+        \\end
+        \\
+    );
+    try tree.write("lib/multi_impl.ex",
+        \\defimpl App.Display, for: [App.Alpha, App.Beta, Atom] do
+        \\  def render(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("lib/worker.ex",
+        \\defmodule App.Worker do
+        \\  alias App.Store
+        \\  @behaviour Store
+        \\  def fetch(k), do: k
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+
+        const proto = snap.findDefinition("lib/protocol.ex", "App.Display").?;
+        const alpha = snap.findDefinition("lib/models.ex", "App.Alpha").?;
+        const beta = snap.findDefinition("lib/models.ex", "App.Beta").?;
+        const alpha_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.App.Alpha").?;
+        const beta_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.App.Beta").?;
+        const atom_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.Atom").?;
+        const worker = snap.findDefinition("lib/worker.ex", "App.Worker").?;
+
+        // Multi-target cross-unit `defimpl` references `defprotocol` and each non-builtin target `defmodule`!
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = alpha_impl.id, .target = proto.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = alpha_impl.id, .target = alpha.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = beta_impl.id, .target = proto.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = beta_impl.id, .target = beta.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = atom_impl.id, .target = proto.id, .resolution = .fact }));
+
+        // `@behaviour Store` starts unresolved before `lib/store.ex` exists.
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = worker.id,
+            .designator = "Store",
+            .resolution = .unresolved,
+        }));
+    }
+
+    // 1. Adding `lib/store.ex` wakes `lib/worker.ex` via `(App.Store, "")` hint and resolves `@behaviour Store`!
+    try tree.write("lib/store.ex",
+        \\defmodule App.Store do
+        \\  def marker, do: :ok
+        \\end
+        \\
+    );
+    const store_added = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), store_added.added);
+    try testing.expectEqual(@as(usize, 1), store_added.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const store = snap.findDefinition("lib/store.ex", "App.Store").?;
+        const worker = snap.findDefinition("lib/worker.ex", "App.Worker").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = worker.id,
+            .target = store.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 2. Moving `lib/store.ex` into `test/support/store.ex` (outside `lib/` Mix visibility) downgrades `@behaviour Store`!
+    try tree.remove("lib/store.ex");
+    try tree.write("test/support/store.ex",
+        \\defmodule App.Store do
+        \\  def marker, do: :ok
+        \\end
+        \\
+    );
+    const store_moved = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), store_moved.renamed);
+    try testing.expectEqual(@as(usize, 1), store_moved.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const store = snap.findDefinition("test/support/store.ex", "App.Store").?;
+        const worker = snap.findDefinition("lib/worker.ex", "App.Worker").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .references,
+            .source = worker.id,
+            .target = store.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = worker.id,
+            .designator = "Store",
+            .resolution = .unresolved,
+        }));
+    }
+
+    // 3. Removing `App.Beta` from `lib/models.ex` wakes `lib/multi_impl.ex`, keeping `App.Alpha` resolved and downgrading `App.Beta`!
+    try tree.write("lib/models.ex",
+        \\defmodule App.Alpha do
+        \\  defstruct [:id]
+        \\end
+        \\
+    );
+    const beta_removed = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), beta_removed.changed);
+    try testing.expectEqual(@as(usize, 1), beta_removed.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const alpha = snap.findDefinition("lib/models.ex", "App.Alpha").?;
+        const alpha_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.App.Alpha").?;
+        const beta_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.App.Beta").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = alpha_impl.id, .target = alpha.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = beta_impl.id, .designator = "App.Beta", .resolution = .unresolved }));
+    }
+}
+
 test "Swift SwiftPM-shaped indexing records closed-type facts and never resolves calls across files" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();

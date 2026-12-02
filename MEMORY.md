@@ -47,13 +47,14 @@ documents that own history, rationale, and evidence.
   its toolchain's build directories from default scans
   ([capability matrix](docs/spec/capability_matrix.md#source-ingestion)).
   [ADR 019](docs/adr/019_elixir_cross_unit_calls_and_module_narrowings.md)
-  (Plan 022) and
+  (Plan 022),
   [ADR 020](docs/adr/020_elixir_exunit_open_imports_captures_and_protocols.md)
-  (Plan 023) extend Elixir with lexical `alias`/`require`/closed `import`
-  resolution, narrowed Rule 5, isolated `if`/`unless`/`for` regions, the 6-module
-  OTP/`ExUnit.Case` `use` allowlist + `ExUnit` test/callback entities,
-  `defdelegate`, `defguard`, structs/protocols, `&fun/n` captures, and Mix-scoped
-  `.ex` cross-unit `CALLS`/`REFERENCES` with `Upkeep` invalidation.
+  (Plan 023), and
+  [ADR 021](docs/adr/021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md)
+  (Plan 024) extend Elixir with lexical `alias`/`require`/`import Kernel, except:`/closed
+  `import`, narrowed Rule 5, isolated `if`/`unless`/`for` regions, OTP/`ExUnit.Case`
+  `use` + test/callback entities, `defdelegate`, `defguard`, structs/protocols/multi-target
+  `defimpl`, `@behaviour` & `&fun/n` `REFERENCES`, and Mix-scoped `.ex` `Upkeep` invalidation.
 
 ## Implementation Reality
 
@@ -147,14 +148,13 @@ documents that own history, rationale, and evidence.
 - Python covers module-level `def`/`class` and their direct methods; a bare call
   is a fact only under ADR 015's four scoping rules, with bindings
   over-approximated ([capability matrix](docs/spec/capability_matrix.md#python)).
-- Elixir covers `defmodule`, `defprotocol`, single-target/inline `defimpl`,
+- Elixir covers `defmodule`, `defprotocol`, single/inline/multi-target `defimpl`,
   `def`/`defp`/`defmacro`/`defmacrop`/`defguard`/`defguardp`, `defdelegate`,
   `defstruct`/`defexception`, and `ExUnit.Case` `test`/`setup`/`setup_all`
-  entities, with local, closed `import`, `defdelegate`, and alias/`__MODULE__`
-  `CALLS` plus capture/`%Struct{}`/`defimpl` `REFERENCES` across visible `.ex`
-  Mix units and `Upkeep` reader hints/aspects ([ADR 016](docs/adr/016_add_minimal_elixir_frontend.md),
-  [ADR 019](docs/adr/019_elixir_cross_unit_calls_and_module_narrowings.md),
-  [ADR 020](docs/adr/020_elixir_exunit_open_imports_captures_and_protocols.md);
+  entities, with local, `import Kernel, except:`, closed `import`, `defdelegate`,
+  and alias/`__MODULE__` `CALLS` plus capture/`%Struct{}`/`defimpl`/`@behaviour`
+  `REFERENCES` across visible `.ex` Mix units and `Upkeep` reader hints/aspects
+  ([ADR 016](docs/adr/016_add_minimal_elixir_frontend.md)–[ADR 021](docs/adr/021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md);
   [matrix](docs/spec/capability_matrix.md#elixir)).
 - Kotlin covers top-level classes, interfaces, objects and non-extension
   functions plus direct non-extension methods; exact calls require ADR 017's
@@ -228,10 +228,10 @@ documents that own history, rationale, and evidence.
   scoped in the [preview capability matrix](docs/spec/capability_matrix.md).
 - No Python imports, cross-unit names, attribute or `self` calls, decorator
   semantics, or module-level call analysis ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
-- No Elixir third-party `use` expansion, `import Kernel, except:`, `Record`,
-  multi-target `defimpl ..., for: [...]`, runtime `defimpl` dispatch on
-  `Proto.fun(x)`, behaviours, templates, or cross-umbrella `mix.exs` dependencies
-  ([Follow-up 025](docs/followups/025_elixir_remaining_macro_and_protocol_surface.md)).
+- No Elixir framework/custom `use` (`Phoenix.*`, `Ecto.*`, `Plug.*`, `__using__/1`),
+  `import Kernel, only:`, `Record`, `defoverridable`, `@callback` entities,
+  runtime `defimpl` dispatch on `Proto.fun(x)`, templates, or cross-umbrella
+  `mix.exs` dependencies ([Follow-up 025](docs/followups/025_elixir_remaining_macro_and_protocol_surface.md)).
 - No Swift `extension` merging, module or cross-file calls, `init`/properties, or
   macro and `#if` evaluation ([Follow-up 026](docs/followups/026_swift_module_and_extension_resolution.md)).
 - No Java on-demand or static import resolution, qualified names, nested classes,
@@ -304,10 +304,8 @@ documents that own history, rationale, and evidence.
   because it improves semidx's view of itself. Dogfood-only coverage such as
   [006](docs/followups/006_zig_cross_unit_and_member_calls.md) sits behind that.
 - [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python),
-  [Plan 019](docs/plans/019_minimal_elixir_frontend.md),
-  [Plan 022](docs/plans/022_elixir_cross_unit_calls_and_module_narrowings.md), and
-  [Plan 023](docs/plans/023_elixir_exunit_open_imports_captures_and_protocols.md)
-  (Elixir; [023 log](docs/reports/023_elixir_exunit_open_imports_captures_and_protocols_progress.md)),
+  [Plans 019](docs/plans/019_minimal_elixir_frontend.md)/[022](docs/plans/022_elixir_cross_unit_calls_and_module_narrowings.md)/[023](docs/plans/023_elixir_exunit_open_imports_captures_and_protocols.md)/[024](docs/plans/024_elixir_behaviours_kernel_except_and_multi_target_defimpl.md)
+  (Elixir; [024 log](docs/reports/024_elixir_behaviours_kernel_except_and_multi_target_defimpl_progress.md)),
   [Plan 020](docs/plans/020_minimal_kotlin_frontend.md) (Kotlin), and
   [Plan 021](docs/plans/021_minimal_swift_frontend.md) (Swift) completed ahead of
   Plan 017.

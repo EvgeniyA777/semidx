@@ -2483,10 +2483,10 @@ test "elixir withdraws call analysis when Kernel meaning is not established and 
     defer analyzer.deinit();
 
     const cases = [_]struct { form: []const u8, expected: []const u8 }{
-        .{ .form = "import Kernel, except: [def: 2]\n  import OtherDef, only: [def: 2]", .expected = "`import Kernel`" },
+        .{ .form = "import Kernel, except: [def: 2]\n  import OtherDef, only: [def: 2]", .expected = "`import Kernel, except:`" },
         .{ .form = "use Phoenix.Router", .expected = "`use`" },
         .{ .form = "alias Custom, as: GenServer\n  use GenServer", .expected = "`use`" },
-        .{ .form = "import Kernel, except: [if: 2]", .expected = "`import Kernel`" },
+        .{ .form = "import Kernel, only: [if: 2]", .expected = "`import Kernel`" },
         .{ .form = "@before_compile Hooks", .expected = "`@before_compile`" },
         .{ .form = "plug :auth", .expected = "`plug`" },
     };
@@ -4006,8 +4006,15 @@ test "elixir indexes defprotocol signatures and single-target and inline defimpl
         .resolution = .unresolved,
     }));
 
-    // Multi-target `for: [Atom, BitString]` and top-level `defimpl` without `for:` reported as `2 top-level defimpl`!
-    try testing.expect(hasDiagnostic(&snap, "2 top-level `defimpl`"));
+    // Multi-target `for: [Atom, BitString]` now emits two `defimpl` entities referencing `App.Serializable` (ADR 021),
+    // and top-level `defimpl` without `for:` is reported as `1 top-level defimpl`!
+    const atom_impl = elixirDefinition(&snap, "App.Serializable.Atom", "defimpl", null).?;
+    try testing.expectEqualStrings("App.Serializable.Atom", atom_impl.extension.get("elixir.module").?);
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, atom_impl, ser_proto));
+    const bs_impl = elixirDefinition(&snap, "App.Serializable.BitString", "defimpl", null).?;
+    try testing.expectEqualStrings("App.Serializable.BitString", bs_impl.extension.get("elixir.module").?);
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, bs_impl, ser_proto));
+    try testing.expect(hasDiagnostic(&snap, "1 top-level `defimpl`"));
 
     // `defimpl App.NotAProto, for: App.User` rejects `defmodule` as protocol target!
     const bad_proto_impl = elixirDefinition(&snap, "App.NotAProto.App.User", "defimpl", null).?;
@@ -4038,6 +4045,319 @@ test "elixir indexes defprotocol signatures and single-target and inline defimpl
     try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, dispatch, inner_tag));
     try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, dispatch, proto_encode));
     try testing.expectEqual(@as(usize, 0), snap.countApproximateAssertions());
+}
+
+test "elixir resolves @behaviour REFERENCES to defmodule and defprotocol and rejects defimpl" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/behaviours.ex",
+        \\defmodule App.Adapter do
+        \\  def ping, do: :pong
+        \\end
+        \\
+        \\defprotocol App.Codec do
+        \\  def dump(x)
+        \\end
+        \\
+        \\defimpl App.Codec, for: App.Adapter do
+        \\  def dump(x), do: x
+        \\end
+        \\
+        \\defmodule App.Worker do
+        \\  alias App.Adapter, as: A
+        \\  @behaviour A
+        \\  @behaviour App.Codec
+        \\  @behaviour App.Codec.App.Adapter
+        \\  @behaviour GenServer
+        \\  @behaviour :gen_server
+        \\  @behaviour get_beh()
+        \\
+        \\  def ping, do: A.ping()
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snap = try graph.publish();
+    defer snap.deinit();
+
+    const adapter = elixirDefinition(&snap, "App.Adapter", "defmodule", null).?;
+    const codec = elixirDefinition(&snap, "App.Codec", "defprotocol", null).?;
+    const worker = elixirDefinition(&snap, "App.Worker", "defmodule", null).?;
+
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, worker, adapter));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, worker, codec));
+    try expectElixirRefUnresolved(&snap, worker, "App.Codec.App.Adapter", "is a `defimpl`");
+    try expectElixirRefUnresolved(&snap, worker, "GenServer", "not established in any visible");
+    try expectElixirRefUnresolved(&snap, worker, "gen_server", "Erlang or atom module");
+    try expectElixirRefUnresolved(&snap, worker, "", "could not be resolved");
+    // Valid `@behaviour` attributes are consumed without `module_attribute` unsupported diagnostics.
+    try testing.expect(!hasDiagnostic(&snap, "module_attribute"));
+    try testing.expectEqual(@as(usize, 0), snap.countApproximateAssertions());
+}
+
+test "elixir supports import Kernel except: with structural guard, Rule 4 gating, and except: accumulation" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const outcome = try indexElixir(&analyzer, &graph, "lib/kernel_except.ex",
+        \\defmodule App.Custom do
+        \\  def length(x), do: x
+        \\  def to_string(x), do: x
+        \\  def a, do: 1
+        \\  def b, do: 2
+        \\  def c, do: 3
+        \\end
+        \\
+        \\defmodule App.UseExcept do
+        \\  import Kernel, except: [length: 1], warn: false
+        \\  import Kernel, except: [to_string: 1]
+        \\  import App.Custom
+        \\  import App.Custom, except: [a: 0]
+        \\  import App.Custom, except: [b: 0]
+        \\
+        \\  def run(x) do
+        \\    {length(x), to_string(x), &length/1, c()}
+        \\  end
+        \\  def call_a, do: a()
+        \\  def call_b, do: b()
+        \\
+        \\  import Kernel
+        \\  def after_reset(x), do: length(x)
+        \\end
+        \\
+        \\defmodule App.Rule4Gated do
+        \\  import Kernel, except: [|>: 2, if: 2, +: 2]
+        \\  def helper(x), do: x
+        \\
+        \\  def blocked_pipe(x), do: x |> helper()
+        \\  def blocked_if(x), do: if(helper(x), do: helper(x))
+        \\  def blocked_plus(x), do: helper(x) + 1
+        \\  def direct(x), do: helper(x)
+        \\end
+        \\
+        \\defmodule App.StructuralExcluded do
+        \\  import Kernel, except: [defp: 2]
+        \\  def foo, do: :ok
+        \\end
+        \\
+    );
+    try testing.expect(outcome.applied);
+
+    var snap = try graph.publish();
+    defer snap.deinit();
+
+    const custom_len = elixirDefinitionInContainer(&snap, "App.Custom", "length", "function", "length/1").?;
+    const custom_str = elixirDefinitionInContainer(&snap, "App.Custom", "to_string", "function", "to_string/1").?;
+    const custom_a = elixirDefinitionInContainer(&snap, "App.Custom", "a", "function", "a/0").?;
+    const custom_b = elixirDefinitionInContainer(&snap, "App.Custom", "b", "function", "b/0").?;
+    const custom_c = elixirDefinitionInContainer(&snap, "App.Custom", "c", "function", "c/0").?;
+
+    const run = elixirDefinitionInContainer(&snap, "App.UseExcept", "run", "function", "run/1").?;
+    const call_a = elixirDefinitionInContainer(&snap, "App.UseExcept", "call_a", "function", "call_a/0").?;
+    const call_b = elixirDefinitionInContainer(&snap, "App.UseExcept", "call_b", "function", "call_b/0").?;
+    // Both accumulated `Kernel` exclusions allow `App.Custom.length/1`, `to_string/1`, and `&length/1` to resolve!
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, run, custom_len));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, run, custom_str));
+    try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, run, custom_len));
+    // Accumulated non-Kernel `except:` blocks BOTH `a/0` and `b/0`, while `c/0` still resolves!
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, call_a, custom_a));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, call_b, custom_b));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, run, custom_c));
+
+    // Bare `import Kernel` restores `Kernel.length/1`, so `length(x)` collides with `Kernel` again!
+    const after_reset = elixirDefinitionInContainer(&snap, "App.UseExcept", "after_reset", "function", "after_reset/1").?;
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, after_reset, custom_len));
+    try expectElixirCallUnresolved(&snap, after_reset, "length", "collides with auto-imported `Kernel`");
+
+    // Excluded Rule 4 operators/macros (`|>/2`, `if/2`, `+/2`) do NOT walk arguments under Rule 4,
+    // while `direct/1` still resolves `helper/1` because `Kernel` meaning stays established!
+    const helper = elixirDefinitionInContainer(&snap, "App.Rule4Gated", "helper", "function", "helper/1").?;
+    const blocked_pipe = elixirDefinitionInContainer(&snap, "App.Rule4Gated", "blocked_pipe", "function", "blocked_pipe/1").?;
+    const blocked_if = elixirDefinitionInContainer(&snap, "App.Rule4Gated", "blocked_if", "function", "blocked_if/1").?;
+    const blocked_plus = elixirDefinitionInContainer(&snap, "App.Rule4Gated", "blocked_plus", "function", "blocked_plus/1").?;
+    const direct = elixirDefinitionInContainer(&snap, "App.Rule4Gated", "direct", "function", "direct/1").?;
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, blocked_pipe, helper));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, blocked_if, helper));
+    try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, blocked_plus, helper));
+    try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, direct, helper));
+
+    // Excluding structural `defp/2` withdraws `Kernel` meaning on `App.StructuralExcluded`.
+    const struct_exc = elixirDefinition(&snap, "App.StructuralExcluded", "defmodule", null).?;
+    try testing.expectEqualStrings("open", struct_exc.extension.get("elixir.exports").?);
+    try testing.expect(elixirDefinitionInContainer(&snap, "App.StructuralExcluded", "foo", "function", "foo/0") == null);
+    try testing.expectEqual(@as(usize, 0), snap.countApproximateAssertions());
+}
+
+test "elixir indexes multi-target defimpl with per-target REFERENCES, identity stability, and duplicate/empty rejection" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const v1 =
+        \\defprotocol App.Fmt do
+        \\  def show(x)
+        \\end
+        \\
+        \\defmodule App.A do
+        \\  defstruct [:x]
+        \\end
+        \\
+        \\defmodule App.B do
+        \\  defstruct [:x]
+        \\end
+        \\
+        \\defmodule App.C do
+        \\  defstruct [:x]
+        \\end
+        \\
+        \\defimpl App.Fmt, for: [App.A, App.B, Integer] do
+        \\  def show(v), do: __MODULE__.finish(v)
+        \\  def finish(v), do: v
+        \\end
+        \\
+        \\defmodule App.Host do
+        \\  alias App.A
+        \\  defimpl App.Fmt, for: [A, App.A] do
+        \\    def show(v), do: v
+        \\  end
+        \\  defimpl App.Fmt, for: [] do
+        \\    def show(v), do: v
+        \\  end
+        \\  defimpl App.Fmt, for: [App.C] do
+        \\    def show(v), do: v
+        \\  end
+        \\end
+        \\
+    ;
+    const unit = try graph.addSourceUnit("lib/multi_impl.ex", .elixir, v1);
+    try testing.expect((try analyzer.indexUnit(&graph, unit)).applied);
+
+    var a_impl_id: core.model.EntityId = undefined;
+    var b_impl_id: core.model.EntityId = undefined;
+    var a_show_id: core.model.EntityId = undefined;
+    {
+        var snap = try graph.publish();
+        defer snap.deinit();
+
+        const proto = elixirDefinition(&snap, "App.Fmt", "defprotocol", null).?;
+        const mod_a = elixirDefinition(&snap, "App.A", "defmodule", null).?;
+        const mod_b = elixirDefinition(&snap, "App.B", "defmodule", null).?;
+        const mod_c = elixirDefinition(&snap, "App.C", "defmodule", null).?;
+
+        const a_impl = elixirDefinition(&snap, "App.Fmt.App.A", "defimpl", null).?;
+        const b_impl = elixirDefinition(&snap, "App.Fmt.App.B", "defimpl", null).?;
+        const int_impl = elixirDefinition(&snap, "App.Fmt.Integer", "defimpl", null).?;
+        const c_impl = elixirDefinition(&snap, "App.Fmt.App.C", "defimpl", null).?;
+        a_impl_id = a_impl.id;
+        b_impl_id = b_impl.id;
+
+        try testing.expectEqualStrings("App.Fmt.App.A", a_impl.extension.get("elixir.module").?);
+        try testing.expectEqualStrings("App.Fmt.App.B", b_impl.extension.get("elixir.module").?);
+        try testing.expectEqualStrings("App.Fmt.Integer", int_impl.extension.get("elixir.module").?);
+        // Nested `defimpl App.Fmt, for: [App.C]` inside `App.Host` is NOT double-prefixed!
+        try testing.expectEqualStrings("App.Fmt.App.C", c_impl.extension.get("elixir.module").?);
+
+        try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, a_impl, proto));
+        try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, a_impl, mod_a));
+        try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, b_impl, proto));
+        try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, b_impl, mod_b));
+        try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, int_impl, proto));
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{ .kind = .references, .source = int_impl.id, .resolution = .unresolved }));
+        try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, c_impl, proto));
+        try testing.expectEqual(@as(usize, 1), countElixirRefFacts(&snap, c_impl, mod_c));
+
+        // `__MODULE__.finish(v)` inside `App.Fmt.App.A` resolves to `App.Fmt.App.A.finish/1`!
+        const a_show = elixirDefinitionInContainer(&snap, "App.Fmt.App.A", "show", "function", "show/1").?;
+        const a_finish = elixirDefinitionInContainer(&snap, "App.Fmt.App.A", "finish", "function", "finish/1").?;
+        const b_show = elixirDefinitionInContainer(&snap, "App.Fmt.App.B", "show", "function", "show/1").?;
+        const b_finish = elixirDefinitionInContainer(&snap, "App.Fmt.App.B", "finish", "function", "finish/1").?;
+        a_show_id = a_show.id;
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, a_show, a_finish));
+        try testing.expectEqual(@as(usize, 0), countElixirCallFacts(&snap, a_show, b_finish));
+        try testing.expectEqual(@as(usize, 1), countElixirCallFacts(&snap, b_show, b_finish));
+
+        // Alias-colliding `[A, App.A]` and empty `[]` inside `App.Host` are rejected as `2 module-body defimpl`!
+        try testing.expect(hasDiagnostic(&snap, "2 module-body `defimpl`"));
+        try testing.expectEqual(@as(usize, 0), snap.countApproximateAssertions());
+    }
+
+    // Reordering `[App.B, App.A, Integer]` preserves EntityIds for `App.Fmt.App.A`, `App.Fmt.App.B`, and `show/1`!
+    const v2 =
+        \\defprotocol App.Fmt do
+        \\  def show(x)
+        \\end
+        \\
+        \\defmodule App.A do
+        \\  defstruct [:x]
+        \\end
+        \\
+        \\defmodule App.B do
+        \\  defstruct [:x]
+        \\end
+        \\
+        \\defimpl App.Fmt, for: [App.B, App.A, Integer] do
+        \\  def show(v), do: __MODULE__.finish(v)
+        \\  def finish(v), do: v
+        \\end
+        \\
+    ;
+    _ = try graph.setSourceUnitBytes(unit, v2);
+    try testing.expect((try analyzer.indexUnit(&graph, unit)).applied);
+    {
+        var snap = try graph.publish();
+        defer snap.deinit();
+        try testing.expectEqual(a_impl_id, elixirDefinition(&snap, "App.Fmt.App.A", "defimpl", null).?.id);
+        try testing.expectEqual(b_impl_id, elixirDefinition(&snap, "App.Fmt.App.B", "defimpl", null).?.id);
+        try testing.expectEqual(a_show_id, elixirDefinitionInContainer(&snap, "App.Fmt.App.A", "show", "function", "show/1").?.id);
+    }
+
+    // Allocation-failure safety across `@behaviour`, `import Kernel, except:`, and multi-target `defimpl`.
+    const oom_src =
+        \\defprotocol P do
+        \\  def f(x)
+        \\end
+        \\defmodule M do
+        \\  import Kernel, except: [length: 1]
+        \\  @behaviour P
+        \\  def f(x), do: x
+        \\end
+        \\defimpl P, for: [M, Atom] do
+        \\  def f(x), do: x
+        \\end
+        \\
+    ;
+    var oom_parser = try ts.Parser.init(.elixir);
+    defer oom_parser.deinit();
+    var oom_tree = try oom_parser.parse(oom_src, null);
+    defer oom_tree.deinit();
+
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, tree_val: ts.Tree, src: []const u8) !void {
+            const pairs = try elixir.referencedPairs(gpa, tree_val.root(), src);
+            defer {
+                for (pairs) |p| {
+                    gpa.free(p.module);
+                    gpa.free(p.callable);
+                }
+                gpa.free(pairs);
+            }
+            var builder = core.contract.BatchBuilder.init(gpa, @enumFromInt(1), elixir.capabilities);
+            defer builder.deinit();
+            try elixir.analyze(&builder, .{ .unit = .{
+                .id = @enumFromInt(1),
+                .path = "lib/oom.ex",
+                .language = .elixir,
+                .bytes = src,
+            } }, tree_val, .empty);
+        }
+    }.run, .{ oom_tree, oom_src });
 }
 
 test "Swift signatures keep overload identities across body edits and report changed ones as lost" {

@@ -40,3 +40,4 @@ The status column repeats each record's frontmatter `status`;
 | [018](018_add_minimal_swift_frontend.md) | accepted | Add A Minimal Swift Frontend |
 | [019](019_elixir_cross_unit_calls_and_module_narrowings.md) | accepted | Allow Elixir Cross-Unit Calls, `defdelegate`, OTP/ExUnit `use`, And Module Narrowings |
 | [020](020_elixir_exunit_open_imports_captures_and_protocols.md) | accepted | Allow Elixir ExUnit Test Entities, Closed Open-Imports, Captures, Structs, Guards, And Protocols |
+| [021](021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md) | accepted | Allow Elixir `@behaviour` References, `import Kernel, except:`, And Multi-Target `defimpl` |
