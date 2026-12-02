@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-09-27"
+updated: "2026-12-01"
 ---
 
 # Tooling Policy
@@ -220,3 +220,24 @@ against Zig 0.16.0.
   names both override flags. Do not work around that message by editing
   `build.zig`; run `./scripts/setup-tree-sitter-grammars.sh` or point the flags
   at the right paths.
+
+## Elixir Frontend Addendum
+
+The Elixir frontend (`src/frontends/elixir.zig`) pins its `Kernel`, `ExUnit`,
+and OTP `use` tables to **Elixir 1.20.5** (`pinned_elixir_version = "1.20.5"`,
+verified on OTP 28). Elixir is not a build prerequisite for `semidx`: building,
+indexing, and querying stay strictly local and network-free.
+
+- **Upstream release check:** Whenever planning or modifying Elixir frontend
+  coverage, refreshing pinned stdlib/`use` tables, or citing the current Elixir
+  version, verify the latest official Elixir release against
+  `https://github.com/elixir-lang/elixir/releases` (for example with
+  `./scripts/check-elixir-release.sh --latest` or a web/GitHub release lookup)
+  instead of relying on memory.
+- Run `./scripts/check-elixir-release.sh` (offline) to print the repository's
+  `pinned_elixir_version` alongside any local `elixir` binary on `PATH`. Never
+  wire `--latest` or any network check into `zig build`, indexing, or git hooks.
+- When advancing `pinned_elixir_version`, verify `Kernel.__info__(:functions)`,
+  `Kernel.__info__(:macros)`, `Kernel.SpecialForms`, `ExUnit.*`, and the
+  allowlisted OTP/`ExUnit.Case` `use` expansions against the actual target
+  Elixir release before updating comments or tables.

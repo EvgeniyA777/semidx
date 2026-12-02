@@ -153,8 +153,9 @@ documents that own history, rationale, and evidence.
   `defstruct`/`defexception`, and `ExUnit.Case` `test`/`setup`/`setup_all`
   entities, with local, `import Kernel, except:`, closed `import`, `defdelegate`,
   and alias/`__MODULE__` `CALLS` plus capture/`%Struct{}`/`defimpl`/`@behaviour`
-  `REFERENCES` across visible `.ex` Mix units and `Upkeep` reader hints/aspects
-  ([ADR 016](docs/adr/016_add_minimal_elixir_frontend.md)–[ADR 021](docs/adr/021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md);
+  `REFERENCES` across visible `.ex` Mix units and `Upkeep` reader hints/aspects,
+  pinned to Elixir 1.20.5 ([tooling.md](docs/agent-policy/tooling.md#elixir-frontend-addendum);
+  [ADR 016](docs/adr/016_add_minimal_elixir_frontend.md)–[ADR 021](docs/adr/021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md);
   [matrix](docs/spec/capability_matrix.md#elixir)).
 - Kotlin covers top-level classes, interfaces, objects and non-extension
   functions plus direct non-extension methods; exact calls require ADR 017's

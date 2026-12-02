@@ -13,7 +13,7 @@
 //! via `DEFINES`, lexical `alias`, `require`, `import Kernel, except:`, and
 //! closed open/filtered/`only:` `import` resolution, narrowed Rule 5
 //! required-module tracking, isolated module-level `if`/`unless`/`for` regions,
-//! the pinned Elixir 1.19.5 OTP/`ExUnit.Case` `use` allowlist, and same-unit
+//! the pinned Elixir 1.20.5 OTP/`ExUnit.Case` `use` allowlist, and same-unit
 //! plus cross-unit `CALLS` and `REFERENCES` facts within Mix visibility
 //! boundaries. Everything outside the slice is reported as unsupported or
 //! unresolved rather than approximated, and Elixir vocabulary stays in the
@@ -30,7 +30,9 @@ const contract = core.contract;
 
 pub const grammar: ts.Grammar = .elixir;
 
-pub const version = std.fmt.comptimePrint("plan-024.0+ts-abi{d}", .{ts.runtime_abi_version});
+pub const pinned_elixir_version = "1.20.5";
+
+pub const version = std.fmt.comptimePrint("plan-024.1+ts-abi{d}", .{ts.runtime_abi_version});
 
 pub const exports_label_key = "elixir.exports";
 pub const struct_label_key = "elixir.struct";
@@ -234,7 +236,7 @@ pub const NameArity = struct {
     arity: u32,
 };
 
-/// `Kernel.__info__(:functions)` in Elixir 1.19.5 (OTP 28), generated with:
+/// `Kernel.__info__(:functions)` in Elixir 1.20.5 (OTP 28), generated with:
 /// `elixir -e 'Kernel.__info__(:functions) |> Enum.sort() |> Enum.each(fn {f, a} -> IO.puts("#{f}/#{a}") end)'`
 ///
 /// Decides only whether rule 4 walks arguments/operands, never a fact.
@@ -327,7 +329,7 @@ const kernel_functions = [_]NameArity{
 };
 
 /// Allowlisted `Kernel` macros whose expansions evaluate their arguments or
-/// operands as code (ADR 016 rule 4, pinned to Elixir 1.19.5).
+/// operands as code (ADR 016 rule 4, pinned to Elixir 1.20.5).
 const kernel_code_macros = [_]NameArity{
     .{ .name = "!", .arity = 1 },
     .{ .name = "&&", .arity = 2 },
@@ -350,7 +352,7 @@ const kernel_code_macros = [_]NameArity{
     .{ .name = "||", .arity = 2 },
 };
 
-/// Remaining `Kernel.__info__(:macros)` entries in Elixir 1.19.5 (OTP 28)
+/// Remaining `Kernel.__info__(:macros)` entries in Elixir 1.20.5 (OTP 28)
 /// outside `kernel_code_macros` (`19 + 57 = 76` macros total). Used so any
 /// imported callable colliding with an auto-imported `Kernel` export fails
 /// closed as ambiguous (`ADR 020 §2`).
@@ -444,7 +446,7 @@ const supervisor_spec_exports = [_]StdlibExport{
     .{ .name = "worker", .arity = 3, .is_function = true, .kind = .regular_fn },
 };
 
-/// `ExUnit.Assertions` exports in Elixir 1.19.5 (OTP 28).
+/// `ExUnit.Assertions` exports in Elixir 1.20.5 (OTP 28).
 const ex_unit_assertions_exports = [_]StdlibExport{
     .{ .name = "__equal__?", .arity = 2, .is_function = true, .kind = .regular_fn },
     .{ .name = "__expand_pattern__", .arity = 2, .is_function = true, .kind = .regular_fn },
@@ -479,7 +481,7 @@ const ex_unit_assertions_exports = [_]StdlibExport{
     .{ .name = "refute_received", .arity = 2, .is_function = false, .kind = .receive_pattern_macro },
 };
 
-/// `ExUnit.Callbacks` exports in Elixir 1.19.5 (OTP 28).
+/// `ExUnit.Callbacks` exports in Elixir 1.20.5 (OTP 28).
 const ex_unit_callbacks_exports = [_]StdlibExport{
     .{ .name = "__callback__", .arity = 2, .is_function = true, .kind = .regular_fn },
     .{ .name = "__callbacks__", .arity = 1, .is_function = true, .kind = .regular_fn },
@@ -509,7 +511,7 @@ const ex_unit_callbacks_exports = [_]StdlibExport{
     .{ .name = "setup_all", .arity = 2, .is_function = false, .kind = .non_expr_macro },
 };
 
-/// `ExUnit.Case` exports and `use ExUnit.Case` explicit `only:` list in Elixir 1.19.5.
+/// `ExUnit.Case` exports and `use ExUnit.Case` explicit `only:` list in Elixir 1.20.5.
 const ex_unit_case_use_only = [_]NameArity{
     .{ .name = "describe", .arity = 2 },
     .{ .name = "test", .arity = 1 },
@@ -538,7 +540,7 @@ const ex_unit_case_exports = [_]StdlibExport{
     .{ .name = "test", .arity = 3, .is_function = false, .kind = .non_expr_macro },
 };
 
-/// `ExUnit.DocTest` exports in Elixir 1.19.5 (OTP 28).
+/// `ExUnit.DocTest` exports in Elixir 1.20.5 (OTP 28).
 const ex_unit_doctest_exports = [_]StdlibExport{
     .{ .name = "__doctest_file__", .arity = 3, .is_function = true, .kind = .regular_fn },
     .{ .name = "__doctests__", .arity = 2, .is_function = true, .kind = .regular_fn },

@@ -2429,7 +2429,7 @@ test "elixir treats bitstring type specifiers as non-calls and walks only size a
     var graph = try core.Graph.init(testing.allocator, "fixtures");
     defer graph.deinit();
 
-    // Elixir 1.19.5 never calls a local `size/1` or `unit/1` for a segment
+    // Elixir 1.20.5 never calls a local `size/1` or `unit/1` for a segment
     // modifier, but it does evaluate the expression inside `size(...)`.
     const outcome = try indexElixir(&analyzer, &graph, "lib/bits.ex",
         \\defmodule Bits do
@@ -2831,7 +2831,7 @@ test "elixir withholds declarations after Kernel is imported with options throug
     defer analyzer.deinit();
     var graph = try core.Graph.init(testing.allocator, "fixtures");
     defer graph.deinit();
-    // Elixir 1.19.5 compiles each `ghost` module with no exported functions
+    // Elixir 1.20.5 compiles each `ghost` module with no exported functions
     // when a replacement `def/2` is imported after these forms.
     _ = try indexElixir(&analyzer, &graph, "kernel_import.ex",
         \\defmodule AtomKernel do
@@ -2879,7 +2879,7 @@ test "elixir withdraws rules 4 and 5 in a clause whose calls may expand into dir
     defer analyzer.deinit();
     var graph = try core.Graph.init(testing.allocator, "fixtures");
     defer graph.deinit();
-    // On Elixir 1.19.5, `use Provider` and a local macro whose expansion adds
+    // On Elixir 1.20.5, `use Provider` and a local macro whose expansion adds
     // `require DropMacro`, `import Kernel, except: [if: 2]`, and
     // `import DropMacro, only: [if: 2]` made `if(helper(), ...)` and
     // `DropMacro.discard(helper())` discard `helper()` unevaluated.
@@ -2948,7 +2948,7 @@ test "elixir withdraws rules 4 and 5 in a clause whose calls may expand into dir
     defer snapshot.deinit();
     const helper = elixirDefinition(&snapshot, "helper", "function", "helper/0").?;
 
-    // Qualified `Kernel.use` needs no `require`: Elixir 1.19.5 dropped
+    // Qualified `Kernel.use` needs no `require`: Elixir 1.20.5 dropped
     // `helper()` for the alias, atom, and alias-bound spellings too.
     for ([_][]const u8{
         "via_use/0",            "via_local_macro/0",

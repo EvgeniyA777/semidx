@@ -95,8 +95,10 @@ rules:
 
 ## Required Tests
 
-- Positive and negative `Elixir 1.19.5`-verified twins for any newly admitted
-  `use`, `mix.exs` umbrella, template, or `Record` rule.
+- Positive and negative `Elixir 1.20.5`-verified twins (re-checking the latest
+  upstream release at `https://github.com/elixir-lang/elixir/releases` via
+  `./scripts/check-elixir-release.sh --latest` before promoting to a plan) for
+  any newly admitted `use`, `mix.exs` umbrella, template, or `Record` rule.
 - Proof that unknown third-party `use` macros still fail closed rather than
   emitting guessed `CALLS` facts.
 - Incremental `Upkeep` tests when a `__using__/1` provider, umbrella `mix.exs`,
