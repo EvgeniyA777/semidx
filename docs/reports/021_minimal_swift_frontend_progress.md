@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "completed"
 status: "completed"
 agent_action: "historical_reference_only"
-updated: "2026-11-30"
+updated: "2026-12-02"
 ---
 
 # 021: Minimal Swift Frontend Progress
@@ -329,3 +329,58 @@ to stderr on purpose. So each such step ends with the step tree and this line,
 while the build exits 0. A failed step makes the build exit 1. The `minimal`
 error styles leave the line out, but they also drop the command for a real
 failure, so the gate keeps the default.
+
+## Post-completion review, 2026-12-02
+
+The review reproduced five findings in the Swift frontend at `d217cc0`,
+under [ADR 018](../adr/018_add_minimal_swift_frontend.md). All five were
+open at the end of the review.
+
+1. **P1 — A comment hides an overload and fabricates a call target.** In a
+   private struct with `pick() -> Int`, `pick() -> String`, and
+   `func run() -> String { pick() }`, insert `/* comment */` between `func`
+   and the String overload's name. Swift still calls the String overload.
+   After `semidx_sync`, that definition disappears and `run` changes from
+   `unresolved` to a `CALLS` fact targeting the Int overload. Skip comment
+   nodes between `func` and the declared name.
+   [Function name extraction](../../src/frontends/swift.zig#L77)
+2. **P1 — Locally bound `self` and `Self` resolve to the enclosing type.**
+   After ``let `self` = Other()`` in an instance method, `self.pick()` calls
+   `Other.pick()`. After ``let `Self` = Other.self`` in a static method,
+   `Self.pick()` calls `Other.pick()` on that metatype. The graph records
+   each call as a fact to the enclosing type's own `pick`. Check for local
+   receiver bindings before treating `self` or `Self` as the enclosing type.
+   [Receiver classification](../../src/frontends/swift.zig#L805) ·
+   [Shadowing check](../../src/frontends/swift.zig#L907)
+3. **P1 — Accessor and observer parameters are missed as local bindings.**
+   For a local variable of type `() -> String`, `newValue()` in a `set`
+   block and `oldValue()` in `didSet` invoke the parameter closures. A call
+   to `replacement()` inside `willSet(replacement)` behaves the same way.
+   When the enclosing type has methods of those names, the graph records
+   three `CALLS` facts to those methods. Include explicit and implicit
+   accessor and observer parameters in local binding collection.
+   [Binding collection](../../src/frontends/swift.zig#L710)
+4. **P2 — Return-type modifiers truncate signatures.** Swift accepts
+   overloads returning `sending Int` and `sending String`. Both produce
+   `pick()->sending`, so the graph drops both definitions as a collision.
+   Likewise, overloads returning `@Sendable () -> Int` and
+   `@Sendable () -> String` collide on `make()->@Sendable`. Editing a lone
+   method's result from `sending Int` to `sending String` also keeps its
+   `EntityId` after `semidx_sync`. Include the complete written result type
+   in the signature so these overloads stay distinct and the type edit
+   records identity loss. [Signature extraction](../../src/frontends/swift.zig#L194) ·
+   [ADR 018 identity rules](../adr/018_add_minimal_swift_frontend.md#definitions)
+5. **P3 — A typed throwing method loses `swift.throws`.** A method declared
+   `throws(ReviewError)` that throws `.invalid` is indexed without the
+   label. The pinned grammar represents the typed form as `throws_clause`,
+   and the label check only reads `throws`. Recognize both node forms.
+   [Throwing label](../../src/frontends/swift.zig#L628)
+
+### Review verification
+
+- Apple Swift 6.4.2 compiled the reproduction sources. The local MCP
+  preview of `d217cc0` reproduced the graph results on temporary roots
+  with `semidx_sync`, `semidx_find_definitions`, and `semidx_context`.
+- `zig build test test-mcp -Dgrammars-dir=<local-grammar-dir> --summary all`
+  passed on an isolated copy of `d217cc0` with Zig 0.16.0. The run completed
+  23/23 steps with 412 tests passed and 2 skipped.
