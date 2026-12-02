@@ -250,12 +250,29 @@ pub const Index = struct {
         // other unit in the batch has been analyzed.
         var moved: std.ArrayList(model.SourceUnitId) = .empty;
         defer moved.deinit(gpa);
+        var moved_old_py_mods: std.ArrayList([]u8) = .empty;
+        defer {
+            for (moved_old_py_mods.items) |m| gpa.free(m);
+            moved_old_py_mods.deinit(gpa);
+        }
         for (correspondence.decisions) |decision| {
             switch (decision) {
                 .renamed => |match| {
                     const destination = found.units[match.scan_index].path;
-                    const origin = if (self.graph.unit(match.id)) |record| record.path else "";
-                    const relocated = relocatedPath(origin, destination);
+                    const rec = self.graph.unit(match.id);
+                    const origin = if (rec) |r| r.path else "";
+                    const is_python = if (rec) |r| r.language == .python else false;
+                    // For Python, the filename stem IS the module name, so any
+                    // path change (even in the same directory) changes the module
+                    // name and must notify readers of both old and new names.
+                    if (is_python) {
+                        if (try frontends.python_modules.anyModuleNameOf(&self.graph, match.id, gpa)) |m| {
+                            try moved_old_py_mods.append(gpa, m);
+                        }
+                    }
+
+                    const relocated = relocatedPath(origin, destination) or
+                        (is_python and !std.mem.eql(u8, origin, destination));
                     _ = try self.graph.setSourceUnitPath(match.id, destination);
                     outcome.renamed += 1;
                     if (relocated) try moved.append(gpa, match.id);
@@ -305,7 +322,7 @@ pub const Index = struct {
                 _ = try self.analyzer.indexUnit(&self.graph, unit);
                 outcome.analyzed += 1;
             }
-            try upkeep.recordRenames(moved.items);
+            try upkeep.recordRenames(moved.items, moved_old_py_mods.items);
         }
 
         try upkeep.finish(&outcome);
@@ -363,14 +380,24 @@ pub const Index = struct {
         unit: model.SourceUnitId,
         path: []const u8,
     ) !void {
-        const origin = if (self.graph.unit(unit)) |record| record.path else "";
-        const relocated = relocatedPath(origin, path);
+        const rec = self.graph.unit(unit);
+        const origin = if (rec) |r| r.path else "";
+        const is_python = if (rec) |r| r.language == .python else false;
+        const old_py_mod = if (is_python)
+            try frontends.python_modules.anyModuleNameOf(&self.graph, unit, self.graph.gpa)
+        else
+            null;
+        defer if (old_py_mod) |m| self.graph.gpa.free(m);
+
+        const relocated = relocatedPath(origin, path) or
+            (is_python and !std.mem.eql(u8, origin, path));
         var upkeep = try Upkeep.begin(self, &.{unit});
         defer upkeep.deinit();
         _ = try self.graph.setSourceUnitPath(unit, path);
         if (relocated) {
             _ = try self.analyzer.indexUnit(&self.graph, unit);
-            try upkeep.recordRenames(&.{unit});
+            const old_slice: []const []const u8 = if (old_py_mod) |m| &.{m} else &.{};
+            try upkeep.recordRenames(&.{unit}, old_slice);
         }
         try upkeep.finish(null);
     }
@@ -558,7 +585,7 @@ const Upkeep = struct {
         self.elixir_shape_before.clearRetainingCapacity();
         try frontends.elixir_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.elixir_shape_before);
         frontends.python_modules.freeAspects(self.gpa, &self.python_shape_before);
-        try frontends.python_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.python_shape_before);
+        try frontends.python_modules.aspectsOf(&self.index.graph, &self.index.analyzer.python_modules, unit, self.gpa, &self.python_shape_before);
     }
 
     /// The captured unit left the index and exports nothing now.
@@ -583,7 +610,7 @@ const Upkeep = struct {
         self.elixir_shape_after.clearRetainingCapacity();
         try frontends.elixir_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.elixir_shape_after);
         frontends.python_modules.freeAspects(self.gpa, &self.python_shape_after);
-        try frontends.python_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.python_shape_after);
+        try frontends.python_modules.aspectsOf(&self.index.graph, &self.index.analyzer.python_modules, unit, self.gpa, &self.python_shape_after);
         try self.markChanges();
     }
 
@@ -603,8 +630,11 @@ const Upkeep = struct {
     /// places of all of them. Numbering them in sequence would make each one
     /// owe the ones analyzed before it a second pass for a change none of them
     /// can see.
-    fn recordRenames(self: *Upkeep, units: []const model.SourceUnitId) !void {
+    fn recordRenames(self: *Upkeep, units: []const model.SourceUnitId, old_py_mods: []const []const u8) !void {
         self.step += 1;
+        for (old_py_mods) |old_mod| {
+            try self.noteChangedPythonModule(old_mod);
+        }
         var elixir_names: std.ArrayList([]const u8) = .empty;
         defer elixir_names.deinit(self.gpa);
         for (units) |unit| {

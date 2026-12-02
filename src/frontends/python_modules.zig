@@ -129,6 +129,9 @@ pub const ExportedSymbol = struct {
     entity: model.EntityId,
     /// Unit that defines `entity` (may differ from the importing module when re-exported).
     provider_unit: model.SourceUnitId,
+    /// All intermediate & leaf units traversed along a re-export chain, so consumers
+    /// declare `DraftDependency` on every hop.
+    chain_units: []const model.SourceUnitId = &.{},
     role: []const u8,
 };
 
@@ -151,6 +154,9 @@ pub const ContextEntry = struct {
 pub const Context = struct {
     entries: []const ContextEntry = &.{},
     external_classes: []const python_hierarchy.ClassNode = &.{},
+    /// Every dotted module name inspected (including intermediate and leaf
+    /// re-export targets) so `Analyzer` registers reader hints for all of them.
+    traversed_modules: []const []const u8 = &.{},
 
     pub fn lookup(self: *const Context, module_name: []const u8) ?ModuleResolution {
         for (self.entries) |entry| {
@@ -180,6 +186,7 @@ pub const Aspect = struct {
 
 pub fn aspectsOf(
     graph: *Graph,
+    modules: *const Modules,
     unit: model.SourceUnitId,
     gpa: Allocator,
     out: *std.ArrayList(Aspect),
@@ -191,9 +198,45 @@ pub fn aspectsOf(
         .module_name = mod.name,
         .symbol_name = "",
         .role = if (mod.is_package) "package" else "module",
-        .detail = "",
+        .detail = if (mod.is_stub) try gpa.dupe(u8, "stub") else "",
         .exportable = true,
     });
+
+    // Include `ModuleSurface` (`__all__` and explicit re-exports) so edits to
+    // intermediate re-export modules invalidate transitive readers in `Upkeep`.
+    if (modules.surfaces.getPtr(unit)) |surf| {
+        switch (surf.all_filter) {
+            .none => {},
+            .dynamic => try out.append(gpa, .{
+                .module_name = try gpa.dupe(u8, mod.name),
+                .symbol_name = try gpa.dupe(u8, "__all__"),
+                .role = "all",
+                .detail = try gpa.dupe(u8, "dynamic"),
+                .exportable = false,
+            }),
+            .static => |items| {
+                for (items) |item| {
+                    try out.append(gpa, .{
+                        .module_name = try gpa.dupe(u8, mod.name),
+                        .symbol_name = try gpa.dupe(u8, "__all__"),
+                        .role = "all",
+                        .detail = try gpa.dupe(u8, item),
+                        .exportable = true,
+                    });
+                }
+            },
+        }
+        for (surf.reexports) |r| {
+            const target = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ r.target_module, r.target_name });
+            try out.append(gpa, .{
+                .module_name = try gpa.dupe(u8, mod.name),
+                .symbol_name = try gpa.dupe(u8, r.local_name),
+                .role = "reexport",
+                .detail = target,
+                .exportable = true,
+            });
+        }
+    }
 
     var definitions: std.ArrayList(model.EntityId) = .empty;
     defer definitions.deinit(gpa);
@@ -209,12 +252,16 @@ pub fn aspectsOf(
         if (entity.identity.container_path.len == 0) {
             const exp_val = entity.extension.get(exportable_key) orelse "false";
             const is_exp = std.mem.eql(u8, exp_val, "true");
-            const detail = entity.extension.get(python_hierarchy.bases_closed_key) orelse "";
+            const bc = entity.extension.get(python_hierarchy.bases_closed_key) orelse "";
+            const sh = entity.extension.get(python_hierarchy.shadowed_members_key) orelse "";
+            const ia = entity.extension.get(python_hierarchy.instance_assigned_key) orelse "";
+            const ig = entity.extension.get(python_hierarchy.inherits_generic_key) orelse "";
+            const detail = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}", .{ bc, sh, ia, ig });
             try out.append(gpa, .{
                 .module_name = try gpa.dupe(u8, mod.name),
                 .symbol_name = try gpa.dupe(u8, sym_name),
                 .role = entity.identity.role,
-                .detail = try gpa.dupe(u8, detail),
+                .detail = detail,
                 .exportable = is_exp,
             });
         } else if (entity.identity.container_path.len == 1 and std.mem.eql(u8, entity.identity.role, "method")) {
@@ -381,12 +428,44 @@ pub const Modules = struct {
         return .{ .ambiguous = stub_count + impl_count };
     }
 
+    fn appendUniqueMod(
+        allocator: Allocator,
+        list: *std.ArrayList([]const u8),
+        mod_name: []const u8,
+    ) Allocator.Error!void {
+        for (list.items) |existing| {
+            if (std.mem.eql(u8, existing, mod_name)) return;
+        }
+        try list.append(allocator, try allocator.dupe(u8, mod_name));
+    }
+
+    fn appendUniqueUnit(
+        allocator: Allocator,
+        list: *std.ArrayList(model.SourceUnitId),
+        unit: model.SourceUnitId,
+    ) Allocator.Error!void {
+        for (list.items) |existing| {
+            if (existing == unit) return;
+        }
+        try list.append(allocator, unit);
+    }
+
+    fn countReexportsNamed(reexports: []const Reexport, local_name: []const u8) u32 {
+        var count: u32 = 0;
+        for (reexports) |r| {
+            if (std.mem.eql(u8, r.local_name, local_name)) count += 1;
+        }
+        return count;
+    }
+
     fn resolveExportedSymbol(
         self: *const Modules,
         graph: *Graph,
         mod_name: []const u8,
         sym_name: []const u8,
         visited: *std.ArrayList([]const u8),
+        chain_units: *std.ArrayList(model.SourceUnitId),
+        traversed_modules: *std.ArrayList([]const u8),
         allocator: Allocator,
     ) Allocator.Error!?ExportedSymbol {
         if (visited.items.len >= 16) return null;
@@ -395,11 +474,14 @@ pub const Modules = struct {
         }
         try visited.append(allocator, mod_name);
         defer _ = visited.pop();
+        try appendUniqueMod(allocator, traversed_modules, mod_name);
 
         const prov = switch (try self.lookupUniqueProvider(graph, mod_name, allocator)) {
             .unique => |u| u,
             else => return null,
         };
+        try appendUniqueUnit(allocator, chain_units, prov.unit);
+
         const surf = self.surfaces.getPtr(prov.unit);
         if (surf) |s| {
             if (!s.allowsName(sym_name)) return null;
@@ -426,11 +508,20 @@ pub const Modules = struct {
             };
         }
 
-        // Explicit re-export in `prov.unit` (e.g. `__init__.py`).
+        // Explicit re-export in `prov.unit` (fail-closed if bound more than once).
         if (surf) |s| {
+            if (countReexportsNamed(s.reexports, sym_name) != 1) return null;
             for (s.reexports) |r| {
                 if (!std.mem.eql(u8, r.local_name, sym_name)) continue;
-                if (try self.resolveExportedSymbol(graph, r.target_module, r.target_name, visited, allocator)) |resolved| {
+                if (try self.resolveExportedSymbol(
+                    graph,
+                    r.target_module,
+                    r.target_name,
+                    visited,
+                    chain_units,
+                    traversed_modules,
+                    allocator,
+                )) |resolved| {
                     return .{
                         .name = try allocator.dupe(u8, r.local_name),
                         .entity = resolved.entity,
@@ -452,8 +543,10 @@ pub const Modules = struct {
         if (requested_modules.len == 0) return .{};
         var entries: std.ArrayList(ContextEntry) = .empty;
         var seed_classes: std.ArrayList(model.EntityId) = .empty;
+        var traversed_modules: std.ArrayList([]const u8) = .empty;
 
         for (requested_modules) |mod_name| {
+            try appendUniqueMod(allocator, &traversed_modules, mod_name);
             const res: ModuleResolution = switch (try self.lookupUniqueProvider(graph, mod_name, allocator)) {
                 .missing => .missing,
                 .ambiguous => |n| .{ .ambiguous = n },
@@ -476,6 +569,8 @@ pub const Modules = struct {
                             if (!std.mem.eql(u8, exp_val, "true")) continue;
                             if (surf) |s| {
                                 if (!s.allowsName(sym_name)) continue;
+                                // If also re-exported with the same name, fail closed.
+                                if (countReexportsNamed(s.reexports, sym_name) > 0) continue;
                             }
                             try exports.append(allocator, .{
                                 .name = sym_name,
@@ -488,13 +583,14 @@ pub const Modules = struct {
                             }
                         }
 
-                        // Follow explicit re-exports (e.g. from `__init__.py`).
+                        // Follow explicit re-exports (e.g. from `__init__.py`), fail-closed
+                        // when a name is re-exported more than once.
                         if (surf) |s| {
                             var visited: std.ArrayList([]const u8) = .empty;
                             try visited.append(allocator, mod_name);
                             for (s.reexports) |r| {
                                 if (!s.allowsName(r.local_name)) continue;
-                                // Skip if already exported directly.
+                                if (countReexportsNamed(s.reexports, r.local_name) != 1) continue;
                                 var dup = false;
                                 for (exports.items) |ex| {
                                     if (std.mem.eql(u8, ex.name, r.local_name)) {
@@ -503,11 +599,22 @@ pub const Modules = struct {
                                     }
                                 }
                                 if (dup) continue;
-                                if (try self.resolveExportedSymbol(graph, r.target_module, r.target_name, &visited, allocator)) |resolved| {
+                                var chain_units: std.ArrayList(model.SourceUnitId) = .empty;
+                                try appendUniqueUnit(allocator, &chain_units, prov.unit);
+                                if (try self.resolveExportedSymbol(
+                                    graph,
+                                    r.target_module,
+                                    r.target_name,
+                                    &visited,
+                                    &chain_units,
+                                    &traversed_modules,
+                                    allocator,
+                                )) |resolved| {
                                     try exports.append(allocator, .{
                                         .name = try allocator.dupe(u8, r.local_name),
                                         .entity = resolved.entity,
                                         .provider_unit = resolved.provider_unit,
+                                        .chain_units = try chain_units.toOwnedSlice(allocator),
                                         .role = resolved.role,
                                     });
                                     if (std.mem.eql(u8, resolved.role, "class")) {
@@ -537,6 +644,7 @@ pub const Modules = struct {
         return .{
             .entries = try entries.toOwnedSlice(allocator),
             .external_classes = ext_classes,
+            .traversed_modules = try traversed_modules.toOwnedSlice(allocator),
         };
     }
 };

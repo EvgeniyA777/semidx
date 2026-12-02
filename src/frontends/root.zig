@@ -339,10 +339,14 @@ pub const Analyzer = struct {
     ) !python.Context {
         if (root.hasError()) return .{};
         const mods = try python.referencedModules(allocator, root, unit.bytes, unit.path);
+        const ctx = try self.python_modules.contextFor(graph, mods, allocator);
         for (mods) |mod_name| {
             try self.python_modules.noteReader(unit.id, mod_name);
         }
-        return self.python_modules.contextFor(graph, mods, allocator);
+        for (ctx.traversed_modules) |mod_name| {
+            try self.python_modules.noteReader(unit.id, mod_name);
+        }
+        return ctx;
     }
 
     fn elixirContext(
@@ -2128,6 +2132,7 @@ test "python Level 3 resolves C3 diamond MRO, super(), cross-unit inheritance, a
         \\
     );
     _ = try indexPythonAt(&analyzer, &graph, "diamond.py",
+        \\from typing import final
         \\from base_mod import Root
         \\
         \\class Left(Root):
@@ -2138,11 +2143,13 @@ test "python Level 3 resolves C3 diamond MRO, super(), cross-unit inheritance, a
         \\    def ping(self):
         \\        pass
         \\
+        \\@final
         \\class Diamond(Left, Right):
         \\    def run(self):
         \\        self.ping()
         \\        super().ping()
         \\        super(Left, self).ping()
+        \\        super(Right, self).ping()
         \\
         \\class X:
         \\    pass
@@ -2184,12 +2191,15 @@ test "python Level 3 resolves C3 diamond MRO, super(), cross-unit inheritance, a
         if (std.mem.eql(u8, cls, "OpenSub") and std.mem.eql(u8, ename, "check")) open_check = e;
     }
 
-    // `Left.ping` -> `super().ping()` -> `Root.ping` (cross-unit!).
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, left_ping.?, root_ping.?));
-    // `Diamond.run` -> `self.ping()` and `super().ping()` -> `Left.ping` (2 facts).
+    // Non-`@final` `Left.ping` -> `super().ping()` stays unresolved because
+    // cooperative MI (`Diamond(Left, Right)`) redirects it to `Right.ping`!
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, left_ping.?, root_ping.?));
+    // `@final Diamond.run` -> `self.ping()` and `super().ping()` -> `Left.ping` (2 facts).
     try testing.expectEqual(@as(usize, 2), countPythonCallFacts(&snapshot, diamond_run.?, left_ping.?));
-    // `Diamond.run` -> `super(Left, self).ping()` -> `Right.ping` (C3 order: Diamond, Left, Right, Root).
+    // `@final Diamond.run` -> `super(Left, self).ping()` -> `Right.ping` (C3 order: Diamond, Left, Right, Root).
     try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, diamond_run.?, right_ping.?));
+    // `@final Diamond.run` -> `super(Right, self).ping()` -> `Root.ping` (cross-unit!).
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, diamond_run.?, root_ping.?));
 
     // Inconsistent C3 MRO stays unresolved with explicit reason.
     var bad_calls = snapshot.relationships(.{ .kind = .calls, .source = bad_boom.?.id, .designator = "ping" });
@@ -2399,6 +2409,184 @@ test "python Level 4 supports .pyi stub precedence, PEP 420 namespaces, TYPE_CHE
         .target = wrap_fn.id,
         .resolution = .fact,
     }));
+}
+
+test "python P1 soundness regressions: duplicate re-exports, MRO overrides, super receiver, TYPE_CHECKING else, ctor shadowing, custom Optional, generic base" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    // Finding 3: duplicate re-export (`from .first import ping; from .second import ping`).
+    _ = try indexPythonAt(&analyzer, &graph, "reexp/first.py", "def ping():\n    return 1\n");
+    _ = try indexPythonAt(&analyzer, &graph, "reexp/second.py", "def ping():\n    return 2\n");
+    _ = try indexPythonAt(&analyzer, &graph, "reexp/__init__.py",
+        \\from .first import ping
+        \\from .second import ping
+        \\
+    );
+
+    // Finding 6: `TYPE_CHECKING` `else:` branch rebinds `ping`.
+    _ = try indexPythonAt(&analyzer, &graph, "tc_origin.py", "def ping():\n    return 1\n");
+    _ = try indexPythonAt(&analyzer, &graph, "tc_repl.py", "def ping():\n    return 2\n");
+
+    _ = try indexPythonAt(&analyzer, &graph, "regressions.py",
+        \\from dataclasses import dataclass
+        \\from typing import TYPE_CHECKING, final
+        \\from reexp import ping as dup_ping
+        \\from tc_origin import ping as tc_ping
+        \\
+        \\if TYPE_CHECKING:
+        \\    pass
+        \\else:
+        \\    from tc_repl import ping as tc_ping
+        \\
+        \\def replacement():
+        \\    pass
+        \\
+        \\class Base:
+        \\    def __init__(self):
+        \\        pass
+        \\    def pick(self):
+        \\        pass
+        \\
+        \\class AttrOverride(Base):
+        \\    pick = replacement
+        \\    def call_pick(self):
+        \\        self.pick()
+        \\
+        \\class InstOverride(Base):
+        \\    def __init__(self):
+        \\        self.pick = replacement
+        \\    def call_pick(self):
+        \\        self.pick()
+        \\
+        \\@dataclass
+        \\class DataChild(Base):
+        \\    x: int = 0
+        \\    def call_init(self):
+        \\        DataChild.__init__(self)
+        \\
+        \\@final
+        \\class SuperCheck(Base):
+        \\    def call_other(self, other):
+        \\        super(SuperCheck, other).pick()
+        \\
+        \\class Factory:
+        \\    def pick(self):
+        \\        pass
+        \\
+        \\def shadowed_ctor(Factory):
+        \\    obj = Factory()
+        \\    obj.pick()
+        \\
+        \\class Item:
+        \\    def ping(self):
+        \\        pass
+        \\
+        \\class Optional:
+        \\    def __class_getitem__(cls, t):
+        \\        return cls
+        \\
+        \\def custom_opt(x: Optional[Item]):
+        \\    x.ping()
+        \\
+        \\class Template:
+        \\    def __class_getitem__(cls, t):
+        \\        return Base
+        \\    def pick(self):
+        \\        pass
+        \\
+        \\class ParamBaseChild(Template[int]):
+        \\    def call_pick(self):
+        \\        self.pick()
+        \\
+        \\def check_imports():
+        \\    dup_ping()
+        \\    tc_ping()
+        \\
+    );
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    const base_pick = blk: {
+        for (snapshot.entities) |e| {
+            if (e.kind == .definition and e.identity.container_path.len == 1 and
+                std.mem.eql(u8, e.identity.container_path[0], "Base") and
+                std.mem.eql(u8, e.identity.name orelse "", "pick")) break :blk e;
+        }
+        unreachable;
+    };
+    const base_init = blk: {
+        for (snapshot.entities) |e| {
+            if (e.kind == .definition and e.identity.container_path.len == 1 and
+                std.mem.eql(u8, e.identity.container_path[0], "Base") and
+                std.mem.eql(u8, e.identity.name orelse "", "__init__")) break :blk e;
+        }
+        unreachable;
+    };
+    const factory_pick = blk: {
+        for (snapshot.entities) |e| {
+            if (e.kind == .definition and e.identity.container_path.len == 1 and
+                std.mem.eql(u8, e.identity.container_path[0], "Factory") and
+                std.mem.eql(u8, e.identity.name orelse "", "pick")) break :blk e;
+        }
+        unreachable;
+    };
+    const item_ping = blk: {
+        for (snapshot.entities) |e| {
+            if (e.kind == .definition and e.identity.container_path.len == 1 and
+                std.mem.eql(u8, e.identity.container_path[0], "Item") and
+                std.mem.eql(u8, e.identity.name orelse "", "ping")) break :blk e;
+        }
+        unreachable;
+    };
+    const template_pick = blk: {
+        for (snapshot.entities) |e| {
+            if (e.kind == .definition and e.identity.container_path.len == 1 and
+                std.mem.eql(u8, e.identity.container_path[0], "Template") and
+                std.mem.eql(u8, e.identity.name orelse "", "pick")) break :blk e;
+        }
+        unreachable;
+    };
+
+    // Finding 3: duplicate re-export does NOT falsely resolve to `first.ping`.
+    try expectPythonCallUnresolved(&snapshot, "check_imports", "dup_ping", "does not export");
+    // Finding 6: `TYPE_CHECKING` `else:` rebinding does NOT falsely resolve to `tc_origin.ping`.
+    try expectPythonCallUnresolved(&snapshot, "check_imports", "tc_ping", "more than once");
+
+    // Finding 4: class-body override, `self.pick = ...`, and `@dataclass` `__init__` do NOT resolve to `Base`.
+    for (snapshot.entities) |e| {
+        if (e.kind != .definition or e.identity.container_path.len != 1) continue;
+        const cls = e.identity.container_path[0];
+        const ename = e.identity.name orelse continue;
+        if (std.mem.eql(u8, cls, "AttrOverride") and std.mem.eql(u8, ename, "call_pick")) {
+            try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, e, base_pick));
+        }
+        if (std.mem.eql(u8, cls, "InstOverride") and std.mem.eql(u8, ename, "call_pick")) {
+            try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, e, base_pick));
+        }
+        if (std.mem.eql(u8, cls, "DataChild") and std.mem.eql(u8, ename, "call_init")) {
+            try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, e, base_init));
+        }
+        // Finding 5: `super(SuperCheck, other).pick()` does NOT ignore `other`.
+        if (std.mem.eql(u8, cls, "SuperCheck") and std.mem.eql(u8, ename, "call_other")) {
+            try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, e, base_pick));
+        }
+        // Finding 8: `ParamBaseChild(Template[int])` does NOT resolve `self.pick()` to `Template.pick`.
+        if (std.mem.eql(u8, cls, "ParamBaseChild") and std.mem.eql(u8, ename, "call_pick")) {
+            try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, e, template_pick));
+        }
+    }
+
+    // Finding 7: `def shadowed_ctor(Factory): obj = Factory(); obj.pick()` stays unresolved.
+    const shadowed_fn = pythonDefinition(&snapshot, "shadowed_ctor", "function").?;
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, shadowed_fn, factory_pick));
+
+    // Finding 8: custom `Optional[Item]` is NOT unwrapped to `Item`.
+    const custom_opt_fn = pythonDefinition(&snapshot, "custom_opt", "function").?;
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, custom_opt_fn, item_ping));
 }
 
 fn indexElixir(analyzer: *Analyzer, graph: *core.Graph, path: []const u8, source: []const u8) !core.reconcile.Outcome {

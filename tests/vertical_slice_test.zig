@@ -6041,6 +6041,102 @@ test "a python tree is indexed per unit, edited incrementally, and never resolve
     try testing.expectEqual(model.Freshness.stale, broken.entityFreshness(broken.entityById(other.id).?));
 }
 
+test "python sync matches fresh indexing on intermediate re-export edits and same-directory renames (P1 findings 1 & 2)" {
+    // Finding 1: editing intermediate `pkg/bridge.py` invalidates `consumer.py`.
+    {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("pkg/first.py", "def ping():\n    return 1\n");
+        try tree.write("pkg/second.py", "def ping():\n    return 2\n");
+        try tree.write("pkg/bridge.py", "from .first import ping\n");
+        try tree.write("pkg/__init__.py", "from .bridge import ping\n");
+        try tree.write("consumer.py", "from pkg import ping\ndef run():\n    ping()\n");
+
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const first_ping = snap.findDefinition("pkg/first.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = first_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        // Now switch `pkg/bridge.py` to re-export `second.ping`.
+        try tree.write("pkg/bridge.py", "from .second import ping\n");
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const first_ping = snap.findDefinition("pkg/first.py", "ping").?;
+            const second_ping = snap.findDefinition("pkg/second.py", "ping").?;
+            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = first_ping.id,
+                .resolution = .fact,
+            }));
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = second_ping.id,
+                .resolution = .fact,
+            }));
+        }
+    }
+
+    // Finding 2: same-directory rename `old_provider.py` -> `provider.py` collides
+    // with `src/provider.py` and invalidates `consumer.py` into `unresolved`.
+    {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("src/provider.py", "def ping():\n    return 1\n");
+        try tree.write("old_provider.py", "def ping():\n    return 2\n");
+        try tree.write("consumer.py", "from provider import ping\ndef run():\n    ping()\n");
+
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const prov_ping = snap.findDefinition("src/provider.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = prov_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        // Same-directory rename: `old_provider.py` -> `provider.py`.
+        try tree.move("old_provider.py", "provider.py");
+        const sync_out = try tree.rescan();
+        try testing.expectEqual(@as(usize, 1), sync_out.renamed);
+        try testing.expect(sync_out.analyzed > 0);
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const prov_ping = snap.findDefinition("src/provider.py", "ping").?;
+            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = prov_ping.id,
+                .resolution = .fact,
+            }));
+            var calls = snap.relationships(.{ .kind = .calls, .source = run.id, .designator = "ping" });
+            const c = calls.next().?;
+            try testing.expect(!c.resolution.isFact());
+            try testing.expect(std.mem.indexOf(u8, c.resolution.unresolved.explanation, "2 indexed Python modules establish `provider`") != null);
+        }
+    }
+}
+
 test "an elixir tree resolves visible .ex modules, keeps duplicate modules unresolved, and invalidates dependents" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();

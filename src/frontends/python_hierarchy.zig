@@ -20,6 +20,9 @@ pub const base_class_prefix = "base class: ";
 
 pub const bases_closed_key = "python.bases_closed";
 pub const method_kind_key = "python.method_kind";
+pub const shadowed_members_key = "python.shadowed_members";
+pub const instance_assigned_key = "python.instance_assigned";
+pub const inherits_generic_key = "python.inherits_generic";
 
 pub const max_depth: usize = 16;
 
@@ -81,8 +84,16 @@ pub const ClassNode = struct {
     /// True iff class has no disallowed class decorators and all base classes
     /// resolved to covered `class` definitions.
     bases_closed: bool,
+    /// True iff class directly lists stdlib `typing.Generic` as a base.
+    inherits_generic: bool = false,
     bases: []const ClassId,
     methods: []const MethodEntry,
+    /// Non-`def` class-body bindings and synthesized `@dataclass` dunders
+    /// (shadow inherited methods if no direct `def` exists on this class).
+    shadowed_members: []const []const u8 = &.{},
+    /// Attributes assigned on `self.<attr>` in methods of this class
+    /// (shadow both direct and inherited methods on instances).
+    instance_assigned_members: []const []const u8 = &.{},
 };
 
 pub const MroResult = union(enum) {
@@ -184,17 +195,34 @@ pub fn loadExternalClasses(
             });
         }
 
+        const inherits_generic = std.mem.eql(u8, entity.extension.get(inherits_generic_key) orelse "false", "true");
+        const shadowed = try splitCommaList(allocator, entity.extension.get(shadowed_members_key) orelse "");
+        const inst_assigned = try splitCommaList(allocator, entity.extension.get(instance_assigned_key) orelse "");
+
         try nodes.append(allocator, .{
             .id = .{ .external = cls_id },
             .name = cls_name,
             .unit = unit_id,
             .bases_closed = bases_closed,
+            .inherits_generic = inherits_generic,
             .bases = try bases.toOwnedSlice(allocator),
             .methods = try methods.toOwnedSlice(allocator),
+            .shadowed_members = shadowed,
+            .instance_assigned_members = inst_assigned,
         });
     }
 
     return try nodes.toOwnedSlice(allocator);
+}
+
+fn splitCommaList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
+    if (raw.len == 0) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |item| {
+        if (item.len > 0) try out.append(allocator, item);
+    }
+    return try out.toOwnedSlice(allocator);
 }
 
 fn containsEntity(slice: []const model.EntityId, target: model.EntityId) bool {
