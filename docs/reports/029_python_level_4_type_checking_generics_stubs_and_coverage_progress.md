@@ -108,3 +108,94 @@ and [ADR 025](../adr/025_python_mro_super_typed_receivers_and_reexports.md).
   23/23 steps with 415 tests passed and 2 skipped.
 - `zig build preview-gate -Dgrammars-dir=<local-grammar-dir> --summary all`
   passed on the same copy with 19/19 steps and 7/7 tests.
+
+## Review round 2, 2026-12-02
+
+Reviewed `7a7115c`, the follow-up to the eight P1 findings above. The original
+probes now avoid the false facts. Seven findings remain open in related cases.
+
+### First-round retest
+
+| Finding | Result at `7a7115c` |
+| --- | --- |
+| 1. Intermediate re-export edit | Fixed. Editing `bridge.py` invalidates the reader and changes the target from `pkg.first.ping` to `pkg.second.ping`. A fresh index agrees. |
+| 2. Same-directory rename | Fixed. Sync resolves a newly available provider and withholds the fact when the rename introduces a second provider. Both outcomes match a fresh index. |
+| 3. Repeated re-exports | Fixed for the original probe. The duplicate binding stays `unresolved`. |
+| 4. Class and instance overrides | Fixed for the original probes. The class assignment, instance assignment, and dataclass initializer each block the former call fact. |
+| 5. `super()` receiver | The original arbitrary-receiver and cooperative-inheritance probes stay `unresolved`. The fix leaves two false-fact paths open under `@typing.final`, documented below. |
+| 6. `TYPE_CHECKING` runtime branch | The original `else` rebinding stays `unresolved` because the name has two recorded bindings. The fix introduces a false fact for an inactive `elif`, documented below. |
+| 7. Constructor shadowing | Fixed for the original probe. The shadowed constructor and resulting member call both stay `unresolved`. |
+| 8. Type unwrapping | Fixed for the original custom `Optional` and `__class_getitem__` probes. A valid same-unit generic field loses coverage, documented below. |
+
+### Open findings
+
+1. **P1 — `super()` still uses the wrong MRO under `@typing.final`.** With
+   `Owner(Anchor, Left)` marked `@final`, a `staticmethod` passing its first
+   parameter `receiver` to `super(Anchor, receiver).pick()` gets a fact to
+   `Left.pick`. Pass `Other(Anchor, Right)()` and CPython calls `Right.pick`.
+   The parameter check accepts a static method's arbitrary first argument as
+   the enclosing class receiver. Separately, adding `@final` to the original
+   `Caller(Base)` example restores the false fact to `Base.pick`. CPython
+   permits `Child(Caller, Mixin)` and selects `Mixin.pick`. Both variants were
+   unresolved on `7e13e95`. Validate the receiver binding and require runtime
+   evidence for the MRO. [Parameter check](../../src/frontends/python.zig#L2625) ·
+   [Final check](../../src/frontends/python.zig#L2651)
+2. **P1 — A declared receiver type is treated as its exact runtime class.**
+   With a subtype `Child(Base)` overriding `pick`, `run(p: Base)` calling
+   `p.pick()` records a fact to `Base.pick`. `run(Child())` calls
+   `Child.pick` in CPython and satisfies the annotation. Likewise,
+   `Child().run_self()` calls `Child.pick` from an inherited method whose
+   `self.pick()` has a fact to `Base.pick`. Both paths predate the fix.
+   Keep the annotation reference and require proof of a unique runtime
+   target before emitting a call fact.
+   [`self` resolution](../../src/frontends/python.zig#L2679) ·
+   [Annotated receivers](../../src/frontends/python.zig#L2720)
+3. **P1 — Custom attribute lookup bypasses the method table.** In `Box`,
+   define `__getattribute__` to return a lambda for `pick` and delegate
+   other names to `object.__getattribute__`. `self.pick()` runs that lambda
+   in CPython. Both revisions record a fact to the declared `Box.pick`.
+   Treat custom attribute lookup in the MRO as a resolution barrier unless
+   the lookup can be established. [Instance lookup](../../src/frontends/python.zig#L2526)
+4. **P1 — Submodule fallback ignores a package attribute.** Set
+   `sub = Other()` in `pkg/__init__.py` and add `pkg/sub.py` with its own
+   `ping()`. After `from pkg import sub`, `sub.ping()` calls `Other.ping`.
+   Both revisions report a fact to `pkg/sub.py`. Track whether a package
+   binds the name and use submodule fallback only when the attribute is
+   established absent. [Submodule fallback](../../src/frontends/python.zig#L2783)
+5. **P1 — An inactive `elif` contributes a runtime import.** After a verified
+   `if TYPE_CHECKING: pass`, put `from provider import ping` under `elif False`.
+   A later `ping()` inside `try` raises `NameError` and the `except` branch
+   returns the fallback. The fix publishes a fact to `provider.ping` where
+   `7e13e95` returned `unresolved`. Analyze `elif` import bindings as
+   conditional unless the branch is established to execute.
+   [Alternative branch collection](../../src/frontends/python.zig#L717)
+6. **P2 — Allocation failure frees both class attribute lists twice.** An
+   isolated `std.testing.checkAllAllocationFailures` probe indexed a class
+   with `flag = True` and a method assigning `self.item = 1`. Failing an
+   allocation during member definition reported `Double free detected` for
+   both lists. The initial `errdefer` handlers still own the same buffers
+   after copying them into `LocalClass`, whose `errdefer` also frees them.
+   Transfer ownership once and retain the allocation-failure regression case.
+   [Initial cleanup](../../src/frontends/python.zig#L810) ·
+   [Class cleanup](../../src/frontends/python.zig#L863)
+7. **P2 — Same-unit generic class fields lose resolution.** A `View` class
+   with `field: Box[int]` and `self.field.pick()` loses the field type
+   reference and leaves `pick` unresolved when `Box(Generic[T])` is in the
+   same unit. Moving `Box` to an imported module restores both facts. The
+   original revision also resolved the same-file call. The new safety
+   check runs during class-field collection with an empty local class graph.
+   Collect field types after the local class graph and bases are available.
+   [Analysis order](../../src/frontends/python.zig#L945) ·
+   [Generic safety check](../../src/frontends/python.zig#L1906)
+
+### Round 2 verification
+
+- `zig build test test-mcp -Dgrammars-dir=<local-grammar-dir> --summary all`
+  passed on an isolated copy of `7a7115c` using Zig 0.16.0. The run completed
+  23/23 steps with 417 tests passed and 2 skipped.
+- Re-ran the eight first-round reproductions with the MCP binary built from
+  `7a7115c`. The edit and rename comparisons used a fresh MCP process over the
+  same final files. Verified the new runtime cases with CPython 3.14.3 and
+  compared their graph output against `7e13e95`.
+- A separate `zig build test` with the temporary allocation-failure probe
+  failed on the isolated copy and reported two double frees in `python.analyze`.
