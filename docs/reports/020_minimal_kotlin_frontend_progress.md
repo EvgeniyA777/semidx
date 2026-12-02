@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "completed"
 status: "completed"
 agent_action: "historical_reference_only"
-updated: "2026-11-29"
+updated: "2026-12-01"
 ---
 
 # 020: Minimal Kotlin Frontend Progress
@@ -235,3 +235,43 @@ to `Main.m` plus unresolved `pick` for `run`, and unresolved `peer` for
 
 Plan 020 is completed. Stages 1–3 were committed as `0d8b2a6`,
 `6c66cc6`, and `00cd00b`.
+
+## Post-closure corpus check, 2026-12-01
+
+**P1, confirmed and open.** On `4adfa19`, a computed call inside a covered
+function fails graph validation and can prevent a fresh index from starting.
+A temporary root containing only this `Main.kt` reproduces it:
+
+```kotlin
+fun run(callbacks: List<() -> Unit>) {
+    callbacks[0]()
+}
+```
+
+`kotlinc Main.kt -d repro.jar` compiled the example. Running
+`zig-out/bin/semidx-mcp --root <temporary-root>` exited 1 with
+`could not index ...: MissingEvidenceText` before `semidx_sync` received a
+reply. The frontend's computed callee has an empty designator and also an
+empty written evidence value. The graph accepts an empty unresolved
+designator, but its validator requires nonempty relationship evidence
+(`src/frontends/kotlin.zig` and `src/core/model.zig`). The frontend needs
+source text for computed callee evidence while keeping the unresolved name
+empty. A regression should drive index publication and check the unresolved
+relationship. The current frontend batch test covers the empty designator
+without crossing graph validation.
+
+The full `kotlinx-coroutines-core/common/src` tree from
+[kotlinx.coroutines 1.10.2](https://github.com/Kotlin/kotlinx.coroutines/releases/tag/1.10.2)
+(`5f8900478a8e20c073145b1608fbc71fe3d7378b`) hit the same startup error.
+Running `zig-out/bin/semidx-dev <file>` independently for each of the 111
+files found 26 with `MissingEvidenceText`. A temporary copy of the other 85
+files let MCP report 83 current files, two parse failures (`Channel.kt` and
+`Semaphore.kt`), 335 definitions, and 305 recorded calls. All 305 calls were
+unresolved. Counts come from paged `semidx_find_definitions` and outgoing
+`semidx_references` queries over the current definitions, with calls counted
+once by assertion ID. The denominator omits constructs that produced no call
+claim and the 26 files excluded from this second run. It describes this
+filtered corpus, without estimating overall Kotlin recall or precision.
+
+`zig build test --summary all` on `4adfa19` passed 22/22 steps and 408/410
+tests with two skips. The corpus check leaves the Plan 020 stages historical.
