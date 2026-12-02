@@ -19,6 +19,7 @@ pub const clojure = @import("clojure.zig");
 pub const zig = @import("zig.zig");
 pub const python = @import("python.zig");
 pub const python_modules = @import("python_modules.zig");
+pub const python_hierarchy = @import("python_hierarchy.zig");
 pub const elixir = @import("elixir.zig");
 pub const elixir_modules = @import("elixir_modules.zig");
 pub const kotlin = @import("kotlin.zig");
@@ -177,6 +178,10 @@ pub const Analyzer = struct {
             .python => {
                 var scratch = std.heap.ArenaAllocator.init(self.gpa);
                 defer scratch.deinit();
+                if (graph != null) {
+                    const surf = try python.extractModuleSurface(self.gpa, tree.root(), input.unit.bytes, input.unit.path);
+                    try self.python_modules.noteSurface(input.unit.id, surf);
+                }
                 const context = if (graph) |repository|
                     try self.pythonContext(repository, input.unit, tree.root(), scratch.allocator())
                 else
@@ -1635,9 +1640,8 @@ test "python module-level functions, classes, and their direct methods become de
     try testing.expectEqual(@as(usize, 0), snapshot.countApproximateAssertions());
     try testing.expectEqual(@as(usize, 0), snapshot.countDiagnostics(.confirmed_absence));
 
-    // The class attribute and nested class are reported by kind; imports and
-    // module-level statements are now walked under Level 2 (ADR 024).
-    try testing.expect(hasDiagnostic(&snapshot, "1 `expression_statement` in the body of a top-level class"));
+    // The nested class is reported by kind; imports, module-level statements,
+    // and annotated class attributes are now covered under Level 2/3 (ADR 024/025).
     try testing.expect(hasDiagnostic(&snapshot, "1 `class_definition` in the body of a top-level class"));
 }
 
@@ -2099,11 +2103,196 @@ test "python Level 2 resolves closed-class self/cls/ClassName calls and leaves o
 
     // Rebound `self` stays unresolved.
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, box_rebound.?, box_helper.?));
-    // Open class with base class stays unresolved with MRO explanation.
-    var child_calls = snapshot.relationships(.{ .kind = .calls, .source = child_work.?.id, .designator = "helper" });
-    const child_call = child_calls.next().?;
-    try testing.expect(!child_call.resolution.isFact());
-    try testing.expect(std.mem.indexOf(u8, child_call.resolution.unresolved.explanation, "MRO") != null);
+    // Under Level 3 (ADR 025), `Child(Base)` has a closed MRO and resolves `self.helper()` to `Base.helper`.
+    var base_helper: ?model.Entity = null;
+    for (snapshot.entities) |e| {
+        if (e.kind != .definition) continue;
+        const ename = e.identity.name orelse continue;
+        if (e.identity.container_path.len == 1 and std.mem.eql(u8, e.identity.container_path[0], "Base") and std.mem.eql(u8, ename, "helper")) {
+            base_helper = e;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, child_work.?, base_helper.?));
+}
+
+test "python Level 3 resolves C3 diamond MRO, super(), cross-unit inheritance, and rejects inconsistent MRO" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    _ = try indexPythonAt(&analyzer, &graph, "base_mod.py",
+        \\class Root:
+        \\    def ping(self):
+        \\        pass
+        \\
+    );
+    _ = try indexPythonAt(&analyzer, &graph, "diamond.py",
+        \\from base_mod import Root
+        \\
+        \\class Left(Root):
+        \\    def ping(self):
+        \\        super().ping()
+        \\
+        \\class Right(Root):
+        \\    def ping(self):
+        \\        pass
+        \\
+        \\class Diamond(Left, Right):
+        \\    def run(self):
+        \\        self.ping()
+        \\        super().ping()
+        \\        super(Left, self).ping()
+        \\
+        \\class X:
+        \\    pass
+        \\class Y:
+        \\    pass
+        \\class A(X, Y):
+        \\    pass
+        \\class B(Y, X):
+        \\    pass
+        \\class Bad(A, B):
+        \\    def boom(self):
+        \\        self.ping()
+        \\
+        \\class OpenSub(UnknownExternal):
+        \\    def check(self):
+        \\        self.ping()
+        \\
+    );
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    var root_ping: ?model.Entity = null;
+    var left_ping: ?model.Entity = null;
+    var right_ping: ?model.Entity = null;
+    var diamond_run: ?model.Entity = null;
+    var bad_boom: ?model.Entity = null;
+    var open_check: ?model.Entity = null;
+    for (snapshot.entities) |e| {
+        if (e.kind != .definition) continue;
+        const ename = e.identity.name orelse continue;
+        if (e.identity.container_path.len != 1) continue;
+        const cls = e.identity.container_path[0];
+        if (std.mem.eql(u8, cls, "Root") and std.mem.eql(u8, ename, "ping")) root_ping = e;
+        if (std.mem.eql(u8, cls, "Left") and std.mem.eql(u8, ename, "ping")) left_ping = e;
+        if (std.mem.eql(u8, cls, "Right") and std.mem.eql(u8, ename, "ping")) right_ping = e;
+        if (std.mem.eql(u8, cls, "Diamond") and std.mem.eql(u8, ename, "run")) diamond_run = e;
+        if (std.mem.eql(u8, cls, "Bad") and std.mem.eql(u8, ename, "boom")) bad_boom = e;
+        if (std.mem.eql(u8, cls, "OpenSub") and std.mem.eql(u8, ename, "check")) open_check = e;
+    }
+
+    // `Left.ping` -> `super().ping()` -> `Root.ping` (cross-unit!).
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, left_ping.?, root_ping.?));
+    // `Diamond.run` -> `self.ping()` and `super().ping()` -> `Left.ping` (2 facts).
+    try testing.expectEqual(@as(usize, 2), countPythonCallFacts(&snapshot, diamond_run.?, left_ping.?));
+    // `Diamond.run` -> `super(Left, self).ping()` -> `Right.ping` (C3 order: Diamond, Left, Right, Root).
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, diamond_run.?, right_ping.?));
+
+    // Inconsistent C3 MRO stays unresolved with explicit reason.
+    var bad_calls = snapshot.relationships(.{ .kind = .calls, .source = bad_boom.?.id, .designator = "ping" });
+    const bad_call = bad_calls.next().?;
+    try testing.expect(!bad_call.resolution.isFact());
+    try testing.expect(std.mem.indexOf(u8, bad_call.resolution.unresolved.explanation, "C3 method resolution order") != null);
+
+    // Open base class stays unresolved with explicit reason.
+    var open_calls = snapshot.relationships(.{ .kind = .calls, .source = open_check.?.id, .designator = "ping" });
+    const open_call = open_calls.next().?;
+    try testing.expect(!open_call.resolution.isFact());
+    try testing.expect(std.mem.indexOf(u8, open_call.resolution.unresolved.explanation, "open") != null);
+}
+
+test "python Level 3 resolves typed receivers, self.attr, type REFERENCES, __init__.py re-exports, __all__, and stdlib decorators" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    _ = try indexPythonAt(&analyzer, &graph, "pkg/impl.py",
+        \\from functools import lru_cache
+        \\
+        \\class Client:
+        \\    @lru_cache(maxsize=8)
+        \\    def send(self):
+        \\        pass
+        \\
+        \\def secret():
+        \\    pass
+        \\
+    );
+    _ = try indexPythonAt(&analyzer, &graph, "pkg/__init__.py",
+        \\from .impl import Client, secret
+        \\__all__ = ["Client"]
+        \\
+    );
+    _ = try indexPythonAt(&analyzer, &graph, "dyn/__init__.py",
+        \\__all__ = ["foo"]
+        \\__all__.append("bar")
+        \\def foo():
+        \\    pass
+        \\
+    );
+    _ = try indexPythonAt(&analyzer, &graph, "consumer.py",
+        \\from dataclasses import dataclass
+        \\from typing import Optional
+        \\from pkg import Client, secret
+        \\from dyn import foo
+        \\
+        \\@dataclass(frozen=True)
+        \\class Service:
+        \\    client: Client
+        \\    def dispatch(self):
+        \\        self.client.send()
+        \\
+        \\def handle(c: Optional[Client], d: Client | None) -> Client:
+        \\    c.send()
+        \\    d.send()
+        \\    local = Client()
+        \\    local.send()
+        \\    secret()
+        \\    foo()
+        \\
+    );
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    const client_cls = pythonDefinition(&snapshot, "Client", "class").?;
+    const service_cls = pythonDefinition(&snapshot, "Service", "class").?;
+    const handle_fn = pythonDefinition(&snapshot, "handle", "function").?;
+    var client_send: ?model.Entity = null;
+    var service_dispatch: ?model.Entity = null;
+    for (snapshot.entities) |e| {
+        if (e.kind != .definition) continue;
+        const ename = e.identity.name orelse continue;
+        if (e.identity.container_path.len != 1) continue;
+        if (std.mem.eql(u8, e.identity.container_path[0], "Client") and std.mem.eql(u8, ename, "send")) client_send = e;
+        if (std.mem.eql(u8, e.identity.container_path[0], "Service") and std.mem.eql(u8, ename, "dispatch")) service_dispatch = e;
+    }
+
+    // `self.client.send()` on `@dataclass` field resolves to `Client.send` (decorated with `@lru_cache`).
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, service_dispatch.?, client_send.?));
+    // `c.send()`, `d.send()`, `local.send()` all resolve to `Client.send` (3 facts).
+    try testing.expectEqual(@as(usize, 3), countPythonCallFacts(&snapshot, handle_fn, client_send.?));
+    // Type-annotation `REFERENCES`: `Service -> Client` (1) and `handle -> Client` (3: `c`, `d`, return).
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .references,
+        .source = service_cls.id,
+        .target = client_cls.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 3), snapshot.countRelationships(.{
+        .kind = .references,
+        .source = handle_fn.id,
+        .target = client_cls.id,
+        .resolution = .fact,
+    }));
+    // `secret()` is filtered out by static `__all__ = ["Client"]`.
+    try expectPythonCallUnresolved(&snapshot, "handle", "secret", "does not export");
+    // `foo()` is blocked because `dyn` mutates `__all__` dynamically.
+    try expectPythonCallUnresolved(&snapshot, "handle", "foo", "mutates `__all__` dynamically");
 }
 
 fn indexElixir(analyzer: *Analyzer, graph: *core.Graph, path: []const u8, source: []const u8) !core.reconcile.Outcome {

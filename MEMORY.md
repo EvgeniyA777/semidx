@@ -145,10 +145,10 @@ documents that own history, rationale, and evidence.
   names, with a provider dependency. Receivers, values, package imports, nested
   namespaces, and container-member targets stay unresolved
   ([capability matrix](docs/spec/capability_matrix.md#zig)).
-- Python (Level 2, [ADR 024](docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md)):
-  module-level `def`/`class` + direct methods, cross-unit/relative imports via
-  `python_modules`, closed-class `self`/`cls`/`ClassName` calls (`@staticmethod`/
-  `@classmethod`), module-level `CALLS`, and base-class `REFERENCES`
+- Python (Level 3, [ADR 024](docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md), [ADR 025](docs/adr/025_python_mro_super_typed_receivers_and_reexports.md)):
+  `python_modules` + `python_hierarchy` (C3 MRO, `super()`), `__init__.py`
+  re-exports + static `__all__`, typed receivers (`p: Cls`, `x = Cls()`,
+  `self.attr`), type/base `REFERENCES`, module-level `CALLS`, stdlib decorators
   ([capability matrix](docs/spec/capability_matrix.md#python)).
 - Elixir covers `defmodule`, `defprotocol`, single/inline/multi-target `defimpl`,
   `def`/`defp`/`defmacro`/`defmacrop`/`defguard`/`defguardp`, `defdelegate`,
@@ -231,8 +231,8 @@ documents that own history, rationale, and evidence.
 - No admitted shared-core `module` or `IMPORTS`.
 - Fixture coverage for Java, Clojure, Zig, Python, Elixir, Kotlin, and Swift is
   scoped in the [preview capability matrix](docs/spec/capability_matrix.md).
-- No Python MRO/`super()`, annotated value receivers, `__init__.py` re-exports,
-  `pyproject.toml`/PEP 420/`.pyi` stubs ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
+- No Python `pyproject.toml`/PEP 420/`.pyi` stubs, `Protocol`/`Generic`/`TypeAlias`,
+  `if TYPE_CHECKING:`, nested `def`, or coverage tool ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
 - No Elixir framework/custom `use` (`Phoenix.*`, `Ecto.*`, `Plug.*`, `__using__/1`),
   `import Kernel, only:`, `Record`, `defoverridable`, `@callback` entities,
   runtime `defimpl` dispatch on `Proto.fun(x)`, templates, or cross-umbrella

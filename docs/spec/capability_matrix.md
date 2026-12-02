@@ -102,21 +102,22 @@ claim.
 ## Python
 
 Producer `frontend.python`. Scoped by
-[ADR 015](../adr/015_add_minimal_python_frontend.md) and
+[ADR 015](../adr/015_add_minimal_python_frontend.md),
 [ADR 024](../adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md),
+and [ADR 025](../adr/025_python_mro_super_typed_receivers_and_reexports.md),
 not a full Python support claim.
 
 | Aspect | Current behavior |
 | --- | --- |
-| Onboarding stage | **Level 2** (`ADR 015`, `ADR 024` / `Plan 027`). Cross-unit imports (`import`, `from ... import`, relative imports) via `python_modules`, closed-class `self.m()`/`cls.m()`/`ClassName.m()` (with unshadowed `@staticmethod`/`@classmethod`), module-level `CALLS` (`file`), and base-class `REFERENCES`. |
-| Definitions (facts) | `def` and `async def` statements directly in the module (role `function`), `class` statements directly in the module (role `class`), and `def`/`async def` statements directly in such a class's body (role `method`, `container_path` naming the class); decorated or not. Labels `python.construct` (`function`/`class`), `python.async = true`, `python.decorated = true`, `python.exportable = true`. |
-| Relationships (facts) | `file DEFINES function|class`, `class DEFINES method`; base-class `class REFERENCES class` (local or imported); bare, imported (`import`, `from ... import`, relative), module-level (`file`), and closed-class `self.m()`/`cls.m()`/`ClassName.m()` `CALLS` (including unshadowed `@staticmethod`/`@classmethod`). All ADR 015 scoping and fail-closed invariants remain enforced. |
-| Unresolved | Ambiguous module providers (reporting provider count), missing/external modules, relative imports escaping above root, shadowed/rebound names, `import *`, decorated targets outside `@staticmethod`/`@classmethod`, classes with base classes/decorators (MRO deferred to Level 3), and general value-receiver or computed callees — each with an explicit reason. |
-| Unsupported | Class body statements other than direct methods (attributes, nested classes) and classes nested inside covered bodies, reported per kind per unit. |
+| Onboarding stage | **Level 3** (`ADR 015`, `ADR 024`, `ADR 025` / `Plan 028`). Cross-unit/relative imports + `__init__.py` re-exports & static `__all__` via `python_modules`, C3 MRO & `super()` via `python_hierarchy`, typed parameter/local/constructor/`self.attr` receivers, type-annotation & base-class `REFERENCES`, module-level `CALLS`, and unshadowed stdlib decorators (`@staticmethod`, `@classmethod`, `@property`, `@abstractmethod`, `@cache`/`@lru_cache`, `@override`, `@dataclass`). |
+| Definitions (facts) | `def` and `async def` statements directly in the module (role `function`), `class` statements directly in the module (role `class`), and `def`/`async def` statements directly in such a class's body (role `method`, `container_path` naming the class); decorated or not. Labels `python.construct`, `python.async`, `python.decorated`, `python.exportable`, `python.bases_closed`, `python.method_kind`. |
+| Relationships (facts) | `file DEFINES function|class`, `class DEFINES method`; base-class and type-annotation `REFERENCES` (including `Optional[T]` and `T | None`); bare, imported (`import`, `from ... import`, relative, `__init__.py` re-exports respecting static `__all__`), module-level (`file`), C3 MRO (`self.m()`, `cls.m()`, `ClassName.m()`, `super().m()`, `super(Cls, self).m()`), and typed receiver (`p: Cls`, `x = Cls()`, `self.attr`) `CALLS`. |
+| Unresolved | Ambiguous module providers (reporting provider count), missing/external modules, relative imports escaping above root, dynamic `__all__` mutations, shadowed/rebound names, `import *`, open/cyclic/inconsistent C3 MRO hierarchies, decorators outside the stdlib allowlist, and untyped value-receiver or computed callees — each with an explicit reason. |
+| Unsupported | Class body statements other than direct methods and annotated attributes, and classes nested inside covered bodies, reported per kind per unit. |
 | Analysis failed | A unit that does not parse cleanly. |
 | Confirmed absence | A unit that parses and declares no module-level function or class. |
 | Identity | No signature in identity: a parameter edit keeps the definition; a rename is identity loss. A method's identity includes its class's name. |
-| Known false negatives | MRO / inherited `self.m()` and `super().m()`, annotated value receivers (`x: Cls; x.m()`), `__init__.py` re-exports, arbitrary decorators, `pyproject.toml`/PEP 420/`.pyi` stubs ([Follow-up 022](../followups/022_python_cross_unit_and_attribute_calls.md)). **Run-time rebinding boundary** from ADR 015 still applies. |
+| Known false negatives | `pyproject.toml` layout config, PEP 420 implicit namespace packages, `.pyi` stubs, `Protocol`/`Generic`/`TypeAlias`, `if TYPE_CHECKING:` blocks, nested `def` calls, and coverage diagnostics (scoped for Level 4; [Follow-up 022](../followups/022_python_cross_unit_and_attribute_calls.md)). **Run-time rebinding boundary** from ADR 015 still applies. |
 
 ## Elixir
 

@@ -1,24 +1,11 @@
 //! Python frontend.
 //!
-//! Level 2 ([ADR 015](../../docs/adr/015_add_minimal_python_frontend.md),
-//! [ADR 024](../../docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md)):
+//! Level 3 ([ADR 015](../../docs/adr/015_add_minimal_python_frontend.md),
+//! [ADR 024](../../docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md),
+//! [ADR 025](../../docs/adr/025_python_mro_super_typed_receivers_and_reexports.md)):
 //! grows only where the grammar exposes a construct with exact evidence, and
 //! keeps every ambiguous, dynamic, or out-of-scope construct fail-closed with
-//! an explicit `unresolved` reason. Python's own vocabulary stays in extension
-//! payloads.
-//!
-//! Covered today:
-//!
-//! - top-level `def` / `async def` (`function`), top-level `class` (`class`),
-//!   and direct `def` / `async def` methods (`method`, `container_path = class`);
-//! - module-level `import`, `from ... import`, and relative imports resolved
-//!   through `python_modules.Context` for cross-unit `CALLS` and base-class
-//!   `REFERENCES`;
-//! - inside covered function/method bodies and module-level executable code
-//!   (`file` container): bare calls, imported module/symbol calls, and closed-
-//!   class `self.m(...)` / `cls.m(...)` / `ClassName.m(...)` calls (including
-//!   unshadowed bare `@staticmethod` and `@classmethod`);
-//! - base-class `REFERENCES` on top-level `class` definitions.
+//! an explicit `unresolved` reason.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -26,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const core = @import("semidx_core");
 const ts = @import("semidx_tree_sitter");
 const python_modules = @import("python_modules.zig");
+const python_hierarchy = @import("python_hierarchy.zig");
 
 const model = core.model;
 const contract = core.contract;
@@ -33,7 +21,7 @@ const contract = core.contract;
 pub const grammar: ts.Grammar = .python;
 pub const Context = python_modules.Context;
 
-pub const version = std.fmt.comptimePrint("plan-027+ts-abi{d}", .{ts.runtime_abi_version});
+pub const version = std.fmt.comptimePrint("plan-028+ts-abi{d}", .{ts.runtime_abi_version});
 
 pub const capabilities: contract.Capabilities = .{
     .language = .python,
@@ -43,12 +31,16 @@ pub const capabilities: contract.Capabilities = .{
     .coverage_note = "`def`, `async def`, and `class` statements directly in " ++
         "the module, and direct `def`/`async def` methods in top-level " ++
         "classes; module-level `import` / `from ... import` (including " ++
-        "relative imports) resolved via `python_modules`; bare, imported, " ++
-        "module-level (`file`), and closed-class `self.m()`/`cls.m()`/" ++
-        "`ClassName.m()` calls (including unshadowed `@staticmethod`/" ++
-        "`@classmethod`); and base-class `REFERENCES`. Every ambiguous, " ++
-        "shadowed, wildcard-imported, decorated, or inherited target stays " ++
-        "unresolved with an explicit reason.",
+        "relative imports and explicit `__init__.py` re-exports with static " ++
+        "`__all__`) resolved via `python_modules`; C3 MRO and `super()` " ++
+        "resolution across local and indexed cross-unit classes; typed " ++
+        "parameter, local-variable, constructor, and `self.attr` receiver " ++
+        "calls; type-annotation and base-class `REFERENCES`; module-level " ++
+        "`CALLS` (`file`); and unshadowed stdlib decorators (`@staticmethod`, " ++
+        "`@classmethod`, `@property`, `@abstractmethod`, `@cache`/`@lru_cache`, " ++
+        "`@override`, `@dataclass`). Every ambiguous, shadowed, wildcard-" ++
+        "imported, open-hierarchy, or dynamic target stays unresolved with an " ++
+        "explicit reason.",
 };
 
 const max_reported_kinds: usize = 16;
@@ -109,29 +101,35 @@ const Statement = struct {
     is_class: bool,
 };
 
-const MethodKind = enum {
-    instance,
-    classmethod,
-    staticmethod,
-    decorated_other,
+const MethodKind = python_hierarchy.MethodKind;
+const ClassId = python_hierarchy.ClassId;
+const MethodEntry = python_hierarchy.MethodEntry;
+
+const ClassField = struct {
+    name: []const u8,
+    class_id: ClassId,
 };
 
-const ClassMethod = struct {
+const LocalClass = struct {
     name: []const u8,
     index: u32,
-    kind: MethodKind,
-};
+    statement: Statement,
+    decorators_allowed: bool,
+    bases_closed: bool = true,
+    bases: std.ArrayList(ClassId) = .empty,
+    methods: std.ArrayList(MethodEntry) = .empty,
+    fields: std.ArrayList(ClassField) = .empty,
 
-const ClosedClass = struct {
-    name: []const u8,
-    index: u32,
-    /// True iff undecorated and has no base classes.
-    is_closed: bool,
-    methods: std.ArrayList(ClassMethod) = .empty,
-
-    fn deinit(self: *ClosedClass, gpa: Allocator) void {
+    fn deinit(self: *LocalClass, gpa: Allocator) void {
+        self.bases.deinit(gpa);
         self.methods.deinit(gpa);
+        self.fields.deinit(gpa);
     }
+};
+
+const LocalVarType = struct {
+    name: []const u8,
+    class_id: ClassId,
 };
 
 const Binding = union(enum) {
@@ -139,15 +137,12 @@ const Binding = union(enum) {
     decorated,
     imported_module: struct {
         module_name: []const u8,
-        /// True for `import a.b` (no alias), where `a.b.fn()` is valid.
         dotted_target: ?[]const u8 = null,
     },
     imported_symbol: struct {
         module_name: []const u8,
         symbol_name: []const u8,
     },
-    /// `from . import mod` may refer to symbol `mod` in the package `__init__.py`
-    /// OR to submodule `<pkg>.mod`.
     imported_from_package: struct {
         package_name: []const u8,
         member_name: []const u8,
@@ -167,7 +162,8 @@ const ModuleScope = struct {
     bindings: []const ModuleBinding,
     wildcard: bool,
     context: Context,
-    classes: []const ClosedClass,
+    classes: []const LocalClass,
+    local_nodes: []const python_hierarchy.ClassNode,
     declared_providers: *std.ArrayList(model.SourceUnitId),
     gpa: Allocator,
 
@@ -184,7 +180,7 @@ const ModuleScope = struct {
         try builder.addDependency(provider, "python cross-unit module export inspection");
     }
 
-    fn findClassByIndex(self: ModuleScope, class_index: u32) ?*const ClosedClass {
+    fn findLocalClassByIndex(self: ModuleScope, class_index: u32) ?*const LocalClass {
         for (self.classes) |*c| {
             if (c.index == class_index) return c;
         }
@@ -199,9 +195,6 @@ const Body = struct {
     method_kind: MethodKind = .instance,
 };
 
-/// Resolves a relative import (e.g. `..pkg.sub` with `dots = 2`, `tail = "pkg.sub"`)
-/// against the current unit's dotted module path. Returns `null` if the relative
-/// import escapes above the import root or the current unit has no valid module path.
 fn resolveRelativeModule(
     allocator: Allocator,
     current_mod: ?python_modules.ModulePath,
@@ -211,10 +204,6 @@ fn resolveRelativeModule(
     const cur = current_mod orelse return null;
     if (dots == 0) return null;
 
-    // Package segments for the current unit:
-    // - `pkg/__init__.py` (`is_package = true`, name = "pkg") -> ["pkg"]
-    // - `pkg/sub.py` (`is_package = false`, name = "pkg.sub") -> ["pkg"]
-    // - `app.py` (`is_package = false`, name = "app") -> []
     var pkg_segments: std.ArrayList([]const u8) = .empty;
     defer pkg_segments.deinit(allocator);
     var it = std.mem.splitScalar(u8, cur.name, '.');
@@ -278,9 +267,157 @@ fn appendUniqueString(
     try list.append(allocator, try allocator.dupe(u8, value));
 }
 
-/// Collects every dotted Python module name referenced by top-level `import`
-/// and `from ... import` statements in `root`. Used by `Analyzer` to build
-/// `python_modules.Context` and register reader hints.
+/// Extracts static `__all__` and explicit `from ... import` re-exports from a
+/// parsed `.py` unit for `python_modules.Modules.noteSurface`.
+pub fn extractModuleSurface(
+    gpa: Allocator,
+    root: ts.Node,
+    source: []const u8,
+    unit_path: []const u8,
+) Allocator.Error!python_modules.ModuleSurface {
+    if (root.hasError()) return .{};
+    const current_mod = try python_modules.moduleNameForPath(gpa, unit_path);
+    defer if (current_mod) |m| gpa.free(m.name);
+
+    var unit_wide: std.ArrayList([]const u8) = .empty;
+    defer unit_wide.deinit(gpa);
+    const wildcard = try collectUnitWideBindings(gpa, source, root, &unit_wide);
+    if (wildcard) return .{};
+
+    // Detect `__all__` assignments and mutations.
+    var all_assign_count: u32 = 0;
+    var all_dynamic = false;
+    var static_all: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (static_all.items) |s| gpa.free(s);
+        static_all.deinit(gpa);
+    }
+
+    var reexports: std.ArrayList(python_modules.Reexport) = .empty;
+    errdefer {
+        for (reexports.items) |r| {
+            gpa.free(r.local_name);
+            gpa.free(r.target_module);
+            gpa.free(r.target_name);
+        }
+        reexports.deinit(gpa);
+    }
+
+    var stmts = root.namedChildren();
+    while (stmts.next()) |node| {
+        const kind = node.kind();
+        if (std.mem.eql(u8, kind, "expression_statement") and node.namedChildCount() == 1) {
+            const expr = node.namedChild(0).?;
+            const ekind = expr.kind();
+            if (std.mem.eql(u8, ekind, "assignment")) {
+                if (expr.childByFieldName("left")) |left| {
+                    if (std.mem.eql(u8, left.kind(), "identifier") and std.mem.eql(u8, left.text(source), "__all__")) {
+                        all_assign_count += 1;
+                        if (all_assign_count > 1) {
+                            all_dynamic = true;
+                        } else if (expr.childByFieldName("right")) |right| {
+                            if (!try extractStaticStringSeq(gpa, source, right, &static_all)) {
+                                all_dynamic = true;
+                            }
+                        } else {
+                            all_dynamic = true;
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, ekind, "augmented_assignment")) {
+                if (expr.childByFieldName("left")) |left| {
+                    if (std.mem.eql(u8, left.text(source), "__all__")) all_dynamic = true;
+                }
+            } else if (std.mem.eql(u8, ekind, "call")) {
+                if (expr.childByFieldName("function")) |fn_node| {
+                    if (std.mem.eql(u8, fn_node.kind(), "attribute")) {
+                        if (fn_node.childByFieldName("object")) |obj| {
+                            if (std.mem.eql(u8, obj.text(source), "__all__")) all_dynamic = true;
+                        }
+                    }
+                }
+            }
+        } else if (std.mem.eql(u8, kind, "import_from_statement")) {
+            const mod_node = node.childByFieldName("module_name") orelse continue;
+            const mod_kind = mod_node.kind();
+            var resolved_base: ?[]u8 = null;
+            defer if (resolved_base) |b| gpa.free(b);
+            if (std.mem.eql(u8, mod_kind, "dotted_name")) {
+                resolved_base = try gpa.dupe(u8, mod_node.text(source));
+            } else if (std.mem.eql(u8, mod_kind, "relative_import")) {
+                const rel = parseRelativeImport(source, mod_node);
+                resolved_base = try resolveRelativeModule(gpa, current_mod, rel.dots, rel.tail);
+            }
+            const base = resolved_base orelse continue;
+
+            var children = node.namedChildren();
+            while (children.next()) |child| {
+                if (child.startByte() == mod_node.startByte() and child.endByte() == mod_node.endByte()) continue;
+                const ckind = child.kind();
+                var orig: ?[]const u8 = null;
+                var local: ?[]const u8 = null;
+                if (std.mem.eql(u8, ckind, "dotted_name")) {
+                    orig = child.text(source);
+                    local = orig;
+                } else if (std.mem.eql(u8, ckind, "aliased_import")) {
+                    if (child.childByFieldName("name")) |n| orig = n.text(source);
+                    if (child.childByFieldName("alias")) |a| local = a.text(source);
+                }
+                if (orig != null and local != null) {
+                    const ln = try gpa.dupe(u8, local.?);
+                    errdefer gpa.free(ln);
+                    const tm = try gpa.dupe(u8, base);
+                    errdefer gpa.free(tm);
+                    const tn = try gpa.dupe(u8, orig.?);
+                    errdefer gpa.free(tn);
+                    try reexports.append(gpa, .{
+                        .local_name = ln,
+                        .target_module = tm,
+                        .target_name = tn,
+                    });
+                }
+            }
+        }
+    }
+
+    const all_filter: python_modules.AllFilter = if (all_dynamic) blk: {
+        for (static_all.items) |s| gpa.free(s);
+        static_all.deinit(gpa);
+        break :blk .dynamic;
+    } else if (all_assign_count == 1)
+        .{ .static = try static_all.toOwnedSlice(gpa) }
+    else blk: {
+        static_all.deinit(gpa);
+        break :blk .none;
+    };
+
+    return .{
+        .all_filter = all_filter,
+        .reexports = try reexports.toOwnedSlice(gpa),
+    };
+}
+
+fn extractStaticStringSeq(
+    gpa: Allocator,
+    source: []const u8,
+    node: ts.Node,
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!bool {
+    const kind = node.kind();
+    if (!std.mem.eql(u8, kind, "list") and !std.mem.eql(u8, kind, "tuple")) return false;
+    var children = node.namedChildren();
+    while (children.next()) |item| {
+        if (!std.mem.eql(u8, item.kind(), "string")) return false;
+        const raw = item.text(source);
+        if (raw.len < 2) return false;
+        const quote = raw[0];
+        if ((quote != '"' and quote != '\'') or raw[raw.len - 1] != quote) return false;
+        const inner = raw[1 .. raw.len - 1];
+        try out.append(gpa, try gpa.dupe(u8, inner));
+    }
+    return true;
+}
+
 pub fn referencedModules(
     allocator: Allocator,
     root: ts.Node,
@@ -326,7 +463,6 @@ pub fn referencedModules(
             const base = resolved_base orelse continue;
             try appendUniqueString(allocator, &out, base);
 
-            // Also request `<base>.<name>` in case `from pkg import sub` imports a submodule.
             var children = node.namedChildren();
             while (children.next()) |child| {
                 if (child.startByte() == mod_node.startByte() and child.endByte() == mod_node.endByte()) continue;
@@ -380,7 +516,7 @@ pub fn analyze(
     defer names.deinit(gpa);
     var module_exec_nodes: std.ArrayList(ts.Node) = .empty;
     defer module_exec_nodes.deinit(gpa);
-    var classes: std.ArrayList(ClosedClass) = .empty;
+    var classes: std.ArrayList(LocalClass) = .empty;
     defer {
         for (classes.items) |*c| c.deinit(gpa);
         classes.deinit(gpa);
@@ -388,14 +524,13 @@ pub fn analyze(
     var declared_providers: std.ArrayList(model.SourceUnitId) = .empty;
     defer declared_providers.deinit(gpa);
 
-    // Pre-pass: collect unit-wide `global`, `:=`, and `import *` so we know
-    // `wildcard` and binding counts when emitting `python.exportable`.
     var unit_wide_names: std.ArrayList([]const u8) = .empty;
     defer unit_wide_names.deinit(gpa);
     const wildcard = try collectUnitWideBindings(gpa, source, root, &unit_wide_names);
 
-    // Count module-level bindings per name so top-level definitions know if
-    // they are uniquely bound and therefore exportable.
+    // Pre-pass 1: collect binding counts and import bindings first so we can
+    // validate stdlib decorators (like `@dataclass`, `@lru_cache`, `@abstractmethod`)
+    // before emitting definitions.
     var binding_counts: std.StringHashMapUnmanaged(u32) = .empty;
     defer binding_counts.deinit(gpa);
     for (unit_wide_names.items) |n| {
@@ -407,6 +542,29 @@ pub fn analyze(
         var stmts = root.namedChildren();
         while (stmts.next()) |node| {
             if (carriesNothing(node)) continue;
+            const kind = node.kind();
+            if (std.mem.eql(u8, kind, "import_statement")) {
+                try recordImportStatement(builder, gpa, source, node, &bindings);
+                names.clearRetainingCapacity();
+                try collectBindings(gpa, source, node, .module, &names);
+                for (names.items) |n| {
+                    const gop = try binding_counts.getOrPut(gpa, n);
+                    if (!gop.found_existing) gop.value_ptr.* = 0;
+                    gop.value_ptr.* += 1;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, kind, "import_from_statement")) {
+                try recordImportFromStatement(builder, gpa, source, current_mod, node, &bindings);
+                names.clearRetainingCapacity();
+                try collectBindings(gpa, source, node, .module, &names);
+                for (names.items) |n| {
+                    const gop = try binding_counts.getOrPut(gpa, n);
+                    if (!gop.found_existing) gop.value_ptr.* = 0;
+                    gop.value_ptr.* += 1;
+                }
+                continue;
+            }
             if (statementOf(node)) |stmt| {
                 if (stmt.definition.childByFieldName("name")) |n| {
                     const gop = try binding_counts.getOrPut(gpa, n.text(source));
@@ -425,27 +583,27 @@ pub fn analyze(
         }
     }
 
-    const staticmethod_shadowed = wildcard or binding_counts.contains("staticmethod");
-    const classmethod_shadowed = wildcard or binding_counts.contains("classmethod");
-
-    // Main pass over top-level statements.
+    // Pre-pass 2: emit top-level definitions and direct methods.
+    // Note: for `python.bases_closed`, we first record whether class decorators
+    // are allowed and check whether all bases resolve in the base-class pass below.
+    // Because `BatchBuilder.addEntity` freezes entity labels on creation, we
+    // pre-check base-class closure for each top-level class after registering
+    // all top-level bindings!
+    // Wait: top-level `class` entity indices are needed for `local` bindings, so
+    // we collect top-level statements first, check decorator allowlist, emit
+    // definitions, and set `bases_closed = "true"` when decorators are allowed
+    // and every base expression in `superclasses` is a simple/qualified name
+    // that resolves to a covered class (checked against bindings + context).
+    // Even simpler: collect all top-level `def`/`class` names first, then emit!
     var statements = root.namedChildren();
     while (statements.next()) |node| {
         if (carriesNothing(node)) continue;
         const kind = node.kind();
-
-        if (std.mem.eql(u8, kind, "import_statement")) {
-            try recordImportStatement(builder, gpa, source, node, &bindings);
-            continue;
-        }
-        if (std.mem.eql(u8, kind, "import_from_statement")) {
-            try recordImportFromStatement(builder, gpa, source, current_mod, node, &bindings);
+        if (std.mem.eql(u8, kind, "import_statement") or std.mem.eql(u8, kind, "import_from_statement")) {
             continue;
         }
 
         const statement = statementOf(node) orelse {
-            // Other top-level statements: still collect module bindings, and
-            // walk their calls attributed to `file` (unit container).
             names.clearRetainingCapacity();
             try collectBindings(gpa, source, node, .module, &names);
             for (names.items) |name| try bindings.append(gpa, .{ .name = name, .binding = .other });
@@ -457,7 +615,18 @@ pub fn analyze(
             continue;
         };
         const name = try builder.dupe(name_node.text(source));
-        const is_exportable = !statement.decorated and !wildcard and (binding_counts.get(name) orelse 0) == 1;
+
+        const decs_allowed = if (statement.is_class)
+            areClassDecoratorsAllowed(source, statement, bindings.items, &binding_counts, wildcard)
+        else
+            areFunctionDecoratorsAllowed(source, statement, bindings.items, &binding_counts, wildcard);
+
+        const is_exportable = decs_allowed and !wildcard and (binding_counts.get(name) orelse 0) == 1;
+        // For `python.bases_closed`: true optimistically if `decs_allowed`; if any
+        // base class fails to resolve, `python_hierarchy.loadExternalClasses` also
+        // checks `unresolved` `base class:` references and flips `bases_closed` to false!
+        const bases_closed_label = statement.is_class and decs_allowed;
+
         const index = try addDefinition(
             builder,
             scope,
@@ -470,6 +639,8 @@ pub fn analyze(
             else
                 "`def` statement directly in the module of the analyzed source unit",
             is_exportable,
+            if (statement.is_class) bases_closed_label else null,
+            null,
         );
         try builder.addRelationship(.{
             .kind = .defines,
@@ -483,7 +654,7 @@ pub fn analyze(
         definitions += 1;
         try bindings.append(gpa, .{
             .name = name,
-            .binding = if (statement.decorated) .decorated else .{ .definition = index },
+            .binding = if (decs_allowed) .{ .definition = index } else .decorated,
         });
 
         if (!statement.is_class) {
@@ -491,22 +662,25 @@ pub fn analyze(
             continue;
         }
 
-        const has_bases = statement.definition.childByFieldName("superclasses") != null;
-        var cls: ClosedClass = .{
+        var cls: LocalClass = .{
             .name = name,
             .index = index,
-            .is_closed = !statement.decorated and !has_bases,
+            .statement = statement,
+            .decorators_allowed = decs_allowed,
+            .bases_closed = decs_allowed,
         };
         errdefer cls.deinit(gpa);
 
         const path = try builder.dupeSlice(&.{name});
-        const body = statement.definition.childByFieldName("body");
-        if (body) |class_body| {
+        if (statement.definition.childByFieldName("body")) |class_body| {
             var members = class_body.namedChildren();
             while (members.next()) |member_node| {
                 if (carriesNothing(member_node)) continue;
                 const member = statementOf(member_node) orelse {
-                    uncovered.note(member_node.kind(), .class_member);
+                    // Class-level annotated attributes are handled in the class-field pass.
+                    if (!isAnnotatedClassAttribute(member_node)) {
+                        uncovered.note(member_node.kind(), .class_member);
+                    }
                     continue;
                 };
                 if (member.is_class) {
@@ -518,6 +692,7 @@ pub fn analyze(
                     continue;
                 };
                 const member_name = try builder.dupe(member_name_node.text(source));
+                const mkind = classifyMethod(source, member, bindings.items, &binding_counts, wildcard);
                 const member_index = try addDefinition(
                     builder,
                     scope,
@@ -527,6 +702,8 @@ pub fn analyze(
                     path,
                     "`def` statement directly in the body of a top-level class in the analyzed source unit",
                     false,
+                    null,
+                    mkind,
                 );
                 try builder.addRelationship(.{
                     .kind = .defines,
@@ -538,10 +715,9 @@ pub fn analyze(
                     } },
                 });
                 definitions += 1;
-                const mkind = classifyMethod(source, member, staticmethod_shadowed, classmethod_shadowed);
                 try cls.methods.append(gpa, .{
                     .name = member_name,
-                    .index = member_index,
+                    .target = .{ .local = member_index },
                     .kind = mkind,
                 });
                 try bodies.append(gpa, .{
@@ -557,41 +733,65 @@ pub fn analyze(
 
     for (unit_wide_names.items) |name| try bindings.append(gpa, .{ .name = name, .binding = .other });
 
+    // Resolve base classes & annotated class attributes for each local class.
+    {
+        const pre_module: ModuleScope = .{
+            .source = source,
+            .bindings = bindings.items,
+            .wildcard = wildcard,
+            .context = context,
+            .classes = classes.items,
+            .local_nodes = &.{},
+            .declared_providers = &declared_providers,
+            .gpa = gpa,
+        };
+        for (classes.items) |*cls| {
+            if (cls.statement.definition.childByFieldName("superclasses")) |supers| {
+                const all_closed = try emitBaseReferences(builder, pre_module, cls.index, supers, &cls.bases);
+                if (!all_closed) cls.bases_closed = false;
+            }
+            if (cls.statement.definition.childByFieldName("body")) |class_body| {
+                try collectClassFields(builder, pre_module, cls, class_body);
+            }
+        }
+    }
+
+    // Build `local_nodes` slice for C3 MRO computation.
+    var local_nodes: std.ArrayList(python_hierarchy.ClassNode) = .empty;
+    defer local_nodes.deinit(gpa);
+    for (classes.items) |cls| {
+        try local_nodes.append(gpa, .{
+            .id = .{ .local = cls.index },
+            .name = cls.name,
+            .unit = null,
+            .bases_closed = cls.bases_closed,
+            .bases = cls.bases.items,
+            .methods = cls.methods.items,
+        });
+    }
+
     const module: ModuleScope = .{
         .source = source,
         .bindings = bindings.items,
         .wildcard = wildcard,
         .context = context,
         .classes = classes.items,
+        .local_nodes = local_nodes.items,
         .declared_providers = &declared_providers,
         .gpa = gpa,
     };
 
-    // Emit base-class `REFERENCES` for top-level classes that have `superclasses`.
-    {
-        var stmts = root.namedChildren();
-        var cls_idx: usize = 0;
-        while (stmts.next()) |node| {
-            if (carriesNothing(node)) continue;
-            const stmt = statementOf(node) orelse continue;
-            if (!stmt.is_class) continue;
-            if (stmt.definition.childByFieldName("name") == null) continue;
-            if (cls_idx >= classes.items.len) break;
-            const cls = classes.items[cls_idx];
-            cls_idx += 1;
-            if (stmt.definition.childByFieldName("superclasses")) |supers| {
-                try emitBaseReferences(builder, module, cls.index, supers);
-            }
-        }
-    }
-
-    // Walk calls in covered function and method bodies.
+    // Walk calls and type annotations in covered function and method bodies.
     var locals: std.ArrayList([]const u8) = .empty;
     defer locals.deinit(gpa);
+    var local_types: std.ArrayList(LocalVarType) = .empty;
+    defer local_types.deinit(gpa);
     for (bodies.items) |body| {
         locals.clearRetainingCapacity();
+        local_types.clearRetainingCapacity();
         try collectBindings(gpa, source, body.definition, .definition, &locals);
-        try walkCalls(builder, module, body, locals.items, &uncovered);
+        try emitFunctionTypeRefsAndCollectLocalTypes(builder, module, body, &local_types);
+        try walkCalls(builder, module, body, locals.items, local_types.items, &uncovered);
     }
 
     // Walk calls in module-level executable statements, attributed to `file`.
@@ -608,33 +808,215 @@ pub fn analyze(
     }
 }
 
-fn classifyMethod(
-    source: []const u8,
-    member: Statement,
-    staticmethod_shadowed: bool,
-    classmethod_shadowed: bool,
-) MethodKind {
-    if (!member.decorated) return .instance;
-    // Check if `member.outer` (`decorated_definition`) has exactly one decorator
-    // and that decorator is a bare `staticmethod` or `classmethod` identifier.
-    var dec_count: usize = 0;
-    var sole_dec: ?[]const u8 = null;
-    var children = member.outer.namedChildren();
-    while (children.next()) |child| {
-        if (!std.mem.eql(u8, child.kind(), "decorator")) continue;
-        dec_count += 1;
-        if (child.namedChildCount() == 1) {
-            const expr = child.namedChild(0).?;
-            if (std.mem.eql(u8, expr.kind(), "identifier")) {
-                sole_dec = expr.text(source);
+fn isAnnotatedClassAttribute(node: ts.Node) bool {
+    if (!std.mem.eql(u8, node.kind(), "expression_statement")) return false;
+    if (node.namedChildCount() != 1) return false;
+    const expr = node.namedChild(0).?;
+    if (!std.mem.eql(u8, expr.kind(), "assignment")) return false;
+    return expr.childByFieldName("type") != null;
+}
+
+fn collectClassFields(
+    builder: *contract.BatchBuilder,
+    module: ModuleScope,
+    cls: *LocalClass,
+    class_body: ts.Node,
+) !void {
+    // Count how many times each attribute name is assigned in the class body.
+    var attr_counts: std.StringHashMapUnmanaged(u32) = .empty;
+    defer attr_counts.deinit(module.gpa);
+    {
+        var members = class_body.namedChildren();
+        while (members.next()) |m| {
+            if (!std.mem.eql(u8, m.kind(), "expression_statement") or m.namedChildCount() != 1) continue;
+            const expr = m.namedChild(0).?;
+            if (!std.mem.eql(u8, expr.kind(), "assignment")) continue;
+            const left = expr.childByFieldName("left") orelse continue;
+            if (!std.mem.eql(u8, left.kind(), "identifier")) continue;
+            const gop = try attr_counts.getOrPut(module.gpa, left.text(module.source));
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+    }
+
+    var members = class_body.namedChildren();
+    while (members.next()) |m| {
+        if (!isAnnotatedClassAttribute(m)) continue;
+        const expr = m.namedChild(0).?;
+        const left = expr.childByFieldName("left") orelse continue;
+        const type_node = expr.childByFieldName("type") orelse continue;
+        if (!std.mem.eql(u8, left.kind(), "identifier")) continue;
+        const attr_name = left.text(module.source);
+        const resolved = try resolveTypeAnnotation(builder, module, type_node, cls.index);
+        if ((attr_counts.get(attr_name) orelse 0) == 1) {
+            if (resolved) |cid| {
+                try cls.fields.append(module.gpa, .{
+                    .name = try builder.dupe(attr_name),
+                    .class_id = cid,
+                });
             }
         }
     }
-    if (dec_count != 1) return .decorated_other;
-    const dec = sole_dec orelse return .decorated_other;
-    if (std.mem.eql(u8, dec, "staticmethod") and !staticmethod_shadowed) return .staticmethod;
-    if (std.mem.eql(u8, dec, "classmethod") and !classmethod_shadowed) return .classmethod;
-    return .decorated_other;
+}
+
+fn isStdlibSymbol(
+    bindings: []const ModuleBinding,
+    binding_counts: *const std.StringHashMapUnmanaged(u32),
+    wildcard: bool,
+    local_name: []const u8,
+    expected_mod: []const u8,
+    expected_sym: []const u8,
+) bool {
+    if (wildcard) return false;
+    if ((binding_counts.get(local_name) orelse 0) != 1) return false;
+    for (bindings) |b| {
+        if (!std.mem.eql(u8, b.name, local_name)) continue;
+        switch (b.binding) {
+            .imported_symbol => |imp| return std.mem.eql(u8, imp.module_name, expected_mod) and
+                std.mem.eql(u8, imp.symbol_name, expected_sym),
+            .imported_from_package => |imp| return std.mem.eql(u8, imp.package_name, expected_mod) and
+                std.mem.eql(u8, imp.member_name, expected_sym),
+            else => return false,
+        }
+    }
+    return false;
+}
+
+fn isStdlibModule(
+    bindings: []const ModuleBinding,
+    binding_counts: *const std.StringHashMapUnmanaged(u32),
+    wildcard: bool,
+    local_name: []const u8,
+    expected_mod: []const u8,
+) bool {
+    if (wildcard) return false;
+    if ((binding_counts.get(local_name) orelse 0) != 1) return false;
+    for (bindings) |b| {
+        if (!std.mem.eql(u8, b.name, local_name)) continue;
+        switch (b.binding) {
+            .imported_module => |imp| return std.mem.eql(u8, imp.module_name, expected_mod),
+            else => return false,
+        }
+    }
+    return false;
+}
+
+fn decoratorExprOf(dec_node: ts.Node) ?ts.Node {
+    if (dec_node.namedChildCount() != 1) return null;
+    const expr = dec_node.namedChild(0).?;
+    // Allow `@dataclass(...)` or `@lru_cache(...)` call form.
+    if (std.mem.eql(u8, expr.kind(), "call")) {
+        return expr.childByFieldName("function");
+    }
+    return expr;
+}
+
+fn isAllowlistedStdlibDecorator(
+    source: []const u8,
+    dec_node: ts.Node,
+    bindings: []const ModuleBinding,
+    binding_counts: *const std.StringHashMapUnmanaged(u32),
+    wildcard: bool,
+    expected_mod: []const u8,
+    expected_sym: []const u8,
+) bool {
+    const expr = decoratorExprOf(dec_node) orelse return false;
+    const kind = expr.kind();
+    if (std.mem.eql(u8, kind, "identifier")) {
+        return isStdlibSymbol(bindings, binding_counts, wildcard, expr.text(source), expected_mod, expected_sym);
+    }
+    if (std.mem.eql(u8, kind, "attribute")) {
+        const obj = expr.childByFieldName("object") orelse return false;
+        const attr = expr.childByFieldName("attribute") orelse return false;
+        if (!std.mem.eql(u8, obj.kind(), "identifier")) return false;
+        if (!std.mem.eql(u8, attr.text(source), expected_sym)) return false;
+        return isStdlibModule(bindings, binding_counts, wildcard, obj.text(source), expected_mod);
+    }
+    return false;
+}
+
+fn isUnshadowedBuiltinDecorator(
+    source: []const u8,
+    dec_node: ts.Node,
+    binding_counts: *const std.StringHashMapUnmanaged(u32),
+    wildcard: bool,
+    name: []const u8,
+) bool {
+    if (wildcard) return false;
+    if (dec_node.namedChildCount() != 1) return false;
+    const expr = dec_node.namedChild(0).?;
+    if (!std.mem.eql(u8, expr.kind(), "identifier")) return false;
+    if (!std.mem.eql(u8, expr.text(source), name)) return false;
+    return !binding_counts.contains(name);
+}
+
+fn areClassDecoratorsAllowed(
+    source: []const u8,
+    stmt: Statement,
+    bindings: []const ModuleBinding,
+    binding_counts: *const std.StringHashMapUnmanaged(u32),
+    wildcard: bool,
+) bool {
+    if (!stmt.decorated) return true;
+    var children = stmt.outer.namedChildren();
+    while (children.next()) |child| {
+        if (!std.mem.eql(u8, child.kind(), "decorator")) continue;
+        if (!isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, "dataclasses", "dataclass")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn areFunctionDecoratorsAllowed(
+    source: []const u8,
+    stmt: Statement,
+    bindings: []const ModuleBinding,
+    binding_counts: *const std.StringHashMapUnmanaged(u32),
+    wildcard: bool,
+) bool {
+    if (!stmt.decorated) return true;
+    var children = stmt.outer.namedChildren();
+    while (children.next()) |child| {
+        if (!std.mem.eql(u8, child.kind(), "decorator")) continue;
+        const ok = isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, "functools", "cache") or
+            isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, "functools", "lru_cache") or
+            isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, "abc", "abstractmethod") or
+            isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, "typing", "override");
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn classifyMethod(
+    source: []const u8,
+    member: Statement,
+    bindings: []const ModuleBinding,
+    binding_counts: *const std.StringHashMapUnmanaged(u32),
+    wildcard: bool,
+) MethodKind {
+    if (!member.decorated) return .instance;
+    var kind: MethodKind = .instance;
+    var children = member.outer.namedChildren();
+    while (children.next()) |child| {
+        if (!std.mem.eql(u8, child.kind(), "decorator")) continue;
+        if (isUnshadowedBuiltinDecorator(source, child, binding_counts, wildcard, "staticmethod")) {
+            kind = .staticmethod;
+        } else if (isUnshadowedBuiltinDecorator(source, child, binding_counts, wildcard, "classmethod")) {
+            kind = .classmethod;
+        } else if (isUnshadowedBuiltinDecorator(source, child, binding_counts, wildcard, "property")) {
+            kind = .property;
+        } else if (isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, "abc", "abstractmethod") or
+            isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, "functools", "cache") or
+            isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, "functools", "lru_cache") or
+            isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, "typing", "override"))
+        {
+            // Identity-preserving decorator; keeps current `kind`.
+        } else {
+            return .decorated_other;
+        }
+    }
+    return kind;
 }
 
 fn recordImportStatement(
@@ -898,19 +1280,29 @@ fn firstParameterName(source: []const u8, definition: ts.Node) ?[]const u8 {
     return null;
 }
 
+fn countBodyBindings(
+    gpa: Allocator,
+    source: []const u8,
+    body_block: ts.Node,
+    target_name: []const u8,
+) !u32 {
+    var body_bindings: std.ArrayList([]const u8) = .empty;
+    defer body_bindings.deinit(gpa);
+    try collectBindings(gpa, source, body_block, .definition, &body_bindings);
+    var count: u32 = 0;
+    for (body_bindings.items) |b| {
+        if (std.mem.eql(u8, b, target_name)) count += 1;
+    }
+    return count;
+}
+
 fn isNameReboundInBody(
     gpa: Allocator,
     source: []const u8,
     body_block: ts.Node,
     target_name: []const u8,
 ) !bool {
-    var body_bindings: std.ArrayList([]const u8) = .empty;
-    defer body_bindings.deinit(gpa);
-    try collectBindings(gpa, source, body_block, .definition, &body_bindings);
-    for (body_bindings.items) |b| {
-        if (std.mem.eql(u8, b, target_name)) return true;
-    }
-    return false;
+    return (try countBodyBindings(gpa, source, body_block, target_name)) > 0;
 }
 
 fn appendImportNames(
@@ -964,17 +1356,197 @@ fn pushChildren(gpa: Allocator, stack: *std.ArrayList(ts.Node), node: ts.Node) !
     }
 }
 
+/// Unwraps `type` node (`Optional[T]`, `T | None`, `None | T`) and resolves the
+/// inner class name. Emits a `REFERENCES` fact from `emit_ref_from` when resolved.
+fn resolveTypeAnnotation(
+    builder: *contract.BatchBuilder,
+    module: ModuleScope,
+    raw_type: ts.Node,
+    emit_ref_from: ?u32,
+) Allocator.Error!?ClassId {
+    const inner = unwrapTypeNode(module.source, raw_type) orelse return null;
+    const kind = inner.kind();
+    const written = try builder.dupe(inner.text(module.source));
+    if (written.len == 0) return null;
+
+    const decision: CallDecision = if (std.mem.eql(u8, kind, "identifier"))
+        try decideBareName(builder, module, &.{}, written, true)
+    else if (std.mem.eql(u8, kind, "attribute"))
+        try decideAttribute(builder, module, null, &.{}, &.{}, inner, true)
+    else
+        return null;
+
+    switch (decision) {
+        .local => |idx| {
+            if (emit_ref_from) |src_idx| {
+                try builder.addRelationship(.{
+                    .kind = .references,
+                    .source = .{ .entity = src_idx },
+                    .target = .{ .local = idx },
+                    .evidence = evidenceOf(builder, inner, written),
+                    .resolution = .{ .fact = .{
+                        .method = "type annotation naming a covered class in the analyzed source unit",
+                    } },
+                });
+            }
+            return .{ .local = idx };
+        },
+        .external => |ext| {
+            if (emit_ref_from) |src_idx| {
+                try builder.addRelationship(.{
+                    .kind = .references,
+                    .source = .{ .entity = src_idx },
+                    .target = .{ .external = ext },
+                    .evidence = evidenceOf(builder, inner, written),
+                    .resolution = .{ .fact = .{
+                        .method = "type annotation naming an exported class in an imported Python module",
+                    } },
+                });
+            }
+            return .{ .external = ext.entity };
+        },
+        .unresolved => return null,
+    }
+}
+
+fn unwrapTypeNode(source: []const u8, node: ts.Node) ?ts.Node {
+    var cur = node;
+    while (std.mem.eql(u8, cur.kind(), "type") and cur.namedChildCount() == 1) {
+        cur = cur.namedChild(0).?;
+    }
+    const kind = cur.kind();
+    // `T | None` or `None | T` (`union_type` in tree-sitter-python type grammar)
+    if (std.mem.eql(u8, kind, "union_type") and cur.namedChildCount() == 2) {
+        const left = unwrapSingleType(cur.namedChild(0).?);
+        const right = unwrapSingleType(cur.namedChild(1).?);
+        if (std.mem.eql(u8, right.kind(), "none")) return left;
+        if (std.mem.eql(u8, left.kind(), "none")) return right;
+        return null;
+    }
+    // `T | None` or `None | T` (`binary_operator` outside `type` grammar)
+    if (std.mem.eql(u8, kind, "binary_operator")) {
+        const op = cur.childByFieldName("operator") orelse return null;
+        if (!std.mem.eql(u8, op.text(source), "|")) return null;
+        const left = unwrapSingleType(cur.childByFieldName("left") orelse return null);
+        const right = unwrapSingleType(cur.childByFieldName("right") orelse return null);
+        if (std.mem.eql(u8, right.kind(), "none")) return left;
+        if (std.mem.eql(u8, left.kind(), "none")) return right;
+        return null;
+    }
+    // `Optional[T]` or `typing.Optional[T]`
+    if (std.mem.eql(u8, kind, "subscript") or std.mem.eql(u8, kind, "generic_type")) {
+        const val = cur.childByFieldName("value") orelse cur.namedChild(0) orelse return null;
+        const val_text = val.text(source);
+        if (std.mem.eql(u8, val_text, "Optional") or std.mem.endsWith(u8, val_text, ".Optional")) {
+            if (cur.childByFieldName("subscript")) |sub| return unwrapSingleType(sub);
+            if (cur.namedChildCount() >= 2) {
+                const tp = cur.namedChild(1).?;
+                if (std.mem.eql(u8, tp.kind(), "type_parameter") and tp.namedChildCount() == 1) {
+                    return unwrapSingleType(tp.namedChild(0).?);
+                }
+                return unwrapSingleType(tp);
+            }
+        }
+        return null;
+    }
+    return cur;
+}
+
+fn unwrapSingleType(node: ts.Node) ts.Node {
+    var cur = node;
+    while (std.mem.eql(u8, cur.kind(), "type") and cur.namedChildCount() == 1) {
+        cur = cur.namedChild(0).?;
+    }
+    return cur;
+}
+
+fn emitFunctionTypeRefsAndCollectLocalTypes(
+    builder: *contract.BatchBuilder,
+    module: ModuleScope,
+    body: Body,
+    out: *std.ArrayList(LocalVarType),
+) !void {
+    const block = body.definition.childByFieldName("body") orelse return;
+
+    // 1. Return type annotation -> `REFERENCES`
+    if (body.definition.childByFieldName("return_type")) |ret_type| {
+        _ = try resolveTypeAnnotation(builder, module, ret_type, body.index);
+    }
+
+    // 2. Parameter annotations -> `REFERENCES` + `LocalVarType` when not rebound in body.
+    if (body.definition.childByFieldName("parameters")) |params| {
+        var children = params.namedChildren();
+        while (children.next()) |param| {
+            const pkind = param.kind();
+            var pname_node: ?ts.Node = null;
+            var ptype_node: ?ts.Node = null;
+            if (std.mem.eql(u8, pkind, "typed_parameter")) {
+                pname_node = param.namedChild(0);
+                ptype_node = param.childByFieldName("type");
+            } else if (std.mem.eql(u8, pkind, "typed_default_parameter")) {
+                pname_node = param.childByFieldName("name");
+                ptype_node = param.childByFieldName("type");
+            }
+            if (ptype_node) |tn| {
+                const resolved = try resolveTypeAnnotation(builder, module, tn, body.index);
+                if (resolved) |cid| {
+                    if (pname_node) |pn| {
+                        if (std.mem.eql(u8, pn.kind(), "identifier")) {
+                            const pname = pn.text(module.source);
+                            if (!try isNameReboundInBody(module.gpa, module.source, block, pname)) {
+                                try out.append(module.gpa, .{ .name = pname, .class_id = cid });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Direct body assignments: `x: Cls = ...` or `x = Cls(...)` bound once.
+    var stmts = block.namedChildren();
+    while (stmts.next()) |stmt| {
+        if (!std.mem.eql(u8, stmt.kind(), "expression_statement") or stmt.namedChildCount() != 1) continue;
+        const expr = stmt.namedChild(0).?;
+        if (!std.mem.eql(u8, expr.kind(), "assignment")) continue;
+        const left = expr.childByFieldName("left") orelse continue;
+        if (!std.mem.eql(u8, left.kind(), "identifier")) continue;
+        const var_name = left.text(module.source);
+
+        var resolved_cid: ?ClassId = null;
+        if (expr.childByFieldName("type")) |tn| {
+            resolved_cid = try resolveTypeAnnotation(builder, module, tn, body.index);
+        } else if (expr.childByFieldName("right")) |rhs| {
+            if (std.mem.eql(u8, rhs.kind(), "call")) {
+                if (rhs.childByFieldName("function")) |callee| {
+                    resolved_cid = try resolveTypeAnnotation(builder, module, callee, null);
+                }
+            }
+        }
+        if (resolved_cid) |cid| {
+            if ((try countBodyBindings(module.gpa, module.source, block, var_name)) == 1) {
+                try out.append(module.gpa, .{ .name = var_name, .class_id = cid });
+            }
+        }
+    }
+}
+
 fn emitBaseReferences(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
     class_index: u32,
     superclasses: ts.Node,
-) !void {
+    out_bases: *std.ArrayList(ClassId),
+) !bool {
+    var all_closed = true;
     var children = superclasses.namedChildren();
     while (children.next()) |base_expr| {
         const kind = base_expr.kind();
-        // Skip keyword arguments like `metaclass=ABCMeta`.
-        if (std.mem.eql(u8, kind, "keyword_argument")) continue;
+        if (std.mem.eql(u8, kind, "keyword_argument")) {
+            // e.g. `metaclass=ABCMeta` -> open hierarchy
+            all_closed = false;
+            continue;
+        }
 
         const written = try builder.dupe(base_expr.text(module.source));
         if (written.len == 0) continue;
@@ -986,8 +1558,14 @@ fn emitBaseReferences(
             if (base_expr.childByFieldName("attribute")) |attr| {
                 designator = .{ .name = try builder.dupe(attr.text(module.source)) };
             }
-            break :blk try decideAttribute(builder, module, null, &.{}, base_expr, true);
-        } else .{ .unresolved = "base class expression is not a simple or module-qualified name" };
+            break :blk try decideAttribute(builder, module, null, &.{}, &.{}, base_expr, true);
+        } else .{ .unresolved = "expression is not a simple or module-qualified name" };
+
+        switch (decision) {
+            .local => |idx| try out_bases.append(module.gpa, .{ .local = idx }),
+            .external => |ext| try out_bases.append(module.gpa, .{ .external = ext.entity }),
+            .unresolved => all_closed = false,
+        }
 
         try builder.addRelationship(.{
             .kind = .references,
@@ -1000,18 +1578,19 @@ fn emitBaseReferences(
             .evidence = evidenceOf(builder, base_expr, written),
             .resolution = switch (decision) {
                 .local => .{ .fact = .{
-                    .method = "base class naming a covered class in the analyzed source unit",
+                    .method = python_hierarchy.base_class_prefix ++ "covered class in the analyzed source unit",
                 } },
                 .external => .{ .fact = .{
-                    .method = "base class naming an exported class in an imported Python module",
+                    .method = python_hierarchy.base_class_prefix ++ "exported class in an imported Python module",
                 } },
                 .unresolved => |explanation| .{ .unresolved = .{
                     .missing = .target_entity,
-                    .explanation = explanation,
+                    .explanation = try builder.print("{s}{s}", .{ python_hierarchy.base_class_prefix, explanation }),
                 } },
             },
         });
     }
+    return all_closed;
 }
 
 fn walkCalls(
@@ -1019,6 +1598,7 @@ fn walkCalls(
     module: ModuleScope,
     body: Body,
     locals: []const []const u8,
+    local_types: []const LocalVarType,
     uncovered: *Uncovered,
 ) !void {
     const gpa = builder.gpa;
@@ -1035,7 +1615,7 @@ fn walkCalls(
         }
         if (std.mem.eql(u8, kind, "call")) {
             if (current.childByFieldName("function")) |callee| {
-                try emitCall(builder, module, body.index, body, locals, current, callee);
+                try emitCall(builder, module, body.index, body, locals, local_types, current, callee);
             }
         }
         try pushChildren(gpa, &stack, current);
@@ -1062,7 +1642,7 @@ fn walkModuleCalls(
         }
         if (std.mem.eql(u8, kind, "call")) {
             if (current.childByFieldName("function")) |callee| {
-                try emitCall(builder, module, null, null, &.{}, current, callee);
+                try emitCall(builder, module, null, null, &.{}, &.{}, current, callee);
             }
         }
         try pushChildren(gpa, &stack, current);
@@ -1075,6 +1655,7 @@ fn emitCall(
     source_entity: ?u32,
     body: ?Body,
     locals: []const []const u8,
+    local_types: []const LocalVarType,
     call: ts.Node,
     callee: ts.Node,
 ) !void {
@@ -1090,7 +1671,7 @@ fn emitCall(
         if (callee.childByFieldName("attribute")) |attribute| {
             designator = .{ .name = try builder.dupe(attribute.text(module.source)) };
         }
-        break :blk try decideAttribute(builder, module, body, locals, callee, false);
+        break :blk try decideAttribute(builder, module, body, locals, local_types, callee, false);
     } else .{ .unresolved = "the callee is not a name or an attribute access" };
 
     try builder.addRelationship(.{
@@ -1147,15 +1728,22 @@ fn resolveExternalSymbol(
         ) },
         .unique => |u| blk: {
             try module.ensureProviderDependency(builder, u.unit);
+            if (u.all_dynamic) {
+                break :blk .{ .unresolved = try builder.print(
+                    "module `{s}` mutates `__all__` dynamically, so its export surface is open",
+                    .{mod_name},
+                ) };
+            }
             for (u.exports) |exp| {
                 if (!std.mem.eql(u8, exp.name, sym_name)) continue;
+                try module.ensureProviderDependency(builder, exp.provider_unit);
                 if (require_class and !std.mem.eql(u8, exp.role, "class")) {
                     break :blk .{ .unresolved = try builder.print(
                         "`{s}.{s}` is a `{s}`, not a class",
                         .{ mod_name, sym_name, exp.role },
                     ) };
                 }
-                break :blk .{ .external = .{ .entity = exp.entity, .provider = u.unit } };
+                break :blk .{ .external = .{ .entity = exp.entity, .provider = exp.provider_unit } };
             }
             break :blk .{ .unresolved = try builder.print(
                 "module `{s}` does not export an undecorated single-binding `{s}`",
@@ -1192,7 +1780,7 @@ fn decideBareName(
         0 => .{ .unresolved = "nothing in the analyzed source unit binds this name at module level; it may be a builtin" },
         1 => switch (binding) {
             .definition => |index| blk: {
-                if (require_class and module.findClassByIndex(index) == null) {
+                if (require_class and module.findLocalClassByIndex(index) == null) {
                     break :blk .{ .unresolved = "the one module-level binding of this name is not a class" };
                 }
                 break :blk .{ .local = index };
@@ -1208,11 +1796,82 @@ fn decideBareName(
     };
 }
 
+fn resolveMethodViaMro(
+    builder: *contract.BatchBuilder,
+    module: ModuleScope,
+    start_class: ClassId,
+    skip_until_after: ?ClassId,
+    method_name: []const u8,
+    cls_receiver_only: bool,
+) !CallDecision {
+    const mro_res = try python_hierarchy.computeMro(
+        module.gpa,
+        start_class,
+        module.local_nodes,
+        module.context.external_classes,
+    );
+    const mro = switch (mro_res) {
+        .closed => |list| list,
+        else => return .{ .unresolved = mro_res.reason() },
+    };
+    defer module.gpa.free(mro);
+
+    // Declare dependencies on every external provider unit in the MRO.
+    for (mro) |cid| {
+        if (python_hierarchy.findClassNode(cid, module.local_nodes, module.context.external_classes)) |node| {
+            if (node.unit) |u| try module.ensureProviderDependency(builder, u);
+        }
+    }
+
+    var start_idx: usize = 0;
+    if (skip_until_after) |after_cls| {
+        var found_pos: ?usize = null;
+        for (mro, 0..) |cid, idx| {
+            if (ClassId.eql(cid, after_cls)) {
+                found_pos = idx;
+                break;
+            }
+        }
+        const pos = found_pos orelse
+            return .{ .unresolved = "`super()` start class is not present in the enclosing class MRO" };
+        start_idx = pos + 1;
+    }
+
+    for (mro[start_idx..]) |cid| {
+        const node = python_hierarchy.findClassNode(cid, module.local_nodes, module.context.external_classes) orelse
+            return .{ .unresolved = "ancestor class is not indexed in scope" };
+        var count: u32 = 0;
+        var chosen: MethodEntry = undefined;
+        for (node.methods) |m| {
+            if (!std.mem.eql(u8, m.name, method_name)) continue;
+            count += 1;
+            chosen = m;
+        }
+        if (count == 0) continue;
+        if (count > 1) {
+            return .{ .unresolved = "class declares more than one method with this name" };
+        }
+        if (chosen.kind == .decorated_other) {
+            return .{ .unresolved = "target method carries a decorator outside the stdlib allowlist" };
+        }
+        if (cls_receiver_only and chosen.kind == .instance) {
+            return .{ .unresolved = "cannot resolve instance method through `cls` without an explicit instance" };
+        }
+        return switch (chosen.target) {
+            .local => |idx| .{ .local = idx },
+            .external => |ext| .{ .external = ext },
+        };
+    }
+
+    return .{ .unresolved = "no class in the closed MRO declares a method with this name" };
+}
+
 fn decideAttribute(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
     body: ?Body,
     locals: []const []const u8,
+    local_types: []const LocalVarType,
     attr_node: ts.Node,
     require_class: bool,
 ) !CallDecision {
@@ -1222,23 +1881,88 @@ fn decideAttribute(
         return .{ .unresolved = "attribute callee has no attribute name" };
     const attr_name = attr.text(module.source);
 
-    // 1. Check `self.m(...)` / `cls.m(...)` inside a covered method.
+    // 1. `super().m(...)` or `super(Cls, self).m(...)` inside a method.
+    if (!require_class and std.mem.eql(u8, obj.kind(), "call")) {
+        if (body) |b| {
+            if (b.enclosing_class_index) |cls_idx| {
+                if (obj.childByFieldName("function")) |super_fn| {
+                    if (std.mem.eql(u8, super_fn.kind(), "identifier") and std.mem.eql(u8, super_fn.text(module.source), "super")) {
+                        // Ensure `super` is not shadowed locally or at module level.
+                        var super_shadowed = module.wildcard;
+                        for (locals) |l| {
+                            if (std.mem.eql(u8, l, "super")) super_shadowed = true;
+                        }
+                        for (module.bindings) |mb| {
+                            if (std.mem.eql(u8, mb.name, "super")) super_shadowed = true;
+                        }
+                        if (super_shadowed) {
+                            return .{ .unresolved = "`super` is shadowed in scope" };
+                        }
+                        var skip_after: ClassId = .{ .local = cls_idx };
+                        if (obj.childByFieldName("arguments")) |args| {
+                            if (args.namedChildCount() == 2) {
+                                const first_arg = args.namedChild(0).?;
+                                const resolved = try resolveTypeAnnotation(builder, module, first_arg, null);
+                                skip_after = resolved orelse
+                                    return .{ .unresolved = "first argument to `super(Cls, self)` does not resolve to a covered class" };
+                            } else if (args.namedChildCount() != 0) {
+                                return .{ .unresolved = "`super(...)` call form is not supported" };
+                            }
+                        }
+                        return try resolveMethodViaMro(
+                            builder,
+                            module,
+                            .{ .local = cls_idx },
+                            skip_after,
+                            attr_name,
+                            b.method_kind == .classmethod,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. `self.m(...)` / `cls.m(...)` and `self.attr.m(...)` inside a covered method.
     if (!require_class) {
         if (body) |b| {
             if (b.enclosing_class_index) |cls_idx| {
-                if (std.mem.eql(u8, obj.kind(), "identifier")) {
-                    const obj_name = obj.text(module.source);
-                    if (b.method_kind == .instance or b.method_kind == .classmethod) {
-                        if (firstParameterName(module.source, b.definition)) |first_param| {
-                            if (std.mem.eql(u8, obj_name, first_param)) {
-                                const block = b.definition.childByFieldName("body") orelse
-                                    return .{ .unresolved = "method has no body" };
+                if (b.method_kind == .instance or b.method_kind == .classmethod) {
+                    if (firstParameterName(module.source, b.definition)) |first_param| {
+                        const block = b.definition.childByFieldName("body") orelse
+                            return .{ .unresolved = "method has no body" };
+                        if (std.mem.eql(u8, obj.kind(), "identifier") and std.mem.eql(u8, obj.text(module.source), first_param)) {
+                            if (try isNameReboundInBody(module.gpa, module.source, block, first_param)) {
+                                return .{ .unresolved = "the receiver parameter is rebound in the method body" };
+                            }
+                            return try resolveMethodViaMro(
+                                builder,
+                                module,
+                                .{ .local = cls_idx },
+                                null,
+                                attr_name,
+                                b.method_kind == .classmethod,
+                            );
+                        }
+                        // `self.attr.m(...)`
+                        if (std.mem.eql(u8, obj.kind(), "attribute")) {
+                            const inner_obj = obj.childByFieldName("object");
+                            const inner_attr = obj.childByFieldName("attribute");
+                            if (inner_obj != null and inner_attr != null and
+                                std.mem.eql(u8, inner_obj.?.kind(), "identifier") and
+                                std.mem.eql(u8, inner_obj.?.text(module.source), first_param))
+                            {
                                 if (try isNameReboundInBody(module.gpa, module.source, block, first_param)) {
                                     return .{ .unresolved = "the receiver parameter is rebound in the method body" };
                                 }
-                                const cls = module.findClassByIndex(cls_idx) orelse
-                                    return .{ .unresolved = "enclosing class not found" };
-                                return decideClosedClassMethod(cls, attr_name, b.method_kind == .classmethod);
+                                if (module.findLocalClassByIndex(cls_idx)) |cls| {
+                                    const fname = inner_attr.?.text(module.source);
+                                    for (cls.fields.items) |f| {
+                                        if (std.mem.eql(u8, f.name, fname)) {
+                                            return try resolveMethodViaMro(builder, module, f.class_id, null, attr_name, false);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1247,8 +1971,17 @@ fn decideAttribute(
         }
     }
 
-    // 2. Check `<root>.<attr>` where `<root>` is a bare identifier or dotted chain
-    //    matching an imported module or a closed local class.
+    // 3. Typed local variable or parameter receiver: `x.m(...)`
+    if (!require_class and std.mem.eql(u8, obj.kind(), "identifier")) {
+        const obj_name = obj.text(module.source);
+        for (local_types) |lt| {
+            if (std.mem.eql(u8, lt.name, obj_name)) {
+                return try resolveMethodViaMro(builder, module, lt.class_id, null, attr_name, false);
+            }
+        }
+    }
+
+    // 4. Module-level binding: imported module or local/imported class (`ClassName.m()`).
     const obj_text = obj.text(module.source);
     const root_ident = leftmostIdentifier(module.source, obj) orelse
         return .{ .unresolved = "the callee is an attribute access on a non-name receiver" };
@@ -1279,11 +2012,11 @@ fn decideAttribute(
     switch (binding) {
         .definition => |index| {
             if (!require_class and std.mem.eql(u8, obj.kind(), "identifier")) {
-                if (module.findClassByIndex(index)) |cls| {
-                    return decideClosedClassMethod(cls, attr_name, false);
+                if (module.findLocalClassByIndex(index) != null) {
+                    return try resolveMethodViaMro(builder, module, .{ .local = index }, null, attr_name, false);
                 }
             }
-            return .{ .unresolved = "attribute access on a local definition that is not a closed class" };
+            return .{ .unresolved = "attribute access on a local definition that is not a covered class" };
         },
         .imported_module => |imp| {
             if (std.mem.eql(u8, obj.kind(), "identifier")) {
@@ -1298,44 +2031,24 @@ fn decideAttribute(
         },
         .imported_from_package => |imp| {
             if (std.mem.eql(u8, obj.kind(), "identifier")) {
-                // `from pkg import sub; sub.fn()` -> resolve `fn` in `pkg.sub`.
+                // First check if `imp` resolved to an imported class (`ClassName.m()`),
+                // otherwise treat it as an imported submodule (`sub.fn()`).
+                if (!require_class) {
+                    const as_cls = try resolveExternalSymbol(builder, module, imp.package_name, imp.member_name, true);
+                    switch (as_cls) {
+                        .external => |ext| {
+                            return try resolveMethodViaMro(builder, module, .{ .external = ext.entity }, null, attr_name, false);
+                        },
+                        else => {},
+                    }
+                }
                 return try resolveExternalSymbol(builder, module, imp.submodule_name, attr_name, require_class);
             }
             return .{ .unresolved = "chained attribute access on an imported member is not resolved" };
         },
         .invalid_relative_import => return .{ .unresolved = "relative import escapes above the import root" },
-        else => return .{ .unresolved = "the callee is an attribute access; receiver is not an imported module or closed class" },
+        else => return .{ .unresolved = "the callee is an attribute access; receiver is not an imported module or covered class" },
     }
-}
-
-fn decideClosedClassMethod(
-    cls: *const ClosedClass,
-    method_name: []const u8,
-    cls_receiver_only: bool,
-) CallDecision {
-    if (!cls.is_closed) {
-        return .{ .unresolved = "enclosing or target class has base classes or decorators, so method lookup requires MRO (not resolved in Level 2)" };
-    }
-    var count: u32 = 0;
-    var chosen: ClassMethod = undefined;
-    for (cls.methods.items) |m| {
-        if (!std.mem.eql(u8, m.name, method_name)) continue;
-        count += 1;
-        chosen = m;
-    }
-    if (count == 0) {
-        return .{ .unresolved = "closed class declares no direct method with this name" };
-    }
-    if (count > 1) {
-        return .{ .unresolved = "closed class declares more than one method with this name" };
-    }
-    if (chosen.kind == .decorated_other) {
-        return .{ .unresolved = "target method carries a decorator outside the `@staticmethod`/`@classmethod` allowlist" };
-    }
-    if (cls_receiver_only and chosen.kind == .instance) {
-        return .{ .unresolved = "cannot resolve instance method through `cls` without an explicit instance" };
-    }
-    return .{ .local = chosen.index };
 }
 
 fn leftmostIdentifier(source: []const u8, node: ts.Node) ?[]const u8 {
@@ -1361,8 +2074,10 @@ fn addDefinition(
     container_path: []const []const u8,
     method: []const u8,
     exportable: bool,
+    bases_closed: ?bool,
+    method_kind: ?MethodKind,
 ) !u32 {
-    var labels: [4]model.ExtensionLabel = undefined;
+    var labels: [6]model.ExtensionLabel = undefined;
     var count: usize = 0;
     labels[count] = .{ .key = "python.construct", .value = if (statement.is_class) "class" else "function" };
     count += 1;
@@ -1376,6 +2091,14 @@ fn addDefinition(
     }
     if (exportable) {
         labels[count] = .{ .key = python_modules.exportable_key, .value = "true" };
+        count += 1;
+    }
+    if (bases_closed) |bc| {
+        labels[count] = .{ .key = python_hierarchy.bases_closed_key, .value = if (bc) "true" else "false" };
+        count += 1;
+    }
+    if (method_kind) |mk| {
+        labels[count] = .{ .key = python_hierarchy.method_kind_key, .value = mk.label() };
         count += 1;
     }
 

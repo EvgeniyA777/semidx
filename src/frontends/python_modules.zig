@@ -1,26 +1,22 @@
 //! Python module projection: which `.py` unit establishes a dotted Python
 //! module name under the repository root (or `src/` layout), which single
-//! undecorated top-level `def`/`class` symbols it exports, and which units
-//! read each module name.
+//! undecorated top-level `def`/`class` symbols (and explicit re-exports) it
+//! exports, static `__all__` filtering, external class hierarchy descriptors,
+//! and which units read each module name.
 //!
 //! Like `elixir_modules` and `java_packages`, this is an analyzer projection,
-//! not a shared-core entity or import edge. Everything returned in
-//! `python.Context` is re-read from current graph facts (`function` and `class`
-//! definitions plus their `python.*` extension labels) without re-parsing
-//! provider files.
+//! not a shared-core entity or import edge.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const core = @import("semidx_core");
 const python = @import("python.zig");
+const python_hierarchy = @import("python_hierarchy.zig");
 
 const model = core.model;
 const Graph = core.Graph;
 
-/// Extension key set to `"true"` on a top-level Python `function` or `class`
-/// when it is undecorated, the unit has no `from ... import *`, and no other
-/// module-level binding of that name exists in the unit.
 pub const exportable_key = "python.exportable";
 
 pub fn isPyProviderPath(path: []const u8) bool {
@@ -28,9 +24,7 @@ pub fn isPyProviderPath(path: []const u8) bool {
 }
 
 pub const ModulePath = struct {
-    /// Allocated dotted module name (e.g. `"pkg.sub"` or `"pkg"`).
     name: []u8,
-    /// True when the unit is `<pkg>/__init__.py`.
     is_package: bool,
 };
 
@@ -44,13 +38,6 @@ fn isPythonIdentifier(segment: []const u8) bool {
     return true;
 }
 
-/// Deterministic mapping from an indexed `.py` path to its dotted Python module
-/// name (`ADR 024`):
-/// - strips a leading `"src/"` segment when present;
-/// - strips the `".py"` suffix;
-/// - maps `"<pkg>/__init__"` to `"<pkg>"` (`is_package = true`);
-/// - rejects `"__init__.py"` at the root and any path with non-identifier
-///   segments (e.g. hyphenated directory names).
 pub fn moduleNameForPath(allocator: Allocator, path: []const u8) Allocator.Error!?ModulePath {
     if (!isPyProviderPath(path)) return null;
     const stripped_src = if (std.mem.startsWith(u8, path, "src/"))
@@ -84,20 +71,71 @@ fn isPythonFact(graph: *Graph, id: model.EntityId) bool {
     return std.mem.eql(u8, fact.producer.name, python.capabilities.producer.name);
 }
 
-/// One exported top-level symbol of a Python module.
+/// One explicit re-export (`from .sub import Foo [as Bar]`) declared at module level.
+pub const Reexport = struct {
+    local_name: []const u8,
+    target_module: []const u8,
+    target_name: []const u8,
+};
+
+pub const AllFilter = union(enum) {
+    none,
+    static: []const []const u8,
+    dynamic,
+};
+
+/// Per-unit export metadata (static `__all__` and explicit re-exports) stored
+/// by `Modules.noteSurface` when a `.py` unit is analyzed.
+pub const ModuleSurface = struct {
+    all_filter: AllFilter = .none,
+    reexports: []const Reexport = &.{},
+
+    pub fn deinit(self: *ModuleSurface, gpa: Allocator) void {
+        switch (self.all_filter) {
+            .static => |items| {
+                for (items) |s| gpa.free(s);
+                gpa.free(items);
+            },
+            else => {},
+        }
+        for (self.reexports) |r| {
+            gpa.free(r.local_name);
+            gpa.free(r.target_module);
+            gpa.free(r.target_name);
+        }
+        if (self.reexports.len > 0) gpa.free(self.reexports);
+        self.* = .{};
+    }
+
+    pub fn allowsName(self: *const ModuleSurface, name: []const u8) bool {
+        return switch (self.all_filter) {
+            .none => true,
+            .dynamic => false,
+            .static => |items| blk: {
+                for (items) |allowed| {
+                    if (std.mem.eql(u8, allowed, name)) break :blk true;
+                }
+                break :blk false;
+            },
+        };
+    }
+};
+
 pub const ExportedSymbol = struct {
     name: []const u8,
     entity: model.EntityId,
+    /// Unit that defines `entity` (may differ from the importing module when re-exported).
+    provider_unit: model.SourceUnitId,
     role: []const u8,
 };
 
-/// Resolution result for one requested dotted Python module name.
 pub const ModuleResolution = union(enum) {
     missing,
     ambiguous: u32,
     unique: struct {
         unit: model.SourceUnitId,
         is_package: bool,
+        all_dynamic: bool,
         exports: []const ExportedSymbol,
     },
 };
@@ -107,9 +145,9 @@ pub const ContextEntry = struct {
     resolution: ModuleResolution,
 };
 
-/// Read-only view of visible Python modules passed into `python.analyze`.
 pub const Context = struct {
     entries: []const ContextEntry = &.{},
+    external_classes: []const python_hierarchy.ClassNode = &.{},
 
     pub fn lookup(self: *const Context, module_name: []const u8) ?ModuleResolution {
         for (self.entries) |entry| {
@@ -119,19 +157,21 @@ pub const Context = struct {
     }
 };
 
-/// Snapshot of one unit's exported Python module surface for `Upkeep` diffing.
 pub const Aspect = struct {
     module_name: []const u8,
-    /// Empty for the module-presence aspect; otherwise the symbol name.
+    /// Empty for module-presence, `"name"` for top-level symbols, `"Cls.m"` for methods.
     symbol_name: []const u8,
     role: []const u8,
+    /// Extra detail (e.g. `bases_closed`, `method_kind`, `reexport`).
+    detail: []const u8,
     exportable: bool,
 
     pub fn eql(a: Aspect, b: Aspect) bool {
         return a.exportable == b.exportable and
             std.mem.eql(u8, a.module_name, b.module_name) and
             std.mem.eql(u8, a.symbol_name, b.symbol_name) and
-            std.mem.eql(u8, a.role, b.role);
+            std.mem.eql(u8, a.role, b.role) and
+            std.mem.eql(u8, a.detail, b.detail);
     }
 };
 
@@ -144,12 +184,11 @@ pub fn aspectsOf(
     const record = graph.unit(unit) orelse return;
     if (!record.isLive() or record.language != .python) return;
     const mod = (try moduleNameForPath(gpa, record.path)) orelse return;
-    // Note: callers free `out` strings or use an arena; here we store owned
-    // strings in `out` — see `freeAspects`.
     try out.append(gpa, .{
         .module_name = mod.name,
         .symbol_name = "",
         .role = if (mod.is_package) "package" else "module",
+        .detail = "",
         .exportable = true,
     });
 
@@ -161,17 +200,31 @@ pub fn aspectsOf(
         const entity = graph.entity(id) orelse continue;
         if (!entity.isLive() or entity.kind != .definition) continue;
         if (entity.identity.language != .python) continue;
-        if (entity.identity.container_path.len != 0) continue;
         if (!isPythonFact(graph, id)) continue;
         const sym_name = entity.identity.name orelse continue;
-        const exp_val = entity.extension.get(exportable_key) orelse "false";
-        const is_exp = std.mem.eql(u8, exp_val, "true");
-        try out.append(gpa, .{
-            .module_name = try gpa.dupe(u8, mod.name),
-            .symbol_name = try gpa.dupe(u8, sym_name),
-            .role = entity.identity.role,
-            .exportable = is_exp,
-        });
+
+        if (entity.identity.container_path.len == 0) {
+            const exp_val = entity.extension.get(exportable_key) orelse "false";
+            const is_exp = std.mem.eql(u8, exp_val, "true");
+            const detail = entity.extension.get(python_hierarchy.bases_closed_key) orelse "";
+            try out.append(gpa, .{
+                .module_name = try gpa.dupe(u8, mod.name),
+                .symbol_name = try gpa.dupe(u8, sym_name),
+                .role = entity.identity.role,
+                .detail = try gpa.dupe(u8, detail),
+                .exportable = is_exp,
+            });
+        } else if (entity.identity.container_path.len == 1 and std.mem.eql(u8, entity.identity.role, "method")) {
+            const mkind = entity.extension.get(python_hierarchy.method_kind_key) orelse "instance";
+            const qualified = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ entity.identity.container_path[0], sym_name });
+            try out.append(gpa, .{
+                .module_name = try gpa.dupe(u8, mod.name),
+                .symbol_name = qualified,
+                .role = "method",
+                .detail = try gpa.dupe(u8, mkind),
+                .exportable = true,
+            });
+        }
     }
 }
 
@@ -179,6 +232,7 @@ pub fn freeAspects(gpa: Allocator, list: *std.ArrayList(Aspect)) void {
     for (list.items) |a| {
         gpa.free(a.module_name);
         if (a.symbol_name.len > 0) gpa.free(a.symbol_name);
+        if (a.detail.len > 0) gpa.free(a.detail);
     }
     list.clearRetainingCapacity();
 }
@@ -194,13 +248,11 @@ pub fn anyModuleNameOf(
     return mod.name;
 }
 
-/// Analyzer projection for Python modules.
 pub const Modules = struct {
     gpa: Allocator,
-    /// `module_name` -> list of `SourceUnitId`s that have mapped to it.
     providers: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
-    /// `module_name` -> list of `SourceUnitId`s that have queried it.
     readers: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
+    surfaces: std.AutoHashMapUnmanaged(model.SourceUnitId, ModuleSurface) = .empty,
 
     pub fn init(gpa: Allocator) Modules {
         return .{ .gpa = gpa };
@@ -220,6 +272,12 @@ pub const Modules = struct {
             entry.value_ptr.deinit(self.gpa);
         }
         self.readers.deinit(self.gpa);
+
+        var sit = self.surfaces.valueIterator();
+        while (sit.next()) |surf| {
+            surf.deinit(self.gpa);
+        }
+        self.surfaces.deinit(self.gpa);
     }
 
     fn addUnit(
@@ -248,6 +306,18 @@ pub const Modules = struct {
         try self.addUnit(&self.providers, mod.name, unit);
     }
 
+    pub fn noteSurface(
+        self: *Modules,
+        unit: model.SourceUnitId,
+        surface: ModuleSurface,
+    ) Allocator.Error!void {
+        const gop = try self.surfaces.getOrPut(self.gpa, unit);
+        if (gop.found_existing) {
+            gop.value_ptr.deinit(self.gpa);
+        }
+        gop.value_ptr.* = surface;
+    }
+
     pub fn noteReader(self: *Modules, reader: model.SourceUnitId, module_name: []const u8) Allocator.Error!void {
         try self.addUnit(&self.readers, module_name, reader);
     }
@@ -271,6 +341,96 @@ pub const Modules = struct {
         }
     }
 
+    const SingleProvider = struct {
+        unit: model.SourceUnitId,
+        is_package: bool,
+    };
+
+    fn lookupUniqueProvider(
+        self: *const Modules,
+        graph: *Graph,
+        mod_name: []const u8,
+        allocator: Allocator,
+    ) Allocator.Error!union(enum) { missing, ambiguous: u32, unique: SingleProvider } {
+        var visible_count: u32 = 0;
+        var chosen: SingleProvider = undefined;
+        if (self.providers.get(mod_name)) |unit_list| {
+            for (unit_list.items) |u| {
+                const record = graph.unit(u) orelse continue;
+                if (!record.isLive() or record.language != .python) continue;
+                const actual = (try moduleNameForPath(allocator, record.path)) orelse continue;
+                if (!std.mem.eql(u8, actual.name, mod_name)) continue;
+                visible_count += 1;
+                chosen = .{ .unit = u, .is_package = actual.is_package };
+            }
+        }
+        if (visible_count == 0) return .missing;
+        if (visible_count > 1) return .{ .ambiguous = visible_count };
+        return .{ .unique = chosen };
+    }
+
+    fn resolveExportedSymbol(
+        self: *const Modules,
+        graph: *Graph,
+        mod_name: []const u8,
+        sym_name: []const u8,
+        visited: *std.ArrayList([]const u8),
+        allocator: Allocator,
+    ) Allocator.Error!?ExportedSymbol {
+        if (visited.items.len >= 16) return null;
+        for (visited.items) |v| {
+            if (std.mem.eql(u8, v, mod_name)) return null;
+        }
+        try visited.append(allocator, mod_name);
+        defer _ = visited.pop();
+
+        const prov = switch (try self.lookupUniqueProvider(graph, mod_name, allocator)) {
+            .unique => |u| u,
+            else => return null,
+        };
+        const surf = self.surfaces.getPtr(prov.unit);
+        if (surf) |s| {
+            if (!s.allowsName(sym_name)) return null;
+        }
+
+        // Direct definition in `prov.unit`.
+        var defs: std.ArrayList(model.EntityId) = .empty;
+        try graph.definitionsInUnit(prov.unit, &defs, allocator);
+        for (defs.items) |id| {
+            const entity = graph.entity(id) orelse continue;
+            if (!entity.isLive() or entity.kind != .definition) continue;
+            if (entity.identity.language != .python) continue;
+            if (entity.identity.container_path.len != 0) continue;
+            if (!isPythonFact(graph, id)) continue;
+            const ename = entity.identity.name orelse continue;
+            if (!std.mem.eql(u8, ename, sym_name)) continue;
+            const exp_val = entity.extension.get(exportable_key) orelse "false";
+            if (!std.mem.eql(u8, exp_val, "true")) continue;
+            return .{
+                .name = ename,
+                .entity = id,
+                .provider_unit = prov.unit,
+                .role = entity.identity.role,
+            };
+        }
+
+        // Explicit re-export in `prov.unit` (e.g. `__init__.py`).
+        if (surf) |s| {
+            for (s.reexports) |r| {
+                if (!std.mem.eql(u8, r.local_name, sym_name)) continue;
+                if (try self.resolveExportedSymbol(graph, r.target_module, r.target_name, visited, allocator)) |resolved| {
+                    return .{
+                        .name = try allocator.dupe(u8, r.local_name),
+                        .entity = resolved.entity,
+                        .provider_unit = resolved.provider_unit,
+                        .role = resolved.role,
+                    };
+                }
+            }
+        }
+        return null;
+    }
+
     pub fn contextFor(
         self: *const Modules,
         graph: *Graph,
@@ -279,51 +439,80 @@ pub const Modules = struct {
     ) Allocator.Error!Context {
         if (requested_modules.len == 0) return .{};
         var entries: std.ArrayList(ContextEntry) = .empty;
+        var seed_classes: std.ArrayList(model.EntityId) = .empty;
+
         for (requested_modules) |mod_name| {
-            var visible_count: u32 = 0;
-            var chosen_unit: model.SourceUnitId = undefined;
-            var chosen_is_package = false;
+            const res: ModuleResolution = switch (try self.lookupUniqueProvider(graph, mod_name, allocator)) {
+                .missing => .missing,
+                .ambiguous => |n| .{ .ambiguous = n },
+                .unique => |prov| blk: {
+                    const surf = self.surfaces.getPtr(prov.unit);
+                    const all_dynamic = if (surf) |s| s.all_filter == .dynamic else false;
 
-            if (self.providers.get(mod_name)) |unit_list| {
-                for (unit_list.items) |u| {
-                    const record = graph.unit(u) orelse continue;
-                    if (!record.isLive() or record.language != .python) continue;
-                    const actual = (try moduleNameForPath(allocator, record.path)) orelse continue;
-                    if (!std.mem.eql(u8, actual.name, mod_name)) continue;
-                    visible_count += 1;
-                    chosen_unit = u;
-                    chosen_is_package = actual.is_package;
-                }
-            }
+                    var exports: std.ArrayList(ExportedSymbol) = .empty;
+                    if (!all_dynamic) {
+                        var defs: std.ArrayList(model.EntityId) = .empty;
+                        try graph.definitionsInUnit(prov.unit, &defs, allocator);
+                        for (defs.items) |id| {
+                            const entity = graph.entity(id) orelse continue;
+                            if (!entity.isLive() or entity.kind != .definition) continue;
+                            if (entity.identity.language != .python) continue;
+                            if (entity.identity.container_path.len != 0) continue;
+                            if (!isPythonFact(graph, id)) continue;
+                            const sym_name = entity.identity.name orelse continue;
+                            const exp_val = entity.extension.get(exportable_key) orelse "false";
+                            if (!std.mem.eql(u8, exp_val, "true")) continue;
+                            if (surf) |s| {
+                                if (!s.allowsName(sym_name)) continue;
+                            }
+                            try exports.append(allocator, .{
+                                .name = sym_name,
+                                .entity = id,
+                                .provider_unit = prov.unit,
+                                .role = entity.identity.role,
+                            });
+                            if (std.mem.eql(u8, entity.identity.role, "class")) {
+                                try seed_classes.append(allocator, id);
+                            }
+                        }
 
-            const res: ModuleResolution = if (visible_count == 0)
-                .missing
-            else if (visible_count > 1)
-                .{ .ambiguous = visible_count }
-            else blk: {
-                var exports: std.ArrayList(ExportedSymbol) = .empty;
-                var defs: std.ArrayList(model.EntityId) = .empty;
-                try graph.definitionsInUnit(chosen_unit, &defs, allocator);
-                for (defs.items) |id| {
-                    const entity = graph.entity(id) orelse continue;
-                    if (!entity.isLive() or entity.kind != .definition) continue;
-                    if (entity.identity.language != .python) continue;
-                    if (entity.identity.container_path.len != 0) continue;
-                    if (!isPythonFact(graph, id)) continue;
-                    const sym_name = entity.identity.name orelse continue;
-                    const exp_val = entity.extension.get(exportable_key) orelse "false";
-                    if (!std.mem.eql(u8, exp_val, "true")) continue;
-                    try exports.append(allocator, .{
-                        .name = sym_name,
-                        .entity = id,
-                        .role = entity.identity.role,
-                    });
-                }
-                break :blk .{ .unique = .{
-                    .unit = chosen_unit,
-                    .is_package = chosen_is_package,
-                    .exports = try exports.toOwnedSlice(allocator),
-                } };
+                        // Follow explicit re-exports (e.g. from `__init__.py`).
+                        if (surf) |s| {
+                            var visited: std.ArrayList([]const u8) = .empty;
+                            try visited.append(allocator, mod_name);
+                            for (s.reexports) |r| {
+                                if (!s.allowsName(r.local_name)) continue;
+                                // Skip if already exported directly.
+                                var dup = false;
+                                for (exports.items) |ex| {
+                                    if (std.mem.eql(u8, ex.name, r.local_name)) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (dup) continue;
+                                if (try self.resolveExportedSymbol(graph, r.target_module, r.target_name, &visited, allocator)) |resolved| {
+                                    try exports.append(allocator, .{
+                                        .name = try allocator.dupe(u8, r.local_name),
+                                        .entity = resolved.entity,
+                                        .provider_unit = resolved.provider_unit,
+                                        .role = resolved.role,
+                                    });
+                                    if (std.mem.eql(u8, resolved.role, "class")) {
+                                        try seed_classes.append(allocator, resolved.entity);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    break :blk .{ .unique = .{
+                        .unit = prov.unit,
+                        .is_package = prov.is_package,
+                        .all_dynamic = all_dynamic,
+                        .exports = try exports.toOwnedSlice(allocator),
+                    } };
+                },
             };
 
             try entries.append(allocator, .{
@@ -331,6 +520,11 @@ pub const Modules = struct {
                 .resolution = res,
             });
         }
-        return .{ .entries = try entries.toOwnedSlice(allocator) };
+
+        const ext_classes = try python_hierarchy.loadExternalClasses(graph, seed_classes.items, allocator);
+        return .{
+            .entries = try entries.toOwnedSlice(allocator),
+            .external_classes = ext_classes,
+        };
     }
 };
