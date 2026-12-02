@@ -238,7 +238,7 @@ Plan 020 is completed. Stages 1–3 were committed as `0d8b2a6`,
 
 ## Post-closure corpus check, 2026-12-01
 
-**P1, confirmed and open.** On `4adfa19`, a computed call inside a covered
+**P1, confirmed and fixed below.** On `4adfa19`, a computed call inside a covered
 function fails graph validation and can prevent a fresh index from starting.
 A temporary root containing only this `Main.kt` reproduces it:
 
@@ -275,3 +275,23 @@ filtered corpus, without estimating overall Kotlin recall or precision.
 
 `zig build test --summary all` on `4adfa19` passed 22/22 steps and 408/410
 tests with two skips. The corpus check leaves the Plan 020 stages historical.
+
+### Computed call fix, 2026-12-01
+
+The Kotlin frontend now records the written callee expression as evidence
+for computed calls, with the full call text as a fallback when the parser
+exposes no named callee node. The unresolved designator remains empty.
+The vertical-slice regression scans and publishes a source unit containing
+`callbacks[0]()` and `factory()()`, then checks both unresolved relationships,
+their empty names and qualifiers, and their source evidence.
+
+- The same one-file MCP root exited 1 with `MissingEvidenceText` before the
+  change and exited 0 after `zig build`.
+- `zig build test --summary all` passed 22/22 steps and 409/411 tests with
+  two skips, including the publication regression.
+- The full unfiltered 111-file `kotlinx.coroutines` tree published through
+  `semidx-mcp`. The working copy was in sync with 109 current files and
+  two pending parser failures (`Channel.kt` and `Semaphore.kt`). Paged MCP
+  queries returned 916 definitions and 1,868 unresolved calls, including
+  86 computed calls. The unresolved total matched the health report.
+  The corpus had zero recorded call facts under the current resolution rule.

@@ -6236,6 +6236,34 @@ test "Kotlin Gradle-shaped indexing records same-type facts and never creates cr
     try testing.expectEqual(@as(usize, 2), broken.countRelationships(stale_calls));
 }
 
+test "Kotlin computed callees publish unresolved calls with source evidence" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("Main.kt",
+        \\fun run(callbacks: List<() -> Unit>, factory: () -> (() -> Unit)) {
+        \\    callbacks[0]()
+        \\    factory()()
+        \\}
+        \\
+    );
+
+    _ = try tree.rescan();
+    var snapshot = try tree.index.publish();
+    defer snapshot.deinit();
+    const run = snapshot.findDefinition("Main.kt", "run").?;
+    var calls = snapshot.relationships(.{
+        .source = run.id,
+        .kind = .calls,
+        .designator = "",
+    });
+    for ([_][]const u8{ "callbacks[0]", "factory()" }) |expected| {
+        const claim = calls.next() orelse return error.MissingComputedCall;
+        try testing.expectEqual(model.ResolutionCategory.unresolved, claim.resolution.category());
+        try expectDesignator(claim, .{ .name = "" }, expected);
+    }
+    try testing.expect(calls.next() == null);
+}
+
 test "elixir Mix visibility keeps main/test, .exs, and umbrella boundaries honest" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();

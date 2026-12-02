@@ -160,9 +160,9 @@ documents that own history, rationale, and evidence.
 - Kotlin covers top-level classes, interfaces, objects and non-extension
   functions plus direct non-extension methods; exact calls require ADR 017's
   same-unit, zero-parameter member rule ([matrix](docs/spec/capability_matrix.md#kotlin)
-  has the grammar and compiler-plugin boundaries). A computed call such as
-  `callbacks[0]()` can block index startup with `MissingEvidenceText`
-  ([Plan 020 finding](docs/reports/020_minimal_kotlin_frontend_progress.md#post-closure-corpus-check-2026-12-01)).
+  has the grammar and compiler-plugin boundaries). Computed calls retain
+  source evidence and publish as unresolved with an empty designator
+  ([Plan 020 verification](docs/reports/020_minimal_kotlin_frontend_progress.md#computed-call-fix-2026-12-01)).
 - Swift covers top-level types, protocols, and functions plus direct methods; a
   call is a fact only inside a closed `private`/`fileprivate` class or struct
   under ADR 018's six conditions ([matrix](docs/spec/capability_matrix.md#swift)).

@@ -524,19 +524,20 @@ fn collectLocalBindings(gpa: Allocator, declaration: ts.Node, source: []const u8
 const Callee = struct {
     shape: enum { bare, self, labeled_self, navigation, computed },
     name: []const u8 = "",
-    written: []const u8 = "",
+    written: []const u8,
 
     fn of(call: ts.Node, source: []const u8) Callee {
-        const callee = firstNamed(call) orelse return .{ .shape = .computed };
+        const callee = firstNamed(call) orelse return .{ .shape = .computed, .written = call.text(source) };
         if (kind(callee, "identifier")) return .{ .shape = .bare, .name = identifierText(callee, source), .written = callee.text(source) };
-        if (!kind(callee, "navigation_expression")) return .{ .shape = .computed };
+        const computed: Callee = .{ .shape = .computed, .written = callee.text(source) };
+        if (!kind(callee, "navigation_expression")) return computed;
         var parts = callee.namedChildren();
-        const receiver = firstNamed(callee) orelse return .{ .shape = .computed };
+        const receiver = firstNamed(callee) orelse return computed;
         var last = receiver;
         while (parts.next()) |part| {
             if (!isComment(part)) last = part;
         }
-        if (!kind(last, "identifier")) return .{ .shape = .computed };
+        if (!kind(last, "identifier")) return computed;
         const name = identifierText(last, source);
         if (kind(receiver, "this_expression") and child(callee, ".") != null) {
             return .{ .shape = if (child(receiver, "this") != null) .self else .labeled_self, .name = name, .written = last.text(source) };
