@@ -27,6 +27,12 @@ contract, fixture, or progress log that owns the behavior.
 3. Cover only applicable positive, boundary, malformed, stale, unavailable,
    fallback, must-merge, must-not-merge, and regression cases. State why a risk
    category is not applicable instead of silently skipping it.
+   For a fix to frontend resolution, use the same resolution rule to select
+   the neighboring counterexample and positive control in the
+   [review quality rubric](../../../docs/agent-policy/testing.md#review-quality-rubric).
+   Cite the language specification or official documentation for expectations
+   that depend on language semantics. Record a minimal runtime example and
+   the version when execution decides the expected result.
 4. Avoid tests that only prove mechanical delegation. Focus on custom semantics,
    identity stability, contract shape, diagnostics, fallback, and failure risk.
 5. Run focused checks first, then required lanes. Retain exact command evidence

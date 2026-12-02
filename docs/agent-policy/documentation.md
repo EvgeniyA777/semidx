@@ -346,6 +346,11 @@ repo-local skill instead of growing this policy section.
 - Record evidence and the disposition of each finding. Use `open`, `accepted`,
   `rejected`, `deferred`, or `fixed` as applicable. When fixing a finding,
   record the fix summary, changed files or commit hash, and verification results.
+- For reviews of behavior changes, record the reviewed scope and revision, the
+  acceptance decision, and the per-criterion assessment from the
+  [review quality rubric](testing.md#review-quality-rubric). Include a test
+  name or evidence reference for each score and note any verification gap.
+  Use the same format in a standalone review report.
 - Do not leave progress logs as stale checklists. Label backfilled entries as
   historical notes instead of pretending they were updated live.
 

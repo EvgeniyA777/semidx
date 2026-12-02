@@ -47,6 +47,12 @@ focused repro.
    paths, startup, cleanup, and error reporting.
 8. Check whether tests prove behavior at the lowest sufficient level and whether
    higher-level checks add distinct evidence.
+9. For behavior changes, apply the
+   [review quality rubric](../../../docs/agent-policy/testing.md#review-quality-rubric)
+   before deciding whether to accept the implementation or mark a finding
+   fixed. Use the
+   [progress log policy](../../../docs/agent-policy/documentation.md#progress-logs)
+   to record the assessment and its evidence.
 
 For changes to hooks, MCP launchers, or agent permissions, trace the changed
 entry from its trigger to the executable and arguments. Check which directory

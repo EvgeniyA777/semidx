@@ -199,3 +199,21 @@ probes now avoid the false facts. Seven findings remain open in related cases.
   compared their graph output against `7e13e95`.
 - A separate `zig build test` with the temporary allocation-failure probe
   failed on the isolated copy and reported two double frees in `python.analyze`.
+
+### Historical quality assessment
+
+This example applies the [review quality rubric](../agent-policy/testing.md#review-quality-rubric)
+to the `TYPE_CHECKING` runtime import change at `7a7115c`. It uses the
+recorded round 2 evidence and covers only that change. Acceptance is
+`blocked` because the inactive `elif` emits a false call fact.
+
+| Assessment | Criterion | Score | Evidence |
+| --- | --- | --- | --- |
+| Implementation | Semantic correctness | 0 | [Round 2 finding 5](#open-findings) records a call fact for an import that CPython does not execute. |
+| Implementation | Supported coverage | 0 | The round 2 log has no positive check that a supported runtime import still resolves through the changed branch handling. |
+| Implementation | Incremental equivalence | N/A | The assessed change concerns branch classification in one analysis. |
+| Implementation | Failure handling | N/A | The assessed change concerns import semantics, with no failure-handling behavior in scope. |
+| Fix | Root cause | 1 | The [original finding](#implementation-review-2026-12-02) identifies the omitted runtime binding. The fix collects the original binding, with incomplete classification of alternative branches. |
+| Fix | Before and after | 2 | The original `else` probe produced a false fact at `7e13e95` and became unresolved at `7a7115c`. See the [first-round retest](#first-round-retest). |
+| Fix | Neighboring counterexample | 0 | The inactive `elif False` probe failed as described in [round 2 finding 5](#open-findings). |
+| Fix | Positive control | 0 | The round 2 log records no positive control for the changed rule. |
