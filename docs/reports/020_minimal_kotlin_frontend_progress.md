@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "completed"
 status: "completed"
 agent_action: "historical_reference_only"
-updated: "2026-12-01"
+updated: "2026-12-02"
 ---
 
 # 020: Minimal Kotlin Frontend Progress
@@ -295,3 +295,87 @@ their empty names and qualifiers, and their source evidence.
   queries returned 916 definitions and 1,868 unresolved calls, including
   86 computed calls. The unresolved total matched the health report.
   The corpus had zero recorded call facts under the current resolution rule.
+
+## Post-closure implementation review, 2026-12-02
+
+Reviewed the Kotlin frontend at `892ff78` from an exported copy of that
+revision, with kotlinc-jvm 2.4.21 and the pinned grammar. The probe sources
+are not committed. No code changed, and all five findings are open. The
+Plan 020 stages stay historical. Both P1 findings publish false facts, which
+constitution §3 forbids.
+
+- **P1, confirmed, open: a smart cast on `this` yields a false fact.** File A
+  declares `open class T { private fun m() = "T"; fun bare() = if (this is Sub)
+  m() else "n/a" }`, and file B declares `class Sub : T() { fun m() = "Sub" }`.
+  `Sub().bare()` printed `Sub`, and so did the `this.m()` form. The frontend
+  records both calls as facts targeting `T.m`, and `semidx_references` reports
+  them as current facts.
+  - With `open fun m(): Any` in `T` and `override fun m(): String` in `Sub`,
+    `m().length` compiled inside the cast, and the bytecode calls `Sub.m`. A
+    `sealed class` using `when (this) { is Add -> m().length }` also compiled.
+  - Searching for a written `this is` is not enough. An extension in file B
+    with the contract `returns(true) implies (this@isSub is Sub)` made
+    `if (isSub()) m()` print `Sub`.
+  - In a final class, `this is I` is a compile error. `this as I` (also in an
+    `object`) and a contract still select `I.m`, but that code cannot run
+    successfully: the cast throws, and the contract branch was not taken.
+  - Smallest fix: admit facts only in final classes and objects, and leave calls
+    in `open`, `abstract`, `sealed`, and `interface` types unresolved. Decide
+    whether to exclude the remaining final-type shapes too. Either choice needs
+    an [ADR 017](../adr/017_add_minimal_kotlin_frontend.md) revision, because
+    the record and the frontend tests list `interface` as a positive shape.
+- **P1, confirmed, open: `m() { }` yields a false fact.** The grammar parses
+  `m() { }` as an outer `call_expression` holding the `annotated_lambda` around
+  an inner `call_expression` for `m()`. `resolveCall` checks only the inner node
+  for a lambda, so it admits the call, against ADR 017 condition 5. With
+  `fun Any.m(b: () -> Unit)` in another file, `m() { }` and `this.m() { }`
+  printed `ext|ext`, while the frontend recorded two facts targeting `T.m`. The
+  existing negative test covers only `this.m {}`, without parentheses.
+- **P2, confirmed, open: one call with arguments and a trailing lambda is
+  recorded twice.** The same parse shape makes `m(1) { 2 }` one unresolved call
+  to `m` and one computed call with an empty name.
+  - In the 111-file `kotlinx-coroutines-core/common/src` tree used above, 141 of
+    3,213 `call_expression` nodes have this split shape, and no node holds both
+    the arguments and the lambda. These counts include bodies the frontend does
+    not walk.
+  - The 86 computed calls reported above may therefore include such duplicates.
+    Their share was not measured.
+  - Smallest fix for this finding and the previous one: treat a
+    `call_expression` that has an `annotated_lambda`, no `value_arguments`, and
+    a `call_expression` callee as one call with a trailing lambda. Add tests for
+    `m() { }`, `this.m() { }`, and `m(1) { }`.
+- **P2, confirmed, open: a type body on one line fails the whole unit.**
+  `class A { fun m() = 0 }`, `class A { val x = 0 }`, and
+  `interface A { fun m() }` each report `analysis_failed`. kotlinc compiled
+  one-line class and interface bodies with a function in the probes. The failure
+  is visible, but neither the
+  [capability matrix](../spec/capability_matrix.md#kotlin) nor
+  [follow-up 024](../followups/024_kotlin_package_and_receiver_coverage.md)
+  names this limit. A `when` guard (`is String if x.length > 1 ->`) also fails
+  to parse; it was not compiled. Document the limit and evaluate a grammar
+  update.
+- **P3, confirmed, open: the `annotated_expression` diagnostic is misleading.**
+  The grammar can split an annotation such as `@Suppress("x")` from the
+  top-level declaration after it. The diagnostic then reads as if the
+  declaration was skipped. It appears for 30 of the 111 corpus files. In the
+  spans inspected, only `annotation class` declarations, which are outside the
+  slice, were swallowed.
+
+Rejected after checks: a nested `typealias m` beside `fun m()` does not compile;
+`suspend` and annotated parameter types keep distinct signatures; analysis time
+grew about linearly up to 20,000 methods in one class (3.0 s, Debug build) and
+40,000 arguments in one call (0.09 s).
+
+The corpus recorded no call facts, so it contains no instance of either P1
+finding. [ADR 023](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md)
+keeps ADR 017 facts on their existing path, and its top-level call rule also
+rejects trailing lambdas. Resolve both P1 findings before
+[Plan 026](../plans/026_kotlin_cross_file_symbols_within_explicit_jvm_roots.md)
+starts.
+
+`zig build test --summary all` on `892ff78` passed 22/22 steps and 410/412 tests
+with two skips. `zig build test-mcp` and `zig build preview-gate` were not run
+separately.
+
+Next: fix the trailing-lambda parse shape in `src/frontends/kotlin.zig`, then
+revise ADR 017 for the smart cast.
