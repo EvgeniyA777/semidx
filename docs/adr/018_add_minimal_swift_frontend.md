@@ -4,7 +4,7 @@ doc_type: "adr"
 lifecycle: "accepted"
 status: "accepted"
 agent_action: "reference_for_context"
-updated: "2026-11-29"
+updated: "2026-12-02"
 ---
 
 # 018: Add A Minimal Swift Frontend
@@ -170,7 +170,13 @@ method `m` **only when all of the following hold**:
    (`inheritance_specifier` absent), carries no attributes (`@` attached macros,
    `@dynamicMemberLookup`, `@dynamicCallable`, `@resultBuilder`), and its body
    contains no freestanding macro expansion (`#name(...)`), which could add
-   members. The unit contains no `extension` naming `T` and no `#if`
+   members. No member of `T`, conditional members included, carries an
+   attribute other than `@available`, `@discardableResult`, `@inlinable`, or
+   `@usableFromInline`, which compile as built-in attributes even beside a
+   macro of the same name (Probe Q). Any other attribute may name an attached
+   `peer` macro, which may add members of any name to `T` (Probe R). This
+   clause was added on 2026-12-02; it narrows facts only. The unit contains
+   no `extension` naming `T` and no `#if`
    conditional compilation directive. If the unit declares any `typealias`, at
    top level or nested, the unit contains no `extension` at all. An
    `extension B` of a `typealias B = T` extends `T` itself (Probe H), and
@@ -413,6 +419,23 @@ Checked on 2026-11-28 against:
    - The review also noted that condition 5 checked attributes on `m` but not
      on the caller. An `@attached(body)` macro on the caller can replace its
      body. Condition 5 now covers the caller. No body-macro probe was run.
+
+5. Post-closure review, 2026-12-02, same compiler. The probes were run for
+   [ADR 022](022_swift_member_calls_within_swiftpm_targets.md), which records
+   them in full:
+   - **Probe Q:** a declared
+     `@attached(peer, names: arbitrary) macro <name>()` sat beside a member
+     `@<name> func f()`. The member compiled with no expansion error for
+     `available`, `discardableResult`, `inlinable`, and `usableFromInline`,
+     so the built-in attribute won. For `MainActor` and `Custom`, compiling
+     failed with `external macro implementation type ... could not be found`,
+     so the macro was bound.
+   - **Probe R:** the same macro on a file-scope function failed with
+     `'peer' macros are not allowed to introduce arbitrary names at global
+     scope`. On a struct member it raised only the missing-plugin error. So a
+     macro on another member of a closed type may add an overload of `m`,
+     which condition 5's attribute checks on `m` and the caller did not cover.
+     Condition 2 now covers every member.
 
 ### Planned checks
 

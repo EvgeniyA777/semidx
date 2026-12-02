@@ -167,7 +167,8 @@ documents that own history, rationale, and evidence.
   ([Plan 020 verification](docs/reports/020_minimal_kotlin_frontend_progress.md#computed-call-fix-2026-12-01)).
 - Swift covers top-level types, protocols, and functions plus direct methods; a
   call is a fact only inside a closed `private`/`fileprivate` class or struct
-  under ADR 018's six conditions ([matrix](docs/spec/capability_matrix.md#swift)).
+  with no possible macro attribute on any member, under ADR 018's six
+  conditions ([matrix](docs/spec/capability_matrix.md#swift)).
 - `Index.applyScan` registers every added unit before analyzing any, and
   `Upkeep` reanalyzes a unit that read a provider analyzed later in the same
   batch; scan renames and `Index.renameUnit` seed dependency propagation. So a

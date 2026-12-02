@@ -112,6 +112,39 @@ fn hasAttribute(node: ts.Node) bool {
     return child(modifiers, "attribute") != null;
 }
 
+/// Attributes that compile as the compiler's own attribute even when a macro of
+/// the same name is declared (ADR 018 Probe Q). Any other attribute may name an
+/// attached macro, and one on a member may add members of any name (Probe R).
+const builtin_attributes = [_][]const u8{ "available", "discardableResult", "inlinable", "usableFromInline" };
+
+/// Whether `node` carries an attribute that may name an attached macro.
+fn hasMacroCandidateAttribute(node: ts.Node, source: []const u8) bool {
+    const holders = [_]?ts.Node{ child(node, "modifiers"), node };
+    for (holders) |holder| {
+        const attributes = holder orelse continue;
+        var i: u32 = 0;
+        next: while (attributes.childAt(i)) |item| : (i += 1) {
+            if (!kind(item, "attribute")) continue;
+            const name = child(item, "user_type") orelse return true;
+            for (builtin_attributes) |builtin| {
+                if (eql(u8, name.text(source), builtin)) continue :next;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether any member of a type body, conditional members included, carries
+/// an attribute that may name an attached macro.
+fn membersCarryMacroCandidate(body: ts.Node, source: []const u8) bool {
+    var members = body.namedChildren();
+    while (members.next()) |member| {
+        if (hasMacroCandidateAttribute(member, source)) return true;
+    }
+    return false;
+}
+
 fn appendChildren(stack: *std.ArrayList(ts.Node), gpa: Allocator, node: ts.Node) Allocator.Error!void {
     var i = node.childCount();
     while (i > 0) {
@@ -282,6 +315,8 @@ const TypeFacts = struct {
     supertypes: bool,
     attributed: bool,
     body_macro: bool,
+    /// A member carries an attribute outside `builtin_attributes`.
+    member_macro: bool,
     members: std.StringHashMapUnmanaged(Member) = .empty,
 };
 
@@ -481,6 +516,7 @@ fn analyzeScope(analysis: *Analysis, scope: ts.Node, container: ?Container) !voi
                 .supertypes = child(item.node, "inheritance_specifier") != null,
                 .attributed = hasAttribute(item.node),
                 .body_macro = if (body) |members| child(members, "macro_invocation") != null else false,
+                .member_macro = if (body) |members| membersCarryMacroCandidate(members, source) else false,
             });
             const slot = analysis.types.items.len - 1;
             // A generic parameter of the type is visible in its methods.
@@ -852,6 +888,7 @@ fn decideCall(
     if (owner.supertypes) return .{ .unresolved = "the enclosing type declares inheritance or protocol conformances, which can supply members" };
     if (owner.attributed) return .{ .unresolved = "the enclosing type carries an attribute, which may be a macro that adds members" };
     if (owner.body_macro) return .{ .unresolved = "the enclosing type's body contains a freestanding macro expansion, which may add members" };
+    if (owner.member_macro) return .{ .unresolved = "a member of the enclosing type carries an attribute that may be an attached macro, which may add members of any name" };
     const unit = analysis.unit;
     if (unit.conditional) return .{ .unresolved = "the unit contains `#if` conditional compilation, which this slice does not evaluate" };
     if (unit.extended.contains(owner.name)) return .{ .unresolved = "the unit contains an `extension` naming the enclosing type" };
@@ -1168,7 +1205,12 @@ test "Swift calls stay unresolved outside a closed private class or struct" {
         .{ .source = "private struct T { func m<A: P>(_ a: A) {}\n func m<A: Q>(_ a: A) {}\n func run() { m() } }\n", .reason = "not a covered method" },
         .{ .source = "private struct T { var m: () -> Int = { 1 }\n func run() { m() } }\n", .reason = "not a covered method" },
         .{ .source = "private struct T { var m = 0\n func m() {}\n func run() { m() } }\n", .reason = "more than one member of this name" },
-        .{ .source = "private struct T { @W var x = 0\n func _x() {}\n func run() { _x() } }\n", .reason = "more than one member of this name" },
+        .{ .source = "private struct T { @W var x = 0\n func _x() {}\n func run() { _x() } }\n", .reason = "may be an attached macro" },
+        .{ .source = "private struct T { func m() {}\n @Custom func other() {}\n func run() { m() } }\n", .reason = "may be an attached macro" },
+        .{ .source = "private struct T { func m() {}\n @MainActor var y = 0\n func run() { m() } }\n", .reason = "may be an attached macro" },
+        .{ .source = "private class T { func m() {}\n @Lib.Peer init() {}\n func run() { m() } }\n", .reason = "may be an attached macro" },
+        .{ .source = "private struct T { func m() {}\n @Custom struct N {}\n func run() { m() } }\n", .reason = "may be an attached macro" },
+        .{ .source = "private struct T { func m() {}\n @objc @discardableResult func other() -> Int { 1 }\n func run() { m() } }\n", .reason = "may be an attached macro" },
         .{ .source = "private struct T { struct m {}\n func run() { m() } }\n", .reason = "not a covered method" },
         .{ .source = "private struct T { func run() { m() } }\n", .reason = "declares no member of this name" },
         .{ .source = "private struct T<m> { func m() {}\n func run() { m() } }\n", .reason = "more than one member of this name" },
@@ -1202,6 +1244,21 @@ test "Swift calls stay unresolved outside a closed private class or struct" {
     var top = try testBatch("private func helper() {}\nfunc top() { helper() }\n");
     defer top.deinit();
     try expectUnresolved(top, "top", "helper", "helper", "top-level function");
+}
+
+test "Swift built-in attributes on other members keep a closed type's facts" {
+    var batch = try testBatch(
+        \\private struct T {
+        \\    func m() {}
+        \\    @discardableResult func other() -> Int { 1 }
+        \\    @available(*, deprecated) var y = 0
+        \\    @inlinable @usableFromInline func third() {}
+        \\    func run() { m() }
+        \\}
+        \\
+    );
+    defer batch.deinit();
+    try expectFact(batch, "run", "m", "m");
 }
 
 test "Swift bare calls a local binding shadows stay unresolved" {

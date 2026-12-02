@@ -137,6 +137,11 @@ macro on another member of a closed `private` struct can add an overload of
 This applies to the single-unit path too, so some ADR 018 facts become
 unresolved. That direction is permitted.
 
+The operator had this amendment applied on 2026-12-02, ahead of this record's
+acceptance. ADR 018 condition 2 carries it with Probes Q and R. Under this
+record it only gains the `swift.member_scope` label that the target-scope rule
+reads.
+
 ### 4. Calls resolved within a target scope
 
 A call inside a covered method is a `CALLS` fact for the target-scope rule

@@ -42,7 +42,8 @@ Progress log: created at Stage 1 as
 ## Scope
 
 - `src/frontends/swift.zig`, producer version `plan-025+ts-abi{N}`:
-  - amended condition 2 and the built-in attribute allowlist;
+  - the `swift.member_scope` label over the already-shipped amended
+    condition 2 (D1);
   - `extension`, `typealias`, and `package` definitions;
   - the `swift.extended`, `swift.aliased`, `swift.members`,
     `swift.member_scope`, `swift.file_scope`, and `swift.target_layout`
@@ -103,9 +104,10 @@ Also out of scope:
 
 ## Plan-Level Decisions
 
-- **D1. Order.** Stage 1 ships amended condition 2 first. It narrows existing
-  facts, it closes a false-fact risk in shipped behavior, and it is
-  independent of target scope.
+- **D1. Amended condition 2 is already shipped.** It went in on 2026-12-02 at
+  the operator's request, ahead of this plan: `member_macro` in
+  `src/frontends/swift.zig`, with ADR 018 condition 2 revised. Stage 1 only
+  exposes it as the `swift.member_scope` label and keeps its tests passing.
 - **D2. Surface before rule.** Stage 1 records the module surface and Stage 2
   reads it. The target-scope rule never parses another unit. A
   surface-recording test failing in Stage 2 is a Stage 1 defect.
@@ -131,7 +133,7 @@ Also out of scope:
 
 | Guarantee | Failure risk | Level | Positive proof | Negative or bypass case |
 | --- | --- | --- | --- | --- |
-| Amended condition 2 | A peer macro on another member adds an overload | Frontend | Allowlisted attributes keep a private-type fact | `@Custom` or `@MainActor` on another member, a property, or a nested type makes the call unresolved |
+| Amended condition 2 | A peer macro on another member adds an overload | Frontend (shipped 2026-12-02; keep passing) | Allowlisted attributes keep a private-type fact | `@Custom` or `@MainActor` on another member, a property, or a nested type makes the call unresolved |
 | Manifest layout | A custom layout read as conventional | Frontend | Minimal manifest, and manifest with `.package(path:)`, read `conventional` | `path:`, `sources:`, `exclude:`, `#if`, two bindings, a non-literal name, and a parse error read `custom` or record no entity |
 | Target scope | Wrong grouping of units into a module | Projection | `Sources/X`, `Sources/X/sub`, and `Tests/X` | Nearest manifest custom while an outer one is conventional; `src/X`; a file directly in `Sources/`; no manifest |
 | Surface entities | Lost extension members, or unstable identity | Frontend and index | Merged same-header blocks; methods under an extension; typealias; body edit and block reorder preserve identity | A header edit records identity loss; a collision inside merged blocks is withheld and listed in `swift.members` |
@@ -166,8 +168,7 @@ can change a type's members, and close the attribute-macro gap.
 
 Outputs:
 - `swift.zig`:
-  - the allowlist;
-  - `swift.member_scope` and amended condition 2 on the single-unit path;
+  - `swift.member_scope`, read from the shipped `member_macro` flag;
   - `extension` entities with merged same-header blocks, and their methods;
   - `typealias` entities;
   - the `package` entity and `swift.target_layout`;
