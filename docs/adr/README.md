@@ -42,3 +42,4 @@ The status column repeats each record's frontmatter `status`;
 | [020](020_elixir_exunit_open_imports_captures_and_protocols.md) | accepted | Allow Elixir ExUnit Test Entities, Closed Open-Imports, Captures, Structs, Guards, And Protocols |
 | [021](021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md) | accepted | Allow Elixir `@behaviour` References, `import Kernel, except:`, And Multi-Target `defimpl` |
 | [022](022_swift_member_calls_within_swiftpm_targets.md) | proposed | Resolve Swift Member Calls Within One SwiftPM Target |
+| [023](023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md) | proposed | Resolve Kotlin Cross-File Symbols Within Explicit JVM Roots |
