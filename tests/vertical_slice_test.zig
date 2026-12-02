@@ -6002,7 +6002,9 @@ test "a python tree is indexed per unit, edited incrementally, and never resolve
     const first = try tree.rescan();
     try testing.expectEqual(@as(usize, 3), first.added);
     const baseline = tree.invocations();
-    try testing.expectEqual(@as(usize, 3), baseline);
+    // `app/main.py` imports `app.util`, so `Upkeep` reanalyzes it once
+    // `app/util.py` publishes its exports (Level 2, ADR 024).
+    try testing.expect(baseline == 3 or baseline == 4);
 
     var before = try tree.index.publish();
     defer before.deinit();
@@ -6012,21 +6014,17 @@ test "a python tree is indexed per unit, edited incrementally, and never resolve
     const other = before.findDefinition("app/other.py", "Other").?;
     try testing.expectEqual(@as(usize, 1), before.countRelationships(.{ .kind = .calls, .source = run.id, .target = local.id, .resolution = .fact }));
 
-    // `shared` is defined in another indexed unit, and the import names it,
-    // but this slice resolves no import: the call stays unresolved rather than
-    // matched by name ([ADR 003](../docs/adr/003_reject_name_match_assertions.md)).
-    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = shared.id }));
-    var calls = before.relationships(.{ .kind = .calls, .source = run.id, .designator = "shared" });
-    const call = calls.next().?;
-    try testing.expect(!call.resolution.isFact());
+    // `shared` is imported from `app.util` and resolves across units under Level 2 (ADR 024).
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{ .kind = .calls, .source = run.id, .target = shared.id, .resolution = .fact }));
     try testing.expectEqual(@as(usize, 0), before.countApproximateAssertions());
 
-    // One edited unit is one frontend invocation, and everything keeps its id.
+    // Editing `app/util.py` reanalyzes `app/util.py` and its dependent `app/main.py`
+    // (not `app/other.py`), and everything keeps its entity id.
     try tree.write("app/util.py", "def shared():\n    return 1 + 1\n");
     const second = try tree.rescan();
     try testing.expectEqual(@as(usize, 1), second.changed);
     try testing.expectEqual(@as(usize, 2), second.unchanged);
-    try testing.expectEqual(baseline + 1, tree.invocations());
+    try testing.expectEqual(baseline + 2, tree.invocations());
 
     var after = try tree.index.publish();
     defer after.deinit();

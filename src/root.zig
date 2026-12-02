@@ -480,6 +480,11 @@ const Upkeep = struct {
     elixir_shape_after: std.ArrayList(frontends.elixir_modules.Aspect),
     /// Elixir `Module.callable` aspects whose answer may have changed, and when.
     changed_elixir_shapes: std.ArrayList(ChangedElixirAspect),
+    /// The Python module export shapes the same unit exposed, before and after.
+    python_shape_before: std.ArrayList(frontends.python_modules.Aspect),
+    python_shape_after: std.ArrayList(frontends.python_modules.Aspect),
+    /// Dotted Python module names whose export surface changed, and when.
+    changed_python_modules: std.StringHashMapUnmanaged(u64),
     /// Units owed reanalysis because a unit they read is changing.
     dependents: []const model.SourceUnitId,
     exhausted: bool,
@@ -508,6 +513,9 @@ const Upkeep = struct {
             .elixir_shape_before = .empty,
             .elixir_shape_after = .empty,
             .changed_elixir_shapes = .empty,
+            .python_shape_before = .empty,
+            .python_shape_after = .empty,
+            .changed_python_modules = .empty,
             .dependents = dependents,
             .exhausted = exhausted,
         };
@@ -524,6 +532,13 @@ const Upkeep = struct {
         self.elixir_shape_before.deinit(self.gpa);
         self.elixir_shape_after.deinit(self.gpa);
         self.changed_elixir_shapes.deinit(self.gpa);
+        frontends.python_modules.freeAspects(self.gpa, &self.python_shape_before);
+        self.python_shape_before.deinit(self.gpa);
+        frontends.python_modules.freeAspects(self.gpa, &self.python_shape_after);
+        self.python_shape_after.deinit(self.gpa);
+        var py_it = self.changed_python_modules.keyIterator();
+        while (py_it.next()) |key| self.gpa.free(key.*);
+        self.changed_python_modules.deinit(self.gpa);
         self.gpa.free(self.dependents);
         self.* = undefined;
     }
@@ -537,6 +552,8 @@ const Upkeep = struct {
         try frontends.java_hierarchy.annotateChains(&self.index.graph, self.shape_before.items, self.gpa);
         self.elixir_shape_before.clearRetainingCapacity();
         try frontends.elixir_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.elixir_shape_before);
+        frontends.python_modules.freeAspects(self.gpa, &self.python_shape_before);
+        try frontends.python_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.python_shape_before);
     }
 
     /// The captured unit left the index and exports nothing now.
@@ -545,6 +562,7 @@ const Upkeep = struct {
         self.after.clearRetainingCapacity();
         self.shape_after.clearRetainingCapacity();
         self.elixir_shape_after.clearRetainingCapacity();
+        frontends.python_modules.freeAspects(self.gpa, &self.python_shape_after);
         try self.markChanges();
     }
 
@@ -559,6 +577,8 @@ const Upkeep = struct {
         try frontends.java_hierarchy.annotateChains(&self.index.graph, self.shape_after.items, self.gpa);
         self.elixir_shape_after.clearRetainingCapacity();
         try frontends.elixir_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.elixir_shape_after);
+        frontends.python_modules.freeAspects(self.gpa, &self.python_shape_after);
+        try frontends.python_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.python_shape_after);
         try self.markChanges();
     }
 
@@ -603,6 +623,37 @@ const Upkeep = struct {
             for (elixir_names.items) |module_name| {
                 try self.noteChangedElixirAspect(module_name, "");
             }
+
+            if (try frontends.python_modules.anyModuleNameOf(&self.index.graph, unit, self.gpa)) |py_mod| {
+                defer self.gpa.free(py_mod);
+                try self.noteChangedPythonModule(py_mod);
+            }
+        }
+    }
+
+    fn noteChangedPythonModule(self: *Upkeep, module_name: []const u8) !void {
+        const gop = try self.changed_python_modules.getOrPut(self.gpa, module_name);
+        if (!gop.found_existing) {
+            errdefer _ = self.changed_python_modules.remove(module_name);
+            gop.key_ptr.* = try self.gpa.dupe(u8, module_name);
+        }
+        gop.value_ptr.* = self.step;
+    }
+
+    fn markPythonShapeMissing(
+        self: *Upkeep,
+        from: []const frontends.python_modules.Aspect,
+        against: []const frontends.python_modules.Aspect,
+    ) !void {
+        for (from) |a| {
+            var found = false;
+            for (against) |b| {
+                if (frontends.python_modules.Aspect.eql(a, b)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) try self.noteChangedPythonModule(a.module_name);
         }
     }
 
@@ -615,6 +666,8 @@ const Upkeep = struct {
         try self.markShapeMissing(self.shape_after.items, self.shape_before.items);
         try self.markElixirShapeMissing(self.elixir_shape_before.items, self.elixir_shape_after.items);
         try self.markElixirShapeMissing(self.elixir_shape_after.items, self.elixir_shape_before.items);
+        try self.markPythonShapeMissing(self.python_shape_before.items, self.python_shape_after.items);
+        try self.markPythonShapeMissing(self.python_shape_after.items, self.python_shape_before.items);
     }
 
     /// Every aspect present on one side and not answered identically on the
@@ -764,6 +817,20 @@ const Upkeep = struct {
             }
         }
 
+        var py_readers: std.ArrayList(model.SourceUnitId) = .empty;
+        defer py_readers.deinit(self.gpa);
+        {
+            var py_it = self.changed_python_modules.iterator();
+            while (py_it.next()) |entry| {
+                py_readers.clearRetainingCapacity();
+                try self.index.analyzer.python_modules.readersOf(entry.key_ptr.*, self.gpa, &py_readers);
+                for (py_readers.items) |unit| {
+                    if ((self.analyzed_at.get(unit) orelse 0) >= entry.value_ptr.*) continue;
+                    try appendOwed(self.gpa, &owed, graph, unit);
+                }
+            }
+        }
+
         // Reanalysis used to settle a batch in one round, because the only
         // thing it could change was a claim, and a claim reaches its readers
         // through declarations made before the batch. A supertype chain broke
@@ -821,6 +888,18 @@ const Upkeep = struct {
                 for (readers) |unit| {
                     if ((self.analyzed_at.get(unit) orelse 0) >= changed.step) continue;
                     try appendOwed(self.gpa, &owed, graph, unit);
+                }
+            }
+            {
+                var py_it = self.changed_python_modules.iterator();
+                while (py_it.next()) |entry| {
+                    if (entry.value_ptr.* <= round_start) continue;
+                    py_readers.clearRetainingCapacity();
+                    try self.index.analyzer.python_modules.readersOf(entry.key_ptr.*, self.gpa, &py_readers);
+                    for (py_readers.items) |unit| {
+                        if ((self.analyzed_at.get(unit) orelse 0) >= entry.value_ptr.*) continue;
+                        try appendOwed(self.gpa, &owed, graph, unit);
+                    }
                 }
             }
         }

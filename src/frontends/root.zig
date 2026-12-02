@@ -18,6 +18,7 @@ pub const java_hierarchy = @import("java_hierarchy.zig");
 pub const clojure = @import("clojure.zig");
 pub const zig = @import("zig.zig");
 pub const python = @import("python.zig");
+pub const python_modules = @import("python_modules.zig");
 pub const elixir = @import("elixir.zig");
 pub const elixir_modules = @import("elixir_modules.zig");
 pub const kotlin = @import("kotlin.zig");
@@ -74,6 +75,9 @@ pub const Analyzer = struct {
     /// Superset hints of Elixir module declarers and `(module, callable)`
     /// readers, re-read from the graph on every cross-unit lookup.
     elixir_modules: elixir_modules.Modules,
+    /// Superset hints of Python module providers and readers, re-read from the
+    /// graph on every cross-unit lookup.
+    python_modules: python_modules.Modules,
 
     pub const default_budget: ts.Budget = .{ .max_bytes = 8 << 20 };
 
@@ -86,6 +90,7 @@ pub const Analyzer = struct {
             .java_packages = java_packages.Packages.init(gpa),
             .java_members = java_members.Members.init(gpa),
             .elixir_modules = elixir_modules.Modules.init(gpa),
+            .python_modules = python_modules.Modules.init(gpa),
         };
     }
 
@@ -97,6 +102,7 @@ pub const Analyzer = struct {
         self.java_packages.deinit();
         self.java_members.deinit();
         self.elixir_modules.deinit();
+        self.python_modules.deinit();
         self.* = undefined;
     }
 
@@ -168,7 +174,15 @@ pub const Analyzer = struct {
                     zig.Context.empty;
                 try zig.analyze(builder, input, tree, context);
             },
-            .python => try python.analyze(builder, input, tree),
+            .python => {
+                var scratch = std.heap.ArenaAllocator.init(self.gpa);
+                defer scratch.deinit();
+                const context = if (graph) |repository|
+                    try self.pythonContext(repository, input.unit, tree.root(), scratch.allocator())
+                else
+                    python.Context{};
+                try python.analyze(builder, input, tree, context);
+            },
             .elixir => {
                 var scratch = std.heap.ArenaAllocator.init(self.gpa);
                 defer scratch.deinit();
@@ -311,6 +325,21 @@ pub const Analyzer = struct {
         return context;
     }
 
+    fn pythonContext(
+        self: *Analyzer,
+        graph: *core.Graph,
+        unit: contract.SourceUnit,
+        root: ts.Node,
+        allocator: Allocator,
+    ) !python.Context {
+        if (root.hasError()) return .{};
+        const mods = try python.referencedModules(allocator, root, unit.bytes, unit.path);
+        for (mods) |mod_name| {
+            try self.python_modules.noteReader(unit.id, mod_name);
+        }
+        return self.python_modules.contextFor(graph, mods, allocator);
+    }
+
     fn elixirContext(
         self: *Analyzer,
         graph: *core.Graph,
@@ -344,6 +373,7 @@ pub const Analyzer = struct {
         switch (input.unit.language) {
             .java => try self.java_packages.note(graph, unit),
             .elixir => try self.elixir_modules.note(graph, unit),
+            .python => try self.python_modules.note(graph, unit),
             else => {},
         }
         return outcome;
@@ -1605,12 +1635,8 @@ test "python module-level functions, classes, and their direct methods become de
     try testing.expectEqual(@as(usize, 0), snapshot.countApproximateAssertions());
     try testing.expectEqual(@as(usize, 0), snapshot.countDiagnostics(.confirmed_absence));
 
-    // Imports, the assignment, the two `if` blocks, the class attribute, and the
-    // nested class are each reported by kind; docstrings are not.
-    try testing.expect(hasDiagnostic(&snapshot, "1 module-level `import_statement`"));
-    try testing.expect(hasDiagnostic(&snapshot, "1 module-level `import_from_statement`"));
-    try testing.expect(hasDiagnostic(&snapshot, "1 module-level `expression_statement`"));
-    try testing.expect(hasDiagnostic(&snapshot, "2 module-level `if_statement`"));
+    // The class attribute and nested class are reported by kind; imports and
+    // module-level statements are now walked under Level 2 (ADR 024).
     try testing.expect(hasDiagnostic(&snapshot, "1 `expression_statement` in the body of a top-level class"));
     try testing.expect(hasDiagnostic(&snapshot, "1 `class_definition` in the body of a top-level class"));
 }
@@ -1629,7 +1655,7 @@ test "a python unit that parses with no covered definition reports confirmed abs
     try testing.expectEqual(@as(usize, 0), snapshot.countEntities(.{ .kind = .definition }));
     try testing.expectEqual(@as(usize, 0), snapshot.countAssertions(.{ .resolution = .fact, .producer = "frontend.python" }));
     try testing.expectEqual(@as(usize, 1), snapshot.countDiagnostics(.confirmed_absence));
-    try testing.expectEqual(@as(usize, 2), snapshot.countDiagnostics(.unsupported_construct));
+    try testing.expectEqual(@as(usize, 0), snapshot.countDiagnostics(.unsupported_construct));
 }
 
 test "a python unit that does not parse fails analysis and leaves its previous claims stale" {
@@ -1844,7 +1870,7 @@ test "a bare python call resolves only when scoping leaves one covered definitio
     try expectPythonCallUnresolved(&snapshot, "main", "twice_imported", "more than once");
     try expectPythonCallUnresolved(&snapshot, "main", "rebound_global", "more than once");
     try expectPythonCallUnresolved(&snapshot, "main", "walrus_target", "more than once");
-    try expectPythonCallUnresolved(&snapshot, "main", "imported", "not a covered definition");
+    try expectPythonCallUnresolved(&snapshot, "main", "imported", "not indexed in scope");
     try expectPythonCallUnresolved(&snapshot, "main", "print", "may be a builtin");
     try expectPythonCallUnresolved(&snapshot, "main", "make", "may be a builtin");
     try expectPythonCallUnresolved(&snapshot, "main", "nested_target", "may be a builtin");
@@ -1935,6 +1961,149 @@ test "a python unit with import star resolves no bare call" {
     defer snapshot.deinit();
     try expectPythonCallUnresolved(&snapshot, "main", "helper", "import *");
     try testing.expectEqual(@as(usize, 0), snapshot.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+}
+
+fn indexPythonAt(analyzer: *Analyzer, graph: *core.Graph, path: []const u8, source: []const u8) !core.reconcile.Outcome {
+    const unit = try graph.addSourceUnit(path, .python, source);
+    return analyzer.indexUnit(graph, unit);
+}
+
+test "python Level 2 resolves cross-unit imports, relative imports, and reports ambiguous providers with count" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    _ = try indexPythonAt(&analyzer, &graph, "src/pkg/__init__.py", "def init_fn():\n    pass\n");
+    _ = try indexPythonAt(&analyzer, &graph, "src/pkg/math_ops.py", "def add(a, b):\n    return a + b\nclass Base:\n    pass\n");
+    // Ambiguous provider: both `dup.py` and `dup/__init__.py` map to `dup`.
+    _ = try indexPythonAt(&analyzer, &graph, "dup.py", "def clash():\n    pass\n");
+    _ = try indexPythonAt(&analyzer, &graph, "dup/__init__.py", "def clash():\n    pass\n");
+
+    _ = try indexPythonAt(&analyzer, &graph, "src/pkg/app.py",
+        \\import pkg.math_ops as m
+        \\from .math_ops import add as rel_add, Base
+        \\from . import init_fn
+        \\from dup import clash
+        \\from ...outside import nope
+        \\
+        \\class Sub(Base):
+        \\    pass
+        \\
+        \\def run():
+        \\    m.add(1, 2)
+        \\    rel_add(3, 4)
+        \\    init_fn()
+        \\    clash()
+        \\    nope()
+        \\
+        \\if __name__ == "__main__":
+        \\    run()
+        \\
+    );
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    const run = pythonDefinition(&snapshot, "run", "function").?;
+    const add = pythonDefinition(&snapshot, "add", "function").?;
+    const init_fn = pythonDefinition(&snapshot, "init_fn", "function").?;
+    const base = pythonDefinition(&snapshot, "Base", "class").?;
+    const sub = pythonDefinition(&snapshot, "Sub", "class").?;
+
+    // `m.add` and `rel_add` both resolve to `pkg.math_ops.add`.
+    try testing.expectEqual(@as(usize, 2), countPythonCallFacts(&snapshot, run, add));
+    // Relative `from . import init_fn` resolves to `pkg.__init__.init_fn`.
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, run, init_fn));
+    // Ambiguous provider reports count in explanation.
+    try expectPythonCallUnresolved(&snapshot, "run", "clash", "2 indexed Python modules establish `dup`");
+    // Relative import escaping above root reports explicit reason.
+    try expectPythonCallUnresolved(&snapshot, "run", "nope", "escapes above the import root");
+    // Base-class `REFERENCES` resolves `Sub -> Base`.
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .references,
+        .source = sub.id,
+        .target = base.id,
+        .resolution = .fact,
+    }));
+    // Module-level `if __name__ == "__main__": run()` attributes `CALLS` to `file`.
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .calls,
+        .target = run.id,
+        .resolution = .fact,
+    }));
+}
+
+test "python Level 2 resolves closed-class self/cls/ClassName calls and leaves open classes unresolved" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    _ = try indexPythonAt(&analyzer, &graph, "closed.py",
+        \\class Box:
+        \\    def helper(self):
+        \\        pass
+        \\    @staticmethod
+        \\    def util():
+        \\        pass
+        \\    @classmethod
+        \\    def make(cls):
+        \\        cls.util()
+        \\    def work(self):
+        \\        self.helper()
+        \\        self.util()
+        \\        Box.make()
+        \\    def rebound(self):
+        \\        self = None
+        \\        self.helper()
+        \\
+        \\class Base:
+        \\    def helper(self):
+        \\        pass
+        \\
+        \\class Child(Base):
+        \\    def work(self):
+        \\        self.helper()
+        \\
+    );
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    const box_work = snapshot.findDefinition("closed.py", "work").?;
+    // Find `Box.helper`, `Box.util`, `Box.make`.
+    var box_helper: ?model.Entity = null;
+    var box_util: ?model.Entity = null;
+    var box_make: ?model.Entity = null;
+    var box_rebound: ?model.Entity = null;
+    var child_work: ?model.Entity = null;
+    for (snapshot.entities) |e| {
+        if (e.kind != .definition) continue;
+        const ename = e.identity.name orelse continue;
+        if (e.identity.container_path.len == 1 and std.mem.eql(u8, e.identity.container_path[0], "Box")) {
+            if (std.mem.eql(u8, ename, "helper")) box_helper = e;
+            if (std.mem.eql(u8, ename, "util")) box_util = e;
+            if (std.mem.eql(u8, ename, "make")) box_make = e;
+            if (std.mem.eql(u8, ename, "rebound")) box_rebound = e;
+        }
+        if (e.identity.container_path.len == 1 and std.mem.eql(u8, e.identity.container_path[0], "Child")) {
+            if (std.mem.eql(u8, ename, "work")) child_work = e;
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, box_work, box_helper.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, box_work, box_util.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, box_work, box_make.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, box_make.?, box_util.?));
+
+    // Rebound `self` stays unresolved.
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, box_rebound.?, box_helper.?));
+    // Open class with base class stays unresolved with MRO explanation.
+    var child_calls = snapshot.relationships(.{ .kind = .calls, .source = child_work.?.id, .designator = "helper" });
+    const child_call = child_calls.next().?;
+    try testing.expect(!child_call.resolution.isFact());
+    try testing.expect(std.mem.indexOf(u8, child_call.resolution.unresolved.explanation, "MRO") != null);
 }
 
 fn indexElixir(analyzer: *Analyzer, graph: *core.Graph, path: []const u8, source: []const u8) !core.reconcile.Outcome {

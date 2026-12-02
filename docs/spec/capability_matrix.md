@@ -101,21 +101,22 @@ claim.
 
 ## Python
 
-Producer `frontend.python`. The minimal slice of
-[ADR 015](../adr/015_add_minimal_python_frontend.md), not a Python support
-claim.
+Producer `frontend.python`. Scoped by
+[ADR 015](../adr/015_add_minimal_python_frontend.md) and
+[ADR 024](../adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md),
+not a full Python support claim.
 
 | Aspect | Current behavior |
 | --- | --- |
-| Definitions (facts) | `def` and `async def` statements directly in the module (role `function`), `class` statements directly in the module (role `class`), and `def`/`async def` statements directly in such a class's body (role `method`, `container_path` naming the class); decorated or not. Labels `python.construct` (`function`/`class`), `python.async = true`, `python.decorated = true`. |
-| Relationships (facts) | `file DEFINES function|class`, `class DEFINES method`. In the body of every covered function and method, a bare call `name(...)` is a `CALLS` fact only when: no binding anywhere in the enclosing definition (parameters, assignment targets, `for`/comprehension targets, `with`/`except ... as`, `:=`, `import`, `del`, `global`, `nonlocal`, `match` patterns, `type`, nested `def`/`class`/`lambda`) has that name; the unit has no `from ... import *`; the module binds the name exactly once — counting every binding at module level, including inside module-level `if`/`try`/`for`/`with`/`match` blocks, and every `global` declaration and `:=` of it anywhere in the unit; and that binding is an undecorated covered `def` or `class`. A class's own names are never consulted, as Python does not make them visible inside its methods. Calls in nested `def` and `lambda` bodies belong to the enclosing covered definition. No `REFERENCES` are emitted. |
-| Unresolved | Bare calls whose name is a parameter or local binding, is bound more than once at module level, is bound only by an import or other non-definition statement, names a decorated definition, is bound by nothing in the unit (builtins such as `print`), or sits in a unit with `import *`; every attribute call (`self.m()`, `os.path.join()`, `obj.a.b()`), recorded with its last name and no qualifier; every computed callee (`make()()`, `table[k]()`), recorded with an empty name. Each keeps its own reason. |
-| Unsupported | Every module-level statement other than a covered definition (imports, assignments, expression statements, `if __name__ == "__main__":` and every other block, definitions nested inside blocks), every class body statement other than a method (attributes, nested classes), and classes nested inside covered bodies, each reported per kind per unit. Docstrings, `pass`, and comments are skipped without a diagnostic. |
+| Onboarding stage | **Level 2** (`ADR 015`, `ADR 024` / `Plan 027`). Cross-unit imports (`import`, `from ... import`, relative imports) via `python_modules`, closed-class `self.m()`/`cls.m()`/`ClassName.m()` (with unshadowed `@staticmethod`/`@classmethod`), module-level `CALLS` (`file`), and base-class `REFERENCES`. |
+| Definitions (facts) | `def` and `async def` statements directly in the module (role `function`), `class` statements directly in the module (role `class`), and `def`/`async def` statements directly in such a class's body (role `method`, `container_path` naming the class); decorated or not. Labels `python.construct` (`function`/`class`), `python.async = true`, `python.decorated = true`, `python.exportable = true`. |
+| Relationships (facts) | `file DEFINES function|class`, `class DEFINES method`; base-class `class REFERENCES class` (local or imported); bare, imported (`import`, `from ... import`, relative), module-level (`file`), and closed-class `self.m()`/`cls.m()`/`ClassName.m()` `CALLS` (including unshadowed `@staticmethod`/`@classmethod`). All ADR 015 scoping and fail-closed invariants remain enforced. |
+| Unresolved | Ambiguous module providers (reporting provider count), missing/external modules, relative imports escaping above root, shadowed/rebound names, `import *`, decorated targets outside `@staticmethod`/`@classmethod`, classes with base classes/decorators (MRO deferred to Level 3), and general value-receiver or computed callees — each with an explicit reason. |
+| Unsupported | Class body statements other than direct methods (attributes, nested classes) and classes nested inside covered bodies, reported per kind per unit. |
 | Analysis failed | A unit that does not parse cleanly. |
 | Confirmed absence | A unit that parses and declares no module-level function or class. |
-| Not recorded | Calls in module-level code and class bodies, and in the decorators, default values, and base-class lists of covered definitions, which run at module level; imports and every cross-unit name; inheritance and dispatch. |
-| Identity | No signature in identity: a parameter edit keeps the definition; a rename is identity loss. A method's identity includes its class's name. Two definitions with the same identity (a property getter and setter) correspond in source order. |
-| Known false negatives | Every call to another module (`from x import f; f()` and `x.f()`), every method call through `self` or a value, every call to a decorated function, and everything at module level. **Run-time rebinding boundary:** a fact means the analyzed unit's source binds the name once; another module's `mod.name = ...`, `globals()[...]`, `exec`, or `setattr` on the module can rebind it at run time, and no static reading of one unit observes that. |
+| Identity | No signature in identity: a parameter edit keeps the definition; a rename is identity loss. A method's identity includes its class's name. |
+| Known false negatives | MRO / inherited `self.m()` and `super().m()`, annotated value receivers (`x: Cls; x.m()`), `__init__.py` re-exports, arbitrary decorators, `pyproject.toml`/PEP 420/`.pyi` stubs ([Follow-up 022](../followups/022_python_cross_unit_and_attribute_calls.md)). **Run-time rebinding boundary** from ADR 015 still applies. |
 
 ## Elixir
 

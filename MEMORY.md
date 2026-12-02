@@ -145,9 +145,11 @@ documents that own history, rationale, and evidence.
   names, with a provider dependency. Receivers, values, package imports, nested
   namespaces, and container-member targets stay unresolved
   ([capability matrix](docs/spec/capability_matrix.md#zig)).
-- Python covers module-level `def`/`class` and their direct methods; a bare call
-  is a fact only under ADR 015's four scoping rules, with bindings
-  over-approximated ([capability matrix](docs/spec/capability_matrix.md#python)).
+- Python (Level 2, [ADR 024](docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md)):
+  module-level `def`/`class` + direct methods, cross-unit/relative imports via
+  `python_modules`, closed-class `self`/`cls`/`ClassName` calls (`@staticmethod`/
+  `@classmethod`), module-level `CALLS`, and base-class `REFERENCES`
+  ([capability matrix](docs/spec/capability_matrix.md#python)).
 - Elixir covers `defmodule`, `defprotocol`, single/inline/multi-target `defimpl`,
   `def`/`defp`/`defmacro`/`defmacrop`/`defguard`/`defguardp`, `defdelegate`,
   `defstruct`/`defexception`, and `ExUnit.Case` `test`/`setup`/`setup_all`
@@ -232,8 +234,8 @@ documents that own history, rationale, and evidence.
 - No admitted shared-core `module` or `IMPORTS`.
 - Fixture coverage for Java, Clojure, Zig, Python, Elixir, Kotlin, and Swift is
   scoped in the [preview capability matrix](docs/spec/capability_matrix.md).
-- No Python imports, cross-unit names, attribute or `self` calls, decorator
-  semantics, or module-level call analysis ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
+- No Python MRO/`super()`, annotated value receivers, `__init__.py` re-exports,
+  `pyproject.toml`/PEP 420/`.pyi` stubs ([Follow-up 022](docs/followups/022_python_cross_unit_and_attribute_calls.md)).
 - No Elixir framework/custom `use` (`Phoenix.*`, `Ecto.*`, `Plug.*`, `__using__/1`),
   `import Kernel, only:`, `Record`, `defoverridable`, `@callback` entities,
   runtime `defimpl` dispatch on `Proto.fun(x)`, templates, or cross-umbrella
