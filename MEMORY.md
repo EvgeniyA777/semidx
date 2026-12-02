@@ -159,14 +159,11 @@ documents that own history, rationale, and evidence.
   pinned to Elixir 1.20.5 ([tooling.md](docs/agent-policy/tooling.md#elixir-frontend-addendum);
   [ADR 016](docs/adr/016_add_minimal_elixir_frontend.md)–[ADR 021](docs/adr/021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md);
   [matrix](docs/spec/capability_matrix.md#elixir)).
-- Kotlin covers top-level classes, interfaces, objects and non-extension
-  functions plus direct non-extension methods; exact calls require ADR 017's
-  same-unit, zero-parameter member rule verified against the
-  [pinned Kotlin compiler release](docs/agent-policy/tooling.md#kotlin-frontend-addendum)
-  ([matrix](docs/spec/capability_matrix.md#kotlin)
-  has the grammar and compiler-plugin boundaries). Computed calls retain
-  source evidence and publish as unresolved with an empty designator
-  ([Plan 020 verification](docs/reports/020_minimal_kotlin_frontend_progress.md#computed-call-fix-2026-12-01)).
+- Kotlin covers top-level classes, interfaces, objects, and non-extension
+  functions plus direct non-extension methods; call facts follow ADR 017's same-unit, zero-parameter member rule, checked with the
+  [pinned compiler](docs/agent-policy/tooling.md#kotlin-frontend-addendum) ([matrix](docs/spec/capability_matrix.md#kotlin)).
+  **Open P1 defects:** a smart cast on `this` and `m() { }` can each publish a false
+  call fact; fix both before Plan 026 ([review](docs/reports/020_minimal_kotlin_frontend_progress.md#post-closure-implementation-review-2026-12-02)).
 - Swift covers top-level types, protocols, and functions plus direct methods; a
   call is a fact only inside a closed `private`/`fileprivate` class or struct
   with no possible macro attribute on any member, under ADR 018's six
