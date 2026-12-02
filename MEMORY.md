@@ -159,7 +159,9 @@ documents that own history, rationale, and evidence.
   [matrix](docs/spec/capability_matrix.md#elixir)).
 - Kotlin covers top-level classes, interfaces, objects and non-extension
   functions plus direct non-extension methods; exact calls require ADR 017's
-  same-unit, zero-parameter member rule ([matrix](docs/spec/capability_matrix.md#kotlin)
+  same-unit, zero-parameter member rule verified against the
+  [pinned Kotlin compiler release](docs/agent-policy/tooling.md#kotlin-frontend-addendum)
+  ([matrix](docs/spec/capability_matrix.md#kotlin)
   has the grammar and compiler-plugin boundaries). Computed calls retain
   source evidence and publish as unresolved with an empty designator
   ([Plan 020 verification](docs/reports/020_minimal_kotlin_frontend_progress.md#computed-call-fix-2026-12-01)).

@@ -8,6 +8,9 @@ const model = core.model;
 const contract = core.contract;
 
 pub const grammar: ts.Grammar = .kotlin;
+/// Compiler release used to verify the frontend's resolution rules (ADR 017).
+pub const pinned_kotlin_version = "2.4.21";
+
 pub const capabilities: contract.Capabilities = .{
     .language = .kotlin,
     .producer = .{

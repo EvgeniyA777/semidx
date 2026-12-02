@@ -241,3 +241,19 @@ indexing, and querying stay strictly local and network-free.
   `Kernel.__info__(:macros)`, `Kernel.SpecialForms`, `ExUnit.*`, and the
   allowlisted OTP/`ExUnit.Case` `use` expansions against the actual target
   Elixir release before updating comments or tables.
+
+## Kotlin Frontend Addendum
+
+The [Kotlin frontend](../../src/frontends/kotlin.zig) records the compiler
+release used to verify the resolution rules in
+[ADR 017](../adr/017_add_minimal_kotlin_frontend.md) as `pinned_kotlin_version`.
+Kotlin syntax is parsed with the separate tree-sitter grammar pin in
+[`setup-tree-sitter-grammars.sh`](../../scripts/setup-tree-sitter-grammars.sh).
+
+- Run `./scripts/check-kotlin-release.sh` offline to print the compiler pin
+  and the version of any local `kotlinc` on `PATH`.
+- When planning or modifying Kotlin frontend coverage, run the script with
+  `--latest` or check the [stable releases](https://github.com/JetBrains/kotlin/releases/latest).
+  Keep the network check outside builds, indexing, and git hooks.
+- Rerun the relevant ADR 017 compiler probes against a proposed compiler
+  release before advancing the pin.
