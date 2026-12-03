@@ -1527,3 +1527,94 @@ remain open for the next fix cycle. The plan now names the evidence required
 to publish a fact, paired positive controls, edit checks, and the stop rule
 for the independent acceptance review. Acceptance remains `blocked` pending
 that evidence.
+
+## Fix cycle 9, 2026-12-03
+
+Status: fixed, pending review, commit `d78c36d`.
+
+Each finding was reproduced with CPython 3.12.2 and 3.14.3 beside the graph, in a set of
+81 probes with neighbors and controls. They showed more false facts on `c71182b` with the same causes.
+
+### Findings and rules
+
+| Finding | Cause | Rule now | Disposition |
+| --- | --- | --- | --- |
+| [Round 9](#round-9-findings) 1, NFKC | Identifiers are compared as bytes | A unit with an identifier that NFKC may change has open names, like a unit with `import *` | Fixed by withholding |
+| [Round 9](#round-9-findings) 2, `Optional` | The stdlib shortcuts looked only at module bindings | `KnownNames` answers every stdlib and builtin shortcut from the scope that reads the name | Fixed |
+| [Round 9](#round-9-findings) 3, dotted import | The root was treated as bound whatever the path held | `import a.b` binds `a` only if each module on the path parses and `a.b` is a runtime module or a directory | Fixed |
+| Self-review, P1: indexed module with a stdlib name | `typing.py`, `dataclasses.py`, or `functools.py` in the index was taken for the stdlib | The shortcuts need the name to be absent from the index | Found and fixed |
+| Self-review, P1: `A \| None` with a metaclass `__or__` | The wrapper was removed without asking the class | The class hierarchy must be closed | Found and fixed |
+| Self-review, P1: wrapper around an alias | `X: TypeAlias = Box` and then `X[int]` recorded the reference before the check | The check runs where the reference is recorded, with the wrappers of every alias on the way | Found and fixed |
+| Self-review, P1: package name beside a non-ASCII submodule or a directory of stubs | Neither counted as a member in the cycle 8 rule | Both count, and a non-ASCII path segment that NFKC keeps is a module name | Found and fixed |
+
+[ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md#decision) owns
+the rules. An accepted test expected a fact for `type MyBox = Box` and `MyBox[int]`.
+CPython 3.12 and 3.14 raise `TypeError` there, so the fixture now subscripts the
+`TypeAlias` form instead and uses the `type` statement for the plain alias.
+
+### Invalidation
+
+`import a.b` also reads the member key `a.b/`, which the units that establish the
+member carry. Adding, removing, or moving a module or a directory reaches the readers.
+The edit tests compare eleven such steps with a fresh index, and three steps each for a
+`functools.py` that appears and leaves and for a normalized parameter name.
+
+### Two defects of this cycle, fixed before the commit
+
+The first two builds read freed memory: a context pointer into a by-value parameter,
+and a slice of the binding list taken before the list grew. Indexing the standard
+library crashed. With the second defect put back, every other test still passes and a
+new one, which has enough classes for the list to grow, fails. The first has no test of
+its own, because the context is now stored by value.
+
+### Coverage changes
+
+Every outgoing relationship of every file and definition was compared between
+`e60acd8` and the new source. Unlike in cycle 8, this includes module-level calls.
+
+| Corpus | Relationships before | Facts among them | Lost | New |
+| --- | --- | --- | --- | --- |
+| click | 6,405 | 1,947 | 1 | 0 |
+| rich | 9,854 | 2,700 | 4 | 0 |
+| Installed packages, 740 files | 47,071 | 9,741 | 268 | 0 |
+| CPython 3.14 standard library, 594 files | 57,313 | 8,149 | 105 | 6 |
+
+- **287 of the lost facts are `X | None` annotations** whose class has an open hierarchy.
+  They were not checked one by one. `Optional[X]` and plain `X` are not affected. In the
+  installed packages, 200 of the 268 name a `TypedDict` and 32 a `NamedTuple`. Their
+  stdlib metaclasses could be recognized like `Protocol` and `ABC`, which would return
+  most of these facts. That is coverage work and was not added here.
+- **90 are in the standard library corpus**, where `dataclasses.py`, `functools.py`,
+  `typing.py`, and `abc.py` are ordinary indexed modules. Six base classes now resolve
+  to `abc.py`.
+- **1 is `import collections.abc`**, which CPython serves from `sys.modules`.
+
+No identifier that NFKC changes was found in about 37,000 local Python files, except in
+two of CPython's own tests.
+
+Cold indexing, five runs each, median: 1.99 s before and 2.04 s after on the installed
+packages, 1.86 s and 1.95 s on the standard library.
+
+### Verification
+
+| Check | Result |
+| --- | --- |
+| New tests on the `c71182b` source | All four integration tests fail |
+| `zig fmt --check build.zig src tests` | Passed |
+| `zig build test test-mcp preview-gate --summary all` | Exit 0, 37/37 steps, 448 tests passed, 2 skipped. Zig 0.16.0 |
+| The stable character table against `unicodedata` 15.0.0 and 16.0.0 | 27 ranges, about 83,000 identifier characters, none unstable. NFKC changed none of 300,000 random strings |
+| ReleaseSafe build over the four corpora | Exit 0 |
+| Cycle 8 probes on both builds | Same output, except the wording of one reason |
+| [Plan 030 baseline](030_python_method_call_candidates_progress.md#results) | Both query sets give the same output as before |
+
+### For review
+
+- A changeable identifier anywhere in a unit withholds all of its module names, also
+  names that it cannot spell. ADR 026 gives the reason.
+- `import pkg.sub` with `pkg/__init__.py` at the root and `pkg/sub.py` under `src/`
+  still counts as one package. CPython raises `ModuleNotFoundError`. This comes from the
+  merged roots of [ADR 024](../adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md),
+  reproduces on `e60acd8`, and is open.
+- A submodule that raises while it runs also leaves `a` unbound. Source evidence does
+  not settle that in general, and it is not checked.
+- Source in an encoding other than UTF-8 was not probed.

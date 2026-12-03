@@ -190,7 +190,9 @@ authorize work.
   **Update, 2026-12-03:** that review blocked cycle 7, and
   [fix cycle 8](029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#fix-cycle-8-2026-12-03)
   changed the frontend in `e60acd8`. Both query sets were run again on it and gave the
-  same output.
+  same output, and so they did after
+  [fix cycle 9](029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#fix-cycle-9-2026-12-03)
+  in `d78c36d`.
 
 ### Drift check at closure
 
