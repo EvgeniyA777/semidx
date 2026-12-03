@@ -865,3 +865,92 @@ five completed fix cycles, with acceptance blocked.
   reviewed revision, live sync entered and recovered from the cycle,
   matching fresh indexing. CPython confirmed both import orders in
   finding 3. The namespace package control still resolved its submodule.
+
+## Fix cycle 6, 2026-12-02
+
+Status: fixed, pending review. The operator accepted all recommendations in
+[step 2](#decisions-for-the-reviewer), and the work follows the
+[round 6 decisions](#step-2-review-decisions). The cycle counts once reviewed.
+
+| Finding | Disposition | Commit |
+| --- | --- | --- |
+| [Round 5](#round-5-open-findings) 2, runtime target behind a stub | Fixed by rule A, and by rule B for the `__class__` change | `92e363b`, `7312f96` |
+| Round 5 findings 3–5, star setter, rebound `len`, `_` | Fixed by rule B | `7312f96` |
+| [Round 6](#round-6-findings) 1, descriptor through `super` | Fixed by rule B | `7312f96` |
+| Round 6 finding 2, class changed by its own module | Fixed by rule B | `7312f96` |
+| Round 6 finding 3, revisited module | Kept unresolved, as decision 1 permits. Initialization order is not proved. Both import orders are fixtures | `92e363b` |
+
+### Rule A as implemented
+
+`python_modules` resolves each import twice, through type surfaces and through
+`.py` surfaces, and neither result authorizes the other. The name-and-role
+comparison is gone. A stub's own bases and decorators resolve as types. A call
+into a stub without an indexed `.py` states that reason. ADR 026 decision 1 is
+revised.
+
+**Also fixed.** Testing found a false fact for a class with a class keyword. A
+class with `metaclass=M` counted as open in its own unit and as closed in every
+other one, because the keyword leaves no base claim. `python.bases_closed` now
+records it.
+
+### Rule B as implemented
+
+`src/frontends/python_confinement.zig` classifies each occurrence of a receiver
+parameter, a constructed local, or a class by its syntactic position. A position
+it does not recognize is an escape. It replaces the alias, `setattr`, and
+`__dict__` passes. Differences from the proposal:
+
+- **Stricter.** Any write to a class opens it, since a stored function or
+  descriptor receives instances. A class attribute that is not a literal opens
+  the class through `__set_name__` or `__get__`, except
+  `dataclasses.field(...)` without `default` in a dataclass. So does a method
+  decorator outside the allowlist, except a property accessor. `C.m()` needs the
+  same confinement as `x.m()`.
+- **Added.** A unit that changes or leaks a class it does not name
+  (`type(y).pick = ...`, `o.__class__.pick = ...`, `S.__mro__[1].pick = ...`)
+  opens its classes and its own method calls. The added probes produced false
+  facts without it.
+- **Wider.** `cls(...)`, rebinding the receiver (`self = None`), and a fixed list
+  of dunder calls such as `self.__repr__()` are neutral.
+- **Grammar.** The pinned grammar reads `type(x).a = v` as a PEP 695 alias, so
+  that shape is an explicit escape.
+
+The labels `python.dynamic_instance_attrs` and `python.mutates_class` are
+replaced by `python.receiver_open` and `python.receiver_reads`.
+
+### Coverage changes
+
+- Six assertions in the round 3 and round 4 tests changed. Four `keep()` calls on
+  classes that alias `self` are now unresolved, under decision 4. Two
+  already-unresolved calls have a new reason.
+- On 594 files of the CPython 3.14 standard library (tests, `site-packages`, and
+  `idlelib` excluded), current facts went from 53,636 at `9ff6690` to 53,444. The
+  total stayed at 102,574 assertions. Cold indexing took 132 s before and 141 s
+  after, in one run each of a Debug build. No process failed.
+
+### Verification
+
+- `zig fmt --check build.zig src tests` passed.
+  `zig build test test-mcp preview-gate --summary all` exited 0 with 37/37
+  steps, 435 tests passed and 2 skipped. Zig 0.16.0. Afterwards only the
+  allocation-failure fixture and ADR text changed, and `zig build test` passed
+  22/22 steps with 428 tests passed and 2 skipped.
+- The fixtures of the new table tests ran on CPython 3.12 and 3.14. Every
+  expected target was called. In five withheld cases CPython did call the
+  declared method: a metaclass with no effect, the first pass of a loop, an unused
+  `return self`, and an instance or class given only to `print`. The withheld
+  module revisit calls `leaf.actual` in one import order and raises
+  `ImportError` in the other.
+- The step 1 cycle scenarios, including the edit into and out of the cycle, still
+  answer and match a fresh index where they edit files. An edit that opens or
+  closes a provider class updates its reader.
+- The allocation-failure test now covers the new summaries.
+
+### Residual risk
+
+- Changes made by another unit, `globals()["C"]`, frame and closure-cell
+  introspection, and `builtins` rebinding stay outside the rule. A probe with
+  `globals()['C'].pick = ...` still gives a fact, which ADR 015 names as its
+  boundary.
+- The confinement list is sound only as far as each neutral position is. Review
+  should attack `classify`, `classifyClass`, and `callable_dunders`.
