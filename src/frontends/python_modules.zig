@@ -162,7 +162,9 @@ pub const ModuleSurface = struct {
 
     /// Whether the package initializer binds `name` by importing from the submodule
     /// `path` of that name, which loads it first and leaves the binding in place.
+    /// `__lazy_modules__` (CPython 3.15) may defer that import past the load.
     fn loadsSubmodule(self: *const ModuleSurface, path: []const u8, name: []const u8) bool {
+        if (self.bindsName("__lazy_modules__")) return false;
         for (self.explicit_submodules) |explicit| {
             if (std.mem.eql(u8, explicit, name)) return true;
         }

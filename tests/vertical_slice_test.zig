@@ -6827,6 +6827,12 @@ test "python package names that an indexed submodule also has stay unresolved" {
         .{ .name = "re-export from below the submodule", .call = "sub", .target = "pkg/sub/impl.py:sub", .files = &.{
             .{ "pkg/__init__.py", "from .sub.impl import sub\n" }, .{ "pkg/sub/__init__.py", "" }, .{ "pkg/sub/impl.py", def }, from,
         } },
+        // CPython 3.15 defers the listed import, so `import pkg.sub` rebinds the name
+        // and the call raises. Earlier versions ignore the list and call the function.
+        .{ .name = "re-export from a lazy submodule", .call = "sub", .target = null, .files = &.{
+            .{ "pkg/__init__.py", "__lazy_modules__ = ['pkg.sub']\nfrom .sub import sub\n" },       .{ "pkg/sub.py", def },
+            .{ "reader.py", "import pkg.sub\nfrom pkg import sub\ndef go():\n    return sub()\n" },
+        } },
         .{ .name = "stub submodule", .call = "sub", .target = "pkg/__init__.py:sub", .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub.pyi", "" }, from } },
         .{ .name = "longer submodule name", .call = "sub", .target = "pkg/__init__.py:sub", .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub2.py", "" }, from } },
         .{ .name = "submodule of another package", .call = "sub", .target = "pkg/__init__.py:sub", .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg2/sub.py", "" }, from } },
@@ -7063,6 +7069,31 @@ test "python import of a dotted module binds its root only when the module is th
         .{ .edit = .{ .move = .{ "pkg/sub.pyi", "pkg/sub/__init__.pyi" } }, .target = "pkg/__init__.py" },
         .{ .edit = .{ .move = .{ "pkg/sub/__init__.pyi", "pkg/sub.pyi" } }, .target = null },
     });
+}
+
+test "python 3.15 syntax that the pinned grammar lacks fails analysis and gives no fact" {
+    const def = "def ping():\n    pass\ndef go():\n    return ping()\n";
+    const cases = [_]struct { line: []const u8, parses: bool }{
+        .{ .line = "lazy import p\n", .parses = false },
+        .{ .line = "lazy from p import q\n", .parses = false },
+        .{ .line = "X = {**d for d in [{}]}\n", .parses = false },
+        .{ .line = "X = [*d for d in [[1]]]\n", .parses = true },
+        .{ .line = "__lazy_modules__ = ['p']\nimport p\n", .parses = true },
+        .{ .line = "lazy = 1\n", .parses = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("python case: {s}\n", .{case.line});
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        const source = try std.mem.concat(testing.allocator, u8, &.{ case.line, def });
+        defer testing.allocator.free(source);
+        try tree.write("reader.py", source);
+        _ = try tree.rescan();
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        try testing.expectEqual(@as(usize, if (case.parses) 1 else 0), snap.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+        try testing.expectEqual(case.parses, snap.findDefinition("reader.py", "go") != null);
+    }
 }
 
 test "python stub-only modules keep type references and stub base classes" {

@@ -59,7 +59,8 @@ fail-closed guarantees:
      A name that a `.py` initializer binds while the package has an indexed `.py`
      submodule or a subdirectory of the same name has no single runtime object,
      because importing the submodule rebinds it. It is neither exported nor called
-     as a fact, unless the initializer binds it by importing from that submodule.
+     as a fact, unless the initializer binds it by importing from that submodule and
+     has no `__lazy_modules__`, which lets CPython 3.15 defer that import.
    - **Dotted imports bind their root last** (added 2026-12-03,
      [fix cycle 9](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#fix-cycle-9-2026-12-03)).
      `import a.b` binds `a` only after it has loaded `a.b`, so `a.f()` resolves only
