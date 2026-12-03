@@ -30,7 +30,7 @@ pub const capabilities: contract.Capabilities = .{
     .relationship_kinds = &.{ .defines, .calls, .references },
     .coverage_note = "`def`, `async def`, and `class` statements directly in " ++
         "the module, and direct `def`/`async def` methods in top-level " ++
-        "classes; `.py` and `.pyi` (PEP 484 stub precedence) plus PEP 420 " ++
+        "classes; `.py` (runtime) and `.pyi` (type evidence) plus PEP 420 " ++
         "namespace packages; module-level and `if TYPE_CHECKING:` imports " ++
         "(including relative imports and explicit `__init__.py` re-exports " ++
         "with static `__all__`) via `python_modules`; C3 MRO and `super()` " ++
@@ -190,6 +190,9 @@ const ModuleScope = struct {
     binding_counts: *const std.StringHashMapUnmanaged(u32),
     type_aliases: []const TypeAliasEntry,
     wildcard: bool,
+    /// The analyzed unit is a `.pyi` stub, so its bases and decorators describe
+    /// types and resolve through type evidence.
+    is_stub: bool,
     context: Context,
     classes: []const LocalClass,
     local_nodes: []const python_hierarchy.ClassNode,
@@ -680,6 +683,7 @@ pub fn analyze(
 
     const current_mod = try python_modules.moduleNameForPath(gpa, input.unit.path);
     defer if (current_mod) |m| gpa.free(m.name);
+    const is_stub = std.mem.endsWith(u8, input.unit.path, ".pyi");
 
     var bindings: std.ArrayList(ModuleBinding) = .empty;
     defer bindings.deinit(gpa);
@@ -896,7 +900,9 @@ pub fn analyze(
             areFunctionDecoratorsAllowed(source, statement, bindings.items, &binding_counts, wildcard);
 
         const is_exportable = decs_allowed and !wildcard and (binding_counts.get(name) orelse 0) == 1;
-        const bases_closed_label = statement.is_class and decs_allowed;
+        // A class keyword (`metaclass=`, `__init_subclass__` arguments) leaves no
+        // base claim, so other units learn about it only from this label.
+        const bases_closed_label = statement.is_class and decs_allowed and !hasClassKeyword(statement.definition);
         const is_final = statement.is_class and hasClassDecorator(source, statement, bindings.items, &binding_counts, wildcard, "typing", "final");
         const is_dataclass = statement.is_class and hasClassDecorator(source, statement, bindings.items, &binding_counts, wildcard, "dataclasses", "dataclass");
         const inherits_generic = statement.is_class and hasDirectGenericBase(source, statement.definition, bindings.items, &binding_counts, wildcard);
@@ -1064,6 +1070,7 @@ pub fn analyze(
             .binding_counts = &binding_counts,
             .type_aliases = type_aliases.items,
             .wildcard = wildcard,
+            .is_stub = is_stub,
             .context = context,
             .classes = classes.items,
             .local_nodes = &.{},
@@ -1103,6 +1110,7 @@ pub fn analyze(
         .binding_counts = &binding_counts,
         .type_aliases = type_aliases.items,
         .wildcard = wildcard,
+        .is_stub = is_stub,
         .context = context,
         .classes = classes.items,
         .local_nodes = local_nodes.items,
@@ -1331,6 +1339,16 @@ fn hasClassDecorator(
         if (isAllowlistedStdlibDecorator(source, child, bindings, binding_counts, wildcard, expected_mod, expected_sym)) {
             return true;
         }
+    }
+    return false;
+}
+
+fn hasClassKeyword(class_def: ts.Node) bool {
+    const supers = class_def.childByFieldName("superclasses") orelse return false;
+    var children = supers.namedChildren();
+    while (children.next()) |item| {
+        const kind = item.kind();
+        if (std.mem.eql(u8, kind, "keyword_argument") or std.mem.eql(u8, kind, "dictionary_splat")) return true;
     }
     return false;
 }
@@ -2238,9 +2256,9 @@ fn emitDecoratorReferences(
         if (written.len == 0) continue;
 
         const decision: CallDecision = if (std.mem.eql(u8, ekind, "identifier"))
-            try decideBareName(builder, module, &.{}, written, false, false)
+            try decideBareName(builder, module, &.{}, written, false, module.is_stub)
         else if (std.mem.eql(u8, ekind, "attribute"))
-            try decideAttribute(builder, module, null, &.{}, &.{}, expr, false, false, false)
+            try decideAttribute(builder, module, null, &.{}, &.{}, expr, false, module.is_stub, false)
         else
             continue;
 
@@ -2911,12 +2929,12 @@ fn emitBaseReferences(
 
         var designator: model.Designator = .{ .name = written };
         const decision: CallDecision = if (std.mem.eql(u8, raw_kind, "identifier"))
-            try decideBareName(builder, module, &.{}, written, true, false)
+            try decideBareName(builder, module, &.{}, written, true, module.is_stub)
         else if (std.mem.eql(u8, raw_kind, "attribute")) blk: {
             if (raw_base_expr.childByFieldName("attribute")) |attr| {
                 designator = .{ .name = try builder.dupe(attr.text(module.source)) };
             }
-            break :blk try decideAttribute(builder, module, null, &.{}, &.{}, raw_base_expr, true, false, false);
+            break :blk try decideAttribute(builder, module, null, &.{}, &.{}, raw_base_expr, true, module.is_stub, false);
         } else .{ .unresolved = "expression is not a simple or module-qualified name" };
 
         switch (decision) {
@@ -3126,23 +3144,32 @@ fn resolveExternalSymbol(
         .unique => |u| blk: {
             try module.ensureProviderDependency(builder, u.unit);
             if (u.runtime_unit) |ru| try module.ensureProviderDependency(builder, ru);
-            if (u.all_dynamic) {
+            const mode: python_modules.LookupMode = if (allow_type_only) .type else .runtime;
+            if (mode == .runtime and u.runtime_unit == null) {
+                break :blk .{ .unresolved = try builder.print(
+                    "module `{s}` has only a `.pyi` stub indexed, which gives type evidence but no runtime target",
+                    .{mod_name},
+                ) };
+            }
+            const all_dynamic = switch (mode) {
+                .type => u.type_all_dynamic,
+                .runtime => u.runtime_all_dynamic,
+            };
+            const exports = switch (mode) {
+                .type => u.type_exports,
+                .runtime => u.runtime_exports,
+            };
+            if (all_dynamic) {
                 break :blk .{ .unresolved = try builder.print(
                     "module `{s}` mutates `__all__` dynamically, so its export surface is open",
                     .{mod_name},
                 ) };
             }
-            for (u.exports) |exp| {
+            for (exports) |exp| {
                 if (!std.mem.eql(u8, exp.name, sym_name)) continue;
                 try module.ensureProviderDependency(builder, exp.provider_unit);
                 for (exp.chain_units) |cu| {
                     try module.ensureProviderDependency(builder, cu);
-                }
-                if (!allow_type_only and !exp.runtime_confirmed) {
-                    break :blk .{ .unresolved = try builder.print(
-                        "stub `{s}.{s}` is not confirmed as a matching runtime `{s}` in the companion `.py` module",
-                        .{ mod_name, sym_name, exp.role },
-                    ) };
                 }
                 if (require_class and !std.mem.eql(u8, exp.role, "class")) {
                     break :blk .{ .unresolved = try builder.print(

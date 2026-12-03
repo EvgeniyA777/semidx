@@ -6263,7 +6263,7 @@ test "python sync matches fresh indexing on intermediate re-export edits and sam
             var snap = try tree.index.publish();
             defer snap.deinit();
             const run = snap.findDefinition("consumer.py", "run").?;
-            var stub_ping: ?model.Entity = null;
+            var runtime_ping: ?model.Entity = null;
             for (snap.entities) |e| {
                 if (e.kind == .definition and e.identity.container_path.len == 1 and
                     std.mem.eql(u8, e.identity.container_path[0], "sub") and
@@ -6271,7 +6271,7 @@ test "python sync matches fresh indexing on intermediate re-export edits and sam
                 {
                     if (e.identity.scope == .unit) {
                         if (snap.unit(e.identity.scope.unit)) |u| {
-                            if (std.mem.eql(u8, u.path, "stub_pkg/__init__.pyi")) stub_ping = e;
+                            if (std.mem.eql(u8, u.path, "stub_pkg/__init__.py")) runtime_ping = e;
                         }
                     }
                 }
@@ -6279,7 +6279,7 @@ test "python sync matches fresh indexing on intermediate re-export edits and sam
             try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
                 .kind = .calls,
                 .source = run.id,
-                .target = stub_ping.?.id,
+                .target = runtime_ping.?.id,
                 .resolution = .fact,
             }));
         }
@@ -6306,14 +6306,14 @@ test "python sync matches fresh indexing on intermediate re-export edits and sam
 }
 
 /// The one `ping()` call in `reader.py`'s `go`, which must not be a fact.
-fn expectUnconfirmedPing(tree: *Tree) !void {
+fn expectUnresolvedPing(tree: *Tree) !void {
     var snap = try tree.index.publish();
     defer snap.deinit();
     const go = snap.findDefinition("reader.py", "go").?;
     try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = go.id }));
     var calls = snap.relationships(.{ .kind = .calls, .source = go.id, .designator = "ping" });
     const call = calls.next().?;
-    try testing.expect(std.mem.indexOf(u8, call.resolution.unresolved.explanation, "is not confirmed") != null);
+    try testing.expect(std.mem.indexOf(u8, call.resolution.unresolved.explanation, "does not export") != null);
 }
 
 fn expectPingFact(tree: *Tree, path: []const u8) !void {
@@ -6346,7 +6346,7 @@ test "python paired-stub re-export cycles terminate on cold index and sync, and 
         for (files) |file| try tree.write(file[0], file[1]);
         try tree.write("reader.py", reader);
         _ = try tree.rescan();
-        try expectUnconfirmedPing(&tree);
+        try expectUnresolvedPing(&tree);
     }
 
     // Editing a working re-export into the cycle and back. Paired stubs on both
@@ -6359,15 +6359,145 @@ test "python paired-stub re-export cycles terminate on cold index and sync, and 
     try tree.write("b.py", "def ping():\n    return 1\n");
     try tree.write("reader.py", reader);
     _ = try tree.rescan();
-    try expectPingFact(&tree, "a.pyi");
+    try expectPingFact(&tree, "b.py");
 
     try tree.write("b.py", "from a import ping\n");
     _ = try tree.rescan();
-    try expectUnconfirmedPing(&tree);
+    try expectUnresolvedPing(&tree);
 
     try tree.write("b.py", "def ping():\n    return 2\n");
     _ = try tree.rescan();
-    try expectPingFact(&tree, "a.pyi");
+    try expectPingFact(&tree, "b.py");
+}
+
+const PythonCase = struct {
+    name: []const u8,
+    files: []const [2][]const u8,
+    /// Last name of the one checked call in `reader.py`'s `go`.
+    call: []const u8,
+    /// `path:Container.name` of its target, or null when it must stay unresolved.
+    target: ?[]const u8,
+};
+
+/// Indexes `case.files` and checks which definition `go` calls. CPython 3.12
+/// and 3.14 gave the expected target, or a different one for a null `target`.
+fn expectPythonCase(case: PythonCase) !void {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    for (case.files) |file| try tree.write(file[0], file[1]);
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    errdefer std.debug.print("python case: {s}\n", .{case.name});
+
+    const go = snap.findDefinition("reader.py", "go").?;
+    var facts: usize = 0;
+    var matches: usize = 0;
+    var calls = snap.relationships(.{ .kind = .calls, .source = go.id, .resolution = .fact });
+    while (calls.next()) |call| {
+        const entity = snap.entityById(call.claim.relationship.target.entity).?;
+        if (!std.mem.eql(u8, entity.identity.name.?, case.call)) continue;
+        facts += 1;
+        const path = snap.unit(entity.identity.scope.unit).?.path;
+        var buffer: [128]u8 = undefined;
+        const written = if (entity.identity.container_path.len == 1)
+            try std.fmt.bufPrint(&buffer, "{s}:{s}.{s}", .{ path, entity.identity.container_path[0], case.call })
+        else
+            try std.fmt.bufPrint(&buffer, "{s}:{s}", .{ path, case.call });
+        if (case.target) |target| {
+            if (std.mem.eql(u8, written, target)) matches += 1;
+        }
+    }
+    var unresolved = snap.relationships(.{ .kind = .calls, .source = go.id, .designator = case.call });
+    if (case.target != null) {
+        try testing.expectEqual(@as(usize, 1), facts);
+        try testing.expectEqual(@as(usize, 1), matches);
+        try testing.expect(unresolved.next() == null);
+    } else {
+        try testing.expectEqual(@as(usize, 0), facts);
+        try testing.expect(unresolved.next() != null);
+    }
+}
+
+test "python runtime calls follow .py bindings and never a stub" {
+    const stub = "def ping() -> str: ...\n";
+    const def = "def ping():\n    return 1\n";
+    const from_a = "from a import ping\n\ndef go():\n    return ping()\n";
+    const from_pkg = "from pkg import ping\n\ndef go():\n    return ping()\n";
+    const stub_class = "class C:\n    def pick(self) -> str: ...\n";
+    const make = "from c import C\n\ndef go():\n    x = C()\n    return x.pick()\n";
+    const from_outer = "from outer import ping\n\ndef go():\n    return ping()\n";
+    const bridge = [2][]const u8{ "bridge.py", "from outer import helper as ping\n" };
+    const bridge_stub = [2][]const u8{ "bridge.pyi", "from leaf import actual as ping\n" };
+    const leaf = [2][]const u8{ "leaf.py", "def actual():\n    return 1\n" };
+
+    const cases = [_]PythonCase{
+        .{ .name = "stub and .py re-export different modules", .call = "ping", .target = "pkg/actual.py:ping", .files = &.{
+            .{ "pkg/__init__.pyi", "from .expected import ping as ping\n" }, .{ "pkg/__init__.py", "from .actual import ping as ping\n" },
+            .{ "pkg/expected.py", def },                                     .{ "pkg/actual.py", def },
+            .{ "reader.py", from_pkg },
+        } },
+        .{ .name = "stub defines what .py re-exports", .call = "ping", .target = "b.py:ping", .files = &.{
+            .{ "a.pyi", stub }, .{ "a.py", "from b import ping\n" }, .{ "b.py", def }, .{ "reader.py", from_a },
+        } },
+        .{ .name = "stub and .py both define", .call = "ping", .target = "a.py:ping", .files = &.{
+            .{ "a.pyi", stub }, .{ "a.py", def }, .{ "reader.py", from_a },
+        } },
+        .{ .name = "plain re-export", .call = "ping", .target = "b.py:ping", .files = &.{
+            .{ "a.py", "from b import ping\n" }, .{ "b.py", def }, .{ "reader.py", from_a },
+        } },
+        .{ .name = "stub without .py", .call = "ping", .target = null, .files = &.{
+            .{ "a.pyi", stub }, .{ "reader.py", from_a },
+        } },
+        .{ .name = ".py rebinds the name", .call = "ping", .target = null, .files = &.{
+            .{ "a.pyi", stub }, .{ "a.py", def ++ "ping = len\n" }, .{ "reader.py", from_a },
+        } },
+        .{ .name = "runtime class inherits the method", .call = "pick", .target = "c.py:B.pick", .files = &.{
+            .{ "c.pyi", stub_class },
+            .{ "c.py", "class B:\n    def pick(self):\n        return 1\nclass C(B):\n    pass\n" },
+            .{ "reader.py", make },
+        } },
+        .{ .name = "runtime class changes its class", .call = "pick", .target = null, .files = &.{
+            .{ "c.pyi", stub_class },
+            .{ "c.py", "class D:\n    def pick(self):\n        return 2\nclass C:\n    def __init__(self):\n        self.__class__ = D\n    def pick(self):\n        return 1\n" },
+            .{ "reader.py", make },
+        } },
+        .{ .name = "runtime class has a metaclass", .call = "pick", .target = null, .files = &.{
+            .{ "c.pyi", "class C:\n    @staticmethod\n    def pick() -> str: ...\n" },
+            .{ "c.py", "class M(type):\n    pass\nclass C(metaclass=M):\n    @staticmethod\n    def pick():\n        return 1\n" },
+            .{ "reader.py", "from c import C\n\ndef go():\n    return C.pick()\n" },
+        } },
+        .{ .name = "namespace package member", .call = "ping", .target = "ns/a.py:ping", .files = &.{
+            .{ "ns/a.py", def }, .{ "reader.py", "from ns.a import ping\n\ndef go():\n    return ping()\n" },
+        } },
+        // A path that returns to a module needs proof of initialization order.
+        // CPython calls `leaf.actual` in the first order and raises ImportError
+        // in the second. Neither order is proved here, so both are withheld.
+        .{ .name = "revisit after the binding", .call = "ping", .target = null, .files = &.{
+            leaf, bridge, bridge_stub, .{ "outer.py", "from leaf import actual as helper\nfrom bridge import ping\n" }, .{ "reader.py", from_outer },
+        } },
+        .{ .name = "revisit before the binding", .call = "ping", .target = null, .files = &.{
+            leaf, bridge, bridge_stub, .{ "outer.py", "from bridge import ping\nfrom leaf import actual as helper\n" }, .{ "reader.py", from_outer },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+}
+
+test "python stub-only modules keep type references and stub base classes" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("base.pyi", "class Base: ...\n");
+    try tree.write("c.pyi", "from base import Base\nclass C(Base):\n    @staticmethod\n    def make() -> int: ...\n");
+    try tree.write("reader.py", "from c import C\n\ndef go(x: C):\n    return C.make()\n");
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const go = snap.findDefinition("reader.py", "go").?;
+    const c = snap.findDefinition("c.pyi", "C").?;
+    const base = snap.findDefinition("base.pyi", "Base").?;
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = go.id, .target = c.id, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = c.id, .target = base.id, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{ .kind = .calls, .source = go.id, .resolution = .fact }));
 }
 
 test "an elixir tree resolves visible .ex modules, keeps duplicate modules unresolved, and invalidates dependents" {

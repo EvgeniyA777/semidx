@@ -35,9 +35,17 @@ fail-closed guarantees:
    - Map `.pyi` paths identically to `.py` paths in `python_modules.moduleNameForPath`
      with an `is_stub: bool` flag.
    - When exactly one `.pyi` stub and one `.py` implementation share a dotted
-     module name (e.g. `pkg/mod.pyi` and `pkg/mod.py`), `.pyi` takes precedence
-     for module export resolution without triggering ambiguity; multiple `.pyi`
-     or multiple `.py` providers remain `.ambiguous` with provider count.
+     module name (e.g. `pkg/mod.pyi` and `pkg/mod.py`), the pair is not ambiguous;
+     multiple `.pyi` or multiple `.py` providers remain `.ambiguous` with provider
+     count. **Revised 2026-12-02** after
+     [review round 6](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#step-2-review-decisions):
+     the stub takes precedence for type lookups only (annotations,
+     `TYPE_CHECKING` imports, and bases and decorators written in a stub).
+     Runtime lookups (calls, constructors, bases, and decorators in `.py` code)
+     follow `.py` bindings to the `.py` definition, and class evidence comes from
+     `.py` classes. A stub without an indexed `.py` gives type evidence and no
+     call target. A path that returns to a module already on it stays unresolved,
+     because module initialization order is not proved.
 2. **PEP 420 implicit namespace packages**:
    - Submodules under directories without `__init__.py` resolve via their
      dotted paths (`import ns.sub`, `from ns.sub import f`, and relative

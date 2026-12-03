@@ -152,25 +152,31 @@ pub const ExportedSymbol = struct {
     /// declare `DraftDependency` on every hop.
     chain_units: []const model.SourceUnitId = &.{},
     role: []const u8,
-    /// False when `unit` is a `.pyi` stub whose companion `.py` runtime file does
-    /// not confirm a matching single-binding export of the same role (e.g. `sub = Other()`).
-    /// Type-only lookups (`REFERENCES`) may still use the stub; runtime `CALLS` must not.
-    runtime_confirmed: bool = true,
 };
+
+/// Which evidence an import lookup may use. The two never authorize each other:
+/// an annotation reads `.pyi` stubs first (PEP 484), while a call, constructor,
+/// base class, or decorator reads only the `.py` bindings CPython executes.
+pub const LookupMode = enum { type, runtime };
 
 pub const ModuleResolution = union(enum) {
     missing,
     ambiguous: u32,
     unique: struct {
+        /// Type surface: the `.pyi` stub when one exists, else the `.py` unit.
         unit: model.SourceUnitId,
-        /// Companion `.py` runtime unit when `unit` is a `.pyi` stub.
+        /// The `.py` unit CPython executes. Null for a stub without one.
         runtime_unit: ?model.SourceUnitId = null,
         is_package: bool,
+        /// Either surface has a dynamic `__all__`.
         all_dynamic: bool,
+        type_all_dynamic: bool,
+        runtime_all_dynamic: bool,
         has_wildcard: bool,
         bound_names: []const []const u8,
         explicit_submodules: []const []const u8,
-        exports: []const ExportedSymbol,
+        type_exports: []const ExportedSymbol,
+        runtime_exports: []const ExportedSymbol,
     },
 };
 
@@ -435,6 +441,13 @@ pub const Modules = struct {
         unit: model.SourceUnitId,
         runtime_unit: ?model.SourceUnitId = null,
         is_package: bool,
+
+        fn surfaceUnit(self: SingleProvider, mode: LookupMode) ?model.SourceUnitId {
+            return switch (mode) {
+                .type => self.unit,
+                .runtime => self.runtime_unit,
+            };
+        }
     };
 
     fn lookupUniqueProvider(
@@ -458,13 +471,12 @@ pub const Modules = struct {
                     chosen_stub = .{ .unit = u, .is_package = actual.is_package };
                 } else {
                     impl_count += 1;
-                    chosen_impl = .{ .unit = u, .is_package = actual.is_package };
+                    chosen_impl = .{ .unit = u, .runtime_unit = u, .is_package = actual.is_package };
                 }
             }
         }
-        // PEP 484 stub precedence: 1 `.pyi` stub pairs with at most 1 matching `.py`
-        // file (must agree on `is_package`); attach `runtime_unit` so runtime bindings
-        // in `.py` (like `sub = Other()` or `__getattr__`) are never hidden by `.pyi`!
+        // One `.pyi` stub pairs with at most one `.py` file that agrees on
+        // `is_package`. The stub is the type surface and the `.py` the runtime one.
         if (stub_count == 1 and impl_count == 0) return .{ .unique = chosen_stub };
         if (stub_count == 1 and impl_count == 1) {
             if (chosen_stub.is_package != chosen_impl.is_package) {
@@ -535,71 +547,42 @@ pub const Modules = struct {
         return true;
     }
 
-    /// `visited` is the module path of the whole resolution and already ends in
-    /// the module `runtime_unit` implements. Confirmation extends that path
-    /// instead of starting its own, so a companion `.py` that re-exports back
-    /// into it is a cycle and leaves the export unconfirmed.
-    fn runtimeConfirmsExport(
-        self: *const Modules,
+    /// The exportable definition of `sym_name` written directly in `unit`.
+    fn directExport(
         graph: *Graph,
-        runtime_unit: model.SourceUnitId,
+        unit: model.SourceUnitId,
         sym_name: []const u8,
-        expected_role: []const u8,
-        visited: *std.ArrayList([]const u8),
-        chain_units: *std.ArrayList(model.SourceUnitId),
-        traversed_modules: *std.ArrayList([]const u8),
         allocator: Allocator,
-    ) Allocator.Error!bool {
-        try appendUniqueUnit(allocator, chain_units, runtime_unit);
-        const rt_surf = self.surfaces.getPtr(runtime_unit);
-        if (rt_surf) |rs| {
-            if (rs.has_wildcard or rs.all_filter == .dynamic) return false;
-            if (!rs.allowsName(sym_name)) return false;
-        }
-
-        // 1. Direct exportable definition of matching role in companion `.py`.
+    ) Allocator.Error!?model.EntityId {
         var defs: std.ArrayList(model.EntityId) = .empty;
-        try graph.definitionsInUnit(runtime_unit, &defs, allocator);
+        try graph.definitionsInUnit(unit, &defs, allocator);
         for (defs.items) |id| {
-            const entity = graph.entity(id) orelse continue;
-            if (!entity.isLive() or entity.kind != .definition) continue;
-            if (entity.identity.language != .python) continue;
-            if (entity.identity.container_path.len != 0) continue;
-            if (!isPythonFact(graph, id)) continue;
-            const ename = entity.identity.name orelse continue;
-            if (!std.mem.eql(u8, ename, sym_name)) continue;
-            const exp_val = entity.extension.get(exportable_key) orelse "false";
-            if (!std.mem.eql(u8, exp_val, "true")) continue;
-            if (rt_surf) |rs| {
-                if (countReexportsNamed(rs.reexports, sym_name) > 0) return false;
-            }
-            return std.mem.eql(u8, entity.identity.role, expected_role);
-        }
-
-        // 2. Single-binding explicit re-export in companion `.py`.
-        if (rt_surf) |rs| {
-            if (countReexportsNamed(rs.reexports, sym_name) != 1) return false;
-            for (rs.reexports) |r| {
-                if (!std.mem.eql(u8, r.local_name, sym_name)) continue;
-                if (try self.resolveExportedSymbol(
-                    graph,
-                    r.target_module,
-                    r.target_name,
-                    visited,
-                    chain_units,
-                    traversed_modules,
-                    allocator,
-                )) |resolved| {
-                    return resolved.runtime_confirmed and std.mem.eql(u8, resolved.role, expected_role);
-                }
+            if (exportableName(graph, id)) |ename| {
+                if (std.mem.eql(u8, ename, sym_name)) return id;
             }
         }
-        return false;
+        return null;
     }
 
+    fn exportableName(graph: *Graph, id: model.EntityId) ?[]const u8 {
+        const entity = graph.entity(id) orelse return null;
+        if (!entity.isLive() or entity.kind != .definition) return null;
+        if (entity.identity.language != .python) return null;
+        if (entity.identity.container_path.len != 0) return null;
+        if (!isPythonFact(graph, id)) return null;
+        const exp_val = entity.extension.get(exportable_key) orelse "false";
+        if (!std.mem.eql(u8, exp_val, "true")) return null;
+        return entity.identity.name;
+    }
+
+    /// Follows `mod_name.sym_name` to its definition, reading only the surfaces
+    /// `mode` allows. `visited` is the one module path of the resolution, so a
+    /// path that returns to a module is withheld: whether the second binding is
+    /// available depends on module initialization order, which is not proved here.
     fn resolveExportedSymbol(
         self: *const Modules,
         graph: *Graph,
+        mode: LookupMode,
         mod_name: []const u8,
         sym_name: []const u8,
         visited: *std.ArrayList([]const u8),
@@ -625,67 +608,119 @@ pub const Modules = struct {
         };
         try appendUniqueUnit(allocator, chain_units, prov.unit);
         if (prov.runtime_unit) |ru| try appendUniqueUnit(allocator, chain_units, ru);
+        const unit = prov.surfaceUnit(mode) orelse return null;
 
-        const surf = self.surfaces.getPtr(prov.unit);
+        const surf = self.surfaces.getPtr(unit);
         if (surf) |s| {
             if (!s.allowsName(sym_name)) return null;
         }
 
-        // Direct definition in `prov.unit`.
-        var defs: std.ArrayList(model.EntityId) = .empty;
-        try graph.definitionsInUnit(prov.unit, &defs, allocator);
-        for (defs.items) |id| {
-            const entity = graph.entity(id) orelse continue;
-            if (!entity.isLive() or entity.kind != .definition) continue;
-            if (entity.identity.language != .python) continue;
-            if (entity.identity.container_path.len != 0) continue;
-            if (!isPythonFact(graph, id)) continue;
-            const ename = entity.identity.name orelse continue;
-            if (!std.mem.eql(u8, ename, sym_name)) continue;
-            const exp_val = entity.extension.get(exportable_key) orelse "false";
-            if (!std.mem.eql(u8, exp_val, "true")) continue;
-            const rt_ok = if (prov.runtime_unit) |ru|
-                try self.runtimeConfirmsExport(graph, ru, ename, entity.identity.role, visited, chain_units, traversed_modules, allocator)
-            else
-                true;
+        if (try directExport(graph, unit, sym_name, allocator)) |id| {
+            const entity = graph.entity(id).?;
             return .{
-                .name = ename,
+                .name = entity.identity.name.?,
                 .entity = id,
-                .provider_unit = prov.unit,
+                .provider_unit = unit,
                 .role = entity.identity.role,
-                .runtime_confirmed = rt_ok,
             };
         }
 
-        // Explicit re-export in `prov.unit` (fail-closed if bound more than once).
-        if (surf) |s| {
-            if (countReexportsNamed(s.reexports, sym_name) != 1) return null;
-            for (s.reexports) |r| {
-                if (!std.mem.eql(u8, r.local_name, sym_name)) continue;
-                if (try self.resolveExportedSymbol(
-                    graph,
-                    r.target_module,
-                    r.target_name,
-                    visited,
-                    chain_units,
-                    traversed_modules,
-                    allocator,
-                )) |resolved| {
-                    const rt_ok = if (prov.runtime_unit) |ru|
-                        resolved.runtime_confirmed and try self.runtimeConfirmsExport(graph, ru, r.local_name, resolved.role, visited, chain_units, traversed_modules, allocator)
-                    else
-                        resolved.runtime_confirmed;
-                    return .{
-                        .name = try allocator.dupe(u8, r.local_name),
-                        .entity = resolved.entity,
-                        .provider_unit = resolved.provider_unit,
-                        .role = resolved.role,
-                        .runtime_confirmed = rt_ok,
-                    };
-                }
-            }
+        // Explicit re-export (fail-closed if bound more than once).
+        const s = surf orelse return null;
+        if (countReexportsNamed(s.reexports, sym_name) != 1) return null;
+        for (s.reexports) |r| {
+            if (!std.mem.eql(u8, r.local_name, sym_name)) continue;
+            const resolved = (try self.resolveExportedSymbol(
+                graph,
+                mode,
+                r.target_module,
+                r.target_name,
+                visited,
+                chain_units,
+                traversed_modules,
+                allocator,
+            )) orelse return null;
+            return .{
+                .name = try allocator.dupe(u8, r.local_name),
+                .entity = resolved.entity,
+                .provider_unit = resolved.provider_unit,
+                .role = resolved.role,
+            };
         }
         return null;
+    }
+
+    /// Every name `mod_name` exports through `unit`, its surface for `mode`.
+    fn exportsOf(
+        self: *const Modules,
+        graph: *Graph,
+        mode: LookupMode,
+        unit: model.SourceUnitId,
+        mod_name: []const u8,
+        seed_classes: *std.ArrayList(model.EntityId),
+        traversed_modules: *std.ArrayList([]const u8),
+        allocator: Allocator,
+    ) Allocator.Error![]const ExportedSymbol {
+        const surf = self.surfaces.getPtr(unit);
+        if (surf) |s| {
+            if (s.all_filter == .dynamic) return &.{};
+        }
+        var exports: std.ArrayList(ExportedSymbol) = .empty;
+        var defs: std.ArrayList(model.EntityId) = .empty;
+        try graph.definitionsInUnit(unit, &defs, allocator);
+        for (defs.items) |id| {
+            const sym_name = exportableName(graph, id) orelse continue;
+            if (surf) |s| {
+                if (!s.allowsName(sym_name)) continue;
+                // If also re-exported with the same name, fail closed.
+                if (countReexportsNamed(s.reexports, sym_name) > 0) continue;
+            }
+            const role = graph.entity(id).?.identity.role;
+            try exports.append(allocator, .{
+                .name = sym_name,
+                .entity = id,
+                .provider_unit = unit,
+                .role = role,
+            });
+            if (std.mem.eql(u8, role, "class")) try seed_classes.append(allocator, id);
+        }
+
+        const s = surf orelse return try exports.toOwnedSlice(allocator);
+        var visited: std.ArrayList([]const u8) = .empty;
+        try visited.append(allocator, mod_name);
+        for (s.reexports) |r| {
+            if (!s.allowsName(r.local_name)) continue;
+            if (countReexportsNamed(s.reexports, r.local_name) != 1) continue;
+            var dup = false;
+            for (exports.items) |ex| {
+                if (std.mem.eql(u8, ex.name, r.local_name)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            var chain_units: std.ArrayList(model.SourceUnitId) = .empty;
+            try appendUniqueUnit(allocator, &chain_units, unit);
+            const resolved = (try self.resolveExportedSymbol(
+                graph,
+                mode,
+                r.target_module,
+                r.target_name,
+                &visited,
+                &chain_units,
+                traversed_modules,
+                allocator,
+            )) orelse continue;
+            try exports.append(allocator, .{
+                .name = try allocator.dupe(u8, r.local_name),
+                .entity = resolved.entity,
+                .provider_unit = resolved.provider_unit,
+                .chain_units = try chain_units.toOwnedSlice(allocator),
+                .role = resolved.role,
+            });
+            if (std.mem.eql(u8, resolved.role, "class")) try seed_classes.append(allocator, resolved.entity);
+        }
+        return try exports.toOwnedSlice(allocator);
     }
 
     pub fn contextFor(
@@ -706,93 +741,21 @@ pub const Modules = struct {
                 .ambiguous => |n| .{ .ambiguous = n },
                 .unique => |prov| blk: {
                     const surf = self.surfaces.getPtr(prov.unit);
-                    const all_dynamic = if (surf) |s| s.all_filter == .dynamic else false;
+                    const type_exports = try self.exportsOf(graph, .type, prov.unit, mod_name, &seed_classes, &traversed_modules, allocator);
+                    // A plain `.py` module still resolves twice: a re-export may
+                    // pass through a module whose stub and `.py` disagree.
+                    const runtime_exports: []const ExportedSymbol = if (prov.runtime_unit) |ru|
+                        try self.exportsOf(graph, .runtime, ru, mod_name, &seed_classes, &traversed_modules, allocator)
+                    else
+                        &.{};
 
-                    var exports: std.ArrayList(ExportedSymbol) = .empty;
-                    if (!all_dynamic) {
-                        var visited: std.ArrayList([]const u8) = .empty;
-                        try visited.append(allocator, mod_name);
-                        var defs: std.ArrayList(model.EntityId) = .empty;
-                        try graph.definitionsInUnit(prov.unit, &defs, allocator);
-                        for (defs.items) |id| {
-                            const entity = graph.entity(id) orelse continue;
-                            if (!entity.isLive() or entity.kind != .definition) continue;
-                            if (entity.identity.language != .python) continue;
-                            if (entity.identity.container_path.len != 0) continue;
-                            if (!isPythonFact(graph, id)) continue;
-                            const sym_name = entity.identity.name orelse continue;
-                            const exp_val = entity.extension.get(exportable_key) orelse "false";
-                            if (!std.mem.eql(u8, exp_val, "true")) continue;
-                            if (surf) |s| {
-                                if (!s.allowsName(sym_name)) continue;
-                                // If also re-exported with the same name, fail closed.
-                                if (countReexportsNamed(s.reexports, sym_name) > 0) continue;
-                            }
-                            var chain_units: std.ArrayList(model.SourceUnitId) = .empty;
-                            const rt_ok = if (prov.runtime_unit) |ru|
-                                try self.runtimeConfirmsExport(graph, ru, sym_name, entity.identity.role, &visited, &chain_units, &traversed_modules, allocator)
-                            else
-                                true;
-                            try exports.append(allocator, .{
-                                .name = sym_name,
-                                .entity = id,
-                                .provider_unit = prov.unit,
-                                .chain_units = try chain_units.toOwnedSlice(allocator),
-                                .role = entity.identity.role,
-                                .runtime_confirmed = rt_ok,
-                            });
-                            if (std.mem.eql(u8, entity.identity.role, "class")) {
-                                try seed_classes.append(allocator, id);
-                            }
-                        }
-
-                        // Follow explicit re-exports (e.g. from `__init__.py`), fail-closed
-                        // when a name is re-exported more than once.
-                        if (surf) |s| {
-                            for (s.reexports) |r| {
-                                if (!s.allowsName(r.local_name)) continue;
-                                if (countReexportsNamed(s.reexports, r.local_name) != 1) continue;
-                                var dup = false;
-                                for (exports.items) |ex| {
-                                    if (std.mem.eql(u8, ex.name, r.local_name)) {
-                                        dup = true;
-                                        break;
-                                    }
-                                }
-                                if (dup) continue;
-                                var chain_units: std.ArrayList(model.SourceUnitId) = .empty;
-                                try appendUniqueUnit(allocator, &chain_units, prov.unit);
-                                if (try self.resolveExportedSymbol(
-                                    graph,
-                                    r.target_module,
-                                    r.target_name,
-                                    &visited,
-                                    &chain_units,
-                                    &traversed_modules,
-                                    allocator,
-                                )) |resolved| {
-                                    const rt_ok = if (prov.runtime_unit) |ru|
-                                        resolved.runtime_confirmed and try self.runtimeConfirmsExport(graph, ru, r.local_name, resolved.role, &visited, &chain_units, &traversed_modules, allocator)
-                                    else
-                                        resolved.runtime_confirmed;
-                                    try exports.append(allocator, .{
-                                        .name = try allocator.dupe(u8, r.local_name),
-                                        .entity = resolved.entity,
-                                        .provider_unit = resolved.provider_unit,
-                                        .chain_units = try chain_units.toOwnedSlice(allocator),
-                                        .role = resolved.role,
-                                        .runtime_confirmed = rt_ok,
-                                    });
-                                    if (std.mem.eql(u8, resolved.role, "class")) {
-                                        try seed_classes.append(allocator, resolved.entity);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    const rt_surf = if (prov.runtime_unit) |ru| self.surfaces.getPtr(ru) else null;
-                    const merged_all_dynamic = all_dynamic or (if (rt_surf) |rs| rs.all_filter == .dynamic else false);
+                    const paired = prov.runtime_unit != null and prov.runtime_unit.? != prov.unit;
+                    const rt_surf = if (paired) self.surfaces.getPtr(prov.runtime_unit.?) else null;
+                    const type_all_dynamic = if (surf) |s| s.all_filter == .dynamic else false;
+                    const runtime_all_dynamic = if (paired)
+                        (if (rt_surf) |rs| rs.all_filter == .dynamic else false)
+                    else
+                        type_all_dynamic;
                     const has_wildcard = (if (surf) |s| s.has_wildcard else false) or
                         (if (rt_surf) |rs| rs.has_wildcard else false);
 
@@ -836,11 +799,14 @@ pub const Modules = struct {
                         .unit = prov.unit,
                         .runtime_unit = prov.runtime_unit,
                         .is_package = prov.is_package,
-                        .all_dynamic = merged_all_dynamic,
+                        .all_dynamic = type_all_dynamic or runtime_all_dynamic,
+                        .type_all_dynamic = type_all_dynamic,
+                        .runtime_all_dynamic = runtime_all_dynamic,
                         .has_wildcard = has_wildcard,
                         .bound_names = try bound_copy.toOwnedSlice(allocator),
                         .explicit_submodules = try explicit_subs.toOwnedSlice(allocator),
-                        .exports = try exports.toOwnedSlice(allocator),
+                        .type_exports = type_exports,
+                        .runtime_exports = runtime_exports,
                     } };
                 },
             };

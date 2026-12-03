@@ -2312,7 +2312,8 @@ test "python Level 4 supports .pyi stub precedence, PEP 420 namespaces, TYPE_CHE
     var graph = try core.Graph.init(testing.allocator, "fixtures");
     defer graph.deinit();
 
-    // 1. `.pyi` stub + `.py` implementation (PEP 484 precedence: stub wins, not ambiguous).
+    // 1. `.pyi` stub + `.py` implementation: not ambiguous. The stub is type
+    //    evidence, and the `.py` definition is the runtime call target.
     _ = try indexPythonAt(&analyzer, &graph, "stubbed/api.py", "def fetch():\n    return 1\n");
     _ = try indexPythonAt(&analyzer, &graph, "stubbed/api.pyi", "def fetch() -> int: ...\n");
 
@@ -2358,8 +2359,8 @@ test "python Level 4 supports .pyi stub precedence, PEP 420 namespaces, TYPE_CHE
     var snapshot = try graph.publish();
     defer snapshot.deinit();
 
-    // `fetch()` resolves to the `.pyi` stub (`stubbed/api.pyi`), not ambiguous.
     const stub_fetch = snapshot.findDefinition("stubbed/api.pyi", "fetch").?;
+    const impl_fetch = snapshot.findDefinition("stubbed/api.py", "fetch").?;
     const wrap_fn = pythonDefinition(&snapshot, "wrap", "function").?;
     const decorated_fn = pythonDefinition(&snapshot, "decorated_fn", "function").?;
     const box_cls = pythonDefinition(&snapshot, "Box", "class").?;
@@ -2377,8 +2378,9 @@ test "python Level 4 supports .pyi stub precedence, PEP 420 namespaces, TYPE_CHE
         if (std.mem.eql(u8, e.identity.container_path[0], "Store") and std.mem.eql(u8, ename, "save")) store_save = e;
     }
 
-    // `fetch()` -> `stubbed/api.pyi::fetch` (PEP 484 stub precedence).
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, impl_run.?, stub_fetch));
+    // `fetch()` -> `stubbed/api.py::fetch`, the definition CPython executes.
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, impl_run.?, impl_fetch));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, impl_run.?, stub_fetch));
     // Annotated parameter calls `b.open()` and `s.save()` stay unresolved (subclass may override in CPython).
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, impl_run.?, box_open.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, impl_run.?, store_save.?));
@@ -3254,7 +3256,7 @@ test "python round-4 regressions: __class__ super, stub class vs runtime, ancest
     var stat_self_pick: ?model.Entity = null;
     var stat_self_keep: ?model.Entity = null;
     var bad_stub_ping: ?model.Entity = null;
-    var ok_stub_ping: ?model.Entity = null;
+    var ok_runtime_ping: ?model.Entity = null;
 
     for (snapshot.entities) |e| {
         if (e.kind != .definition or e.identity.container_path.len != 1) continue;
@@ -3280,7 +3282,7 @@ test "python round-4 regressions: __class__ super, stub class vs runtime, ancest
         if (std.mem.eql(u8, cls, "StaticSetattrSelf") and std.mem.eql(u8, ename, "pick")) stat_self_pick = e;
         if (std.mem.eql(u8, cls, "StaticSetattrSelf") and std.mem.eql(u8, ename, "keep")) stat_self_keep = e;
         if (std.mem.eql(u8, path, "stub_cls_pkg/__init__.pyi") and std.mem.eql(u8, cls, "sub") and std.mem.eql(u8, ename, "ping")) bad_stub_ping = e;
-        if (std.mem.eql(u8, path, "stub_ok_pkg/__init__.pyi") and std.mem.eql(u8, cls, "sub") and std.mem.eql(u8, ename, "ping")) ok_stub_ping = e;
+        if (std.mem.eql(u8, path, "stub_ok_pkg/__init__.py") and std.mem.eql(u8, cls, "sub") and std.mem.eql(u8, ename, "ping")) ok_runtime_ping = e;
     }
 
     // P1-1: `__class__` mutation in `__init__` or in caller blocks both `x.pick()` and `super(Anchor, x).pick()`.
@@ -3305,7 +3307,7 @@ test "python round-4 regressions: __class__ super, stub class vs runtime, ancest
         .target = bad_stub_cls.id,
         .resolution = .fact,
     }));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_stub_match, ok_stub_ping.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_stub_match, ok_runtime_ping.?));
 
     // P1-3: ordinary `anc.py` blocks `from anc.nested import sub`, `from anc.nested.sub import ping`,
     // and `import anc.nested.sub`, while real package hierarchy `ok_pkg.nested.sub` resolves.
