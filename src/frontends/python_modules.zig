@@ -309,11 +309,8 @@ pub fn aspectsOf(
             const is_exp = std.mem.eql(u8, exp_val, "true");
             const bc = entity.extension.get(python_hierarchy.bases_closed_key) orelse "";
             const sh = entity.extension.get(python_hierarchy.shadowed_members_key) orelse "";
-            const ia = entity.extension.get(python_hierarchy.instance_assigned_key) orelse "";
-            const da = entity.extension.get(python_hierarchy.receiver_open_key) orelse "";
-            const mc = entity.extension.get(python_hierarchy.receiver_reads_key) orelse "";
             const ig = entity.extension.get(python_hierarchy.inherits_generic_key) orelse "";
-            const detail = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}|{s}|{s}", .{ bc, sh, ia, da, mc, ig });
+            const detail = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}", .{ bc, sh, ig });
             defer gpa.free(detail);
             try appendAspect(gpa, out, mod.name, sym_name, entity.identity.role, detail, is_exp);
         } else if (entity.identity.container_path.len == 1 and std.mem.eql(u8, entity.identity.role, "method")) {

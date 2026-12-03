@@ -11,7 +11,8 @@ updated: "2026-12-02"
 
 ## Status
 
-Accepted.
+Accepted. The closed-class `self.m()`, `cls.m()`, and `ClassName.m()` calls are
+withdrawn by [ADR 025](025_python_mro_super_typed_receivers_and_reexports.md#method-calls-stay-unresolved).
 
 ## Context
 

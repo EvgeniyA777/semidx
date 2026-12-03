@@ -6236,73 +6236,6 @@ test "python sync matches fresh indexing on intermediate re-export edits and sam
             }));
         }
     }
-
-    // Round-4 P1-2 incremental sync: changing companion `stub_pkg/__init__.py`
-    // from matching `class sub` to `sub = Other()` behind an unchanged stub
-    // `stub_pkg/__init__.pyi` invalidates `consumer.py`.
-    {
-        var tree = try Tree.init(testing.allocator);
-        defer tree.deinit();
-        try tree.write("stub_pkg/__init__.pyi",
-            \\class sub:
-            \\    @staticmethod
-            \\    def ping() -> int: ...
-            \\
-        );
-        try tree.write("stub_pkg/__init__.py",
-            \\class sub:
-            \\    @staticmethod
-            \\    def ping():
-            \\        return 1
-            \\
-        );
-        try tree.write("consumer.py", "from stub_pkg import sub\ndef run():\n    sub.ping()\n");
-
-        _ = try tree.rescan();
-        {
-            var snap = try tree.index.publish();
-            defer snap.deinit();
-            const run = snap.findDefinition("consumer.py", "run").?;
-            var runtime_ping: ?model.Entity = null;
-            for (snap.entities) |e| {
-                if (e.kind == .definition and e.identity.container_path.len == 1 and
-                    std.mem.eql(u8, e.identity.container_path[0], "sub") and
-                    std.mem.eql(u8, e.identity.name orelse "", "ping"))
-                {
-                    if (e.identity.scope == .unit) {
-                        if (snap.unit(e.identity.scope.unit)) |u| {
-                            if (std.mem.eql(u8, u.path, "stub_pkg/__init__.py")) runtime_ping = e;
-                        }
-                    }
-                }
-            }
-            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
-                .kind = .calls,
-                .source = run.id,
-                .target = runtime_ping.?.id,
-                .resolution = .fact,
-            }));
-        }
-
-        try tree.write("stub_pkg/__init__.py",
-            \\class Other:
-            \\    def ping(self):
-            \\        return 2
-            \\sub = Other()
-            \\
-        );
-        _ = try tree.rescan();
-        {
-            var snap = try tree.index.publish();
-            defer snap.deinit();
-            const run = snap.findDefinition("consumer.py", "run").?;
-            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
-                .kind = .calls,
-                .source = run.id,
-                .resolution = .fact,
-            }));
-        }
-    }
 }
 
 /// The one `ping()` call in `reader.py`'s `go`, which must not be a fact.
@@ -6375,13 +6308,13 @@ const PythonCase = struct {
     files: []const [2][]const u8,
     /// Last name of the one checked call in `reader.py`'s `go`.
     call: []const u8,
-    /// `path:Container.name` of its target, or null when it must stay unresolved.
+    /// `path:name` of its target, or null when it must stay unresolved.
     target: ?[]const u8,
 };
 
 /// Indexes `case.files` and checks which definition `go` calls. CPython 3.12 and
-/// 3.14 called every non-null `target`. A null `target` is a call where CPython
-/// runs something else or raises, or where the evidence is deliberately not enough.
+/// 3.14 called every non-null `target`. A null `target` is a method call, or a
+/// call where CPython runs something else, raises, or depends on import order.
 fn expectPythonCase(case: PythonCase) !void {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();
@@ -6401,10 +6334,7 @@ fn expectPythonCase(case: PythonCase) !void {
         facts += 1;
         const path = snap.unit(entity.identity.scope.unit).?.path;
         var buffer: [128]u8 = undefined;
-        const written = if (entity.identity.container_path.len == 1)
-            try std.fmt.bufPrint(&buffer, "{s}:{s}.{s}", .{ path, entity.identity.container_path[0], case.call })
-        else
-            try std.fmt.bufPrint(&buffer, "{s}:{s}", .{ path, case.call });
+        const written = try std.fmt.bufPrint(&buffer, "{s}:{s}", .{ path, case.call });
         if (case.target) |target| {
             if (std.mem.eql(u8, written, target)) matches += 1;
         }
@@ -6418,6 +6348,13 @@ fn expectPythonCase(case: PythonCase) !void {
         try testing.expectEqual(@as(usize, 0), facts);
         try testing.expect(unresolved.next() != null);
     }
+
+    // No method is ever the target of a call fact.
+    var all = snap.relationships(.{ .kind = .calls, .resolution = .fact });
+    while (all.next()) |call| {
+        const entity = snap.entityById(call.claim.relationship.target.entity).?;
+        try testing.expect(!std.mem.eql(u8, entity.identity.role, "method"));
+    }
 }
 
 test "python runtime calls follow .py bindings and never a stub" {
@@ -6425,8 +6362,6 @@ test "python runtime calls follow .py bindings and never a stub" {
     const def = "def ping():\n    return 1\n";
     const from_a = "from a import ping\n\ndef go():\n    return ping()\n";
     const from_pkg = "from pkg import ping\n\ndef go():\n    return ping()\n";
-    const stub_class = "class C:\n    def pick(self) -> str: ...\n";
-    const make = "from c import C\n\ndef go():\n    x = C()\n    return x.pick()\n";
     const from_outer = "from outer import ping\n\ndef go():\n    return ping()\n";
     const bridge = [2][]const u8{ "bridge.py", "from outer import helper as ping\n" };
     const bridge_stub = [2][]const u8{ "bridge.pyi", "from leaf import actual as ping\n" };
@@ -6453,20 +6388,17 @@ test "python runtime calls follow .py bindings and never a stub" {
         .{ .name = ".py rebinds the name", .call = "ping", .target = null, .files = &.{
             .{ "a.pyi", stub }, .{ "a.py", def ++ "ping = len\n" }, .{ "reader.py", from_a },
         } },
-        .{ .name = "runtime class inherits the method", .call = "pick", .target = "c.py:B.pick", .files = &.{
-            .{ "c.pyi", stub_class },
-            .{ "c.py", "class B:\n    def pick(self):\n        return 1\nclass C(B):\n    pass\n" },
-            .{ "reader.py", make },
+        .{ .name = "method of a class behind a stub", .call = "pick", .target = null, .files = &.{
+            .{ "c.pyi", "class C:\n    def pick(self) -> str: ...\n" },
+            .{ "c.py", "class C:\n    def pick(self):\n        return 1\n" },
+            .{ "reader.py", "from c import C\n\ndef go():\n    x = C()\n    return x.pick()\n" },
         } },
-        .{ .name = "runtime class changes its class", .call = "pick", .target = null, .files = &.{
-            .{ "c.pyi", stub_class },
-            .{ "c.py", "class D:\n    def pick(self):\n        return 2\nclass C:\n    def __init__(self):\n        self.__class__ = D\n    def pick(self):\n        return 1\n" },
-            .{ "reader.py", make },
+        .{ .name = "constructor of a class behind a stub", .call = "C", .target = "c.py:C", .files = &.{
+            .{ "c.pyi", "class C: ...\n" },                                     .{ "c.py", "class C:\n    pass\n" },
+            .{ "reader.py", "from c import C\n\ndef go():\n    return C()\n" },
         } },
-        .{ .name = "runtime class has a metaclass", .call = "pick", .target = null, .files = &.{
-            .{ "c.pyi", "class C:\n    @staticmethod\n    def pick() -> str: ...\n" },
-            .{ "c.py", "class M(type):\n    pass\nclass C(metaclass=M):\n    @staticmethod\n    def pick():\n        return 1\n" },
-            .{ "reader.py", "from c import C\n\ndef go():\n    return C.pick()\n" },
+        .{ .name = "function through its module", .call = "ping", .target = "a.py:ping", .files = &.{
+            .{ "a.pyi", stub }, .{ "a.py", def }, .{ "reader.py", "import a\n\ndef go():\n    return a.ping()\n" },
         } },
         .{ .name = "namespace package member", .call = "ping", .target = "ns/a.py:ping", .files = &.{
             .{ "ns/a.py", def }, .{ "reader.py", "from ns.a import ping\n\ndef go():\n    return ping()\n" },
@@ -6526,10 +6458,9 @@ const PythonInstanceCase = struct {
     members: []const u8 = "",
     post: []const u8 = "",
     body: []const u8 = "    return x.pick()",
-    fact: bool = false,
 };
 
-test "python instance calls are facts only while the instance and its class stay confined" {
+test "python method calls stay unresolved in every known counterexample and control" {
     const patch = "def patch(o):\n    o.pick = other";
     const init = "    def __init__(self):\n        ";
     const cases = [_]PythonInstanceCase{
@@ -6578,26 +6509,35 @@ test "python instance calls are facts only while the instance and its class stay
         .{ .name = "caller bound method", .pre = "def patch(h):\n    h.__self__.pick = other", .body = "    patch(x.pick)\n    return x.pick()" },
         .{ .name = "caller loop", .pre = patch, .body = "    for _i in (1, 2):\n        r = x.pick()\n        patch(x)\n    return r" },
         .{ .name = "caller closure", .pre = patch, .body = "    def f():\n        patch(x)\n    f()\n    return x.pick()" },
-        // Two-argument super needs the same confinement.
+        // Review round 7.
+        .{ .name = "nested annotation", .pre = "def patch(o):\n    o.pick = other\n    return int", .members = init ++ "def nested(self: patch(self)): pass\n        nested.__annotations__" },
+        .{ .name = "bound classmethod", .pre = "def patch(b):\n    b.__self__.pick = lambda s: 2", .members = "    @classmethod\n    def expose(cls):\n        pass", .post = "patch(C.expose)" },
+        .{ .name = "inherited bound method before a write", .pre = "def patch(b):\n    b.__self__.pick = other\nclass B:\n    def hook(self):\n        pass", .bases = "(B)", .members = init ++ "patch(self.hook)\n        self.hook = 0" },
+        // Found while answering it.
+        .{ .name = "metaclass mro", .pre = "def patch(m):\n    m[0].pick = lambda s: 2", .post = "patch(C.mro())" },
+        .{ .name = "subscripted class", .pre = "from typing import Generic, TypeVar\nT = TypeVar('T')\ndef patch(a):\n    a.__origin__.pick = lambda s: 2", .bases = "(Generic[T])", .post = "patch(C[int])" },
+        .{ .name = "class in annotations", .pre = "def deco(f):\n    f.__annotations__['v'].pick = lambda s: 2\n    return f", .post = "@deco\ndef h(v: C):\n    pass" },
+        .{ .name = "classmethod of an unnamed class", .pre = "def patch(b):\n    b.__self__.pick = lambda s: 2", .members = "    @classmethod\n    def expose(cls):\n        pass", .post = "patch(type(C()).expose)" },
+        .{ .name = "class method", .members = "    @staticmethod\n    def make():\n        return 1", .body = "    C.make()\n    return x.pick()" },
+        // Two-argument super.
         .{ .name = "super on a leaked instance", .pre = "class A: pass\nclass L:\n    def pick(self):\n        return 3\nclass R:\n    def pick(self):\n        return 2\nclass S(A, R): pass\ndef patch(o):\n    o.__class__ = S", .bases = "(A, L)", .body = "    patch(x)\n    return super(A, x).pick()" },
-        // Positive controls.
-        .{ .name = "no initializer", .fact = true },
-        .{ .name = "plain attributes", .members = init ++ "self.v = 1\n        self.v += 1\n        print(self.v)\n        del self.v", .fact = true },
-        .{ .name = "own method call", .members = init ++ "self.h()\n    def h(self):\n        self.v = 2", .fact = true },
-        .{ .name = "super initializer", .members = init ++ "super().__init__()", .fact = true },
-        .{ .name = "super initializer of a base", .pre = "class B:\n    def __init__(self):\n        self.v = 1", .bases = "(B)", .members = init ++ "super().__init__()", .fact = true },
-        .{ .name = "literal setattr", .members = init ++ "setattr(self, 'v', 1)", .fact = true },
-        .{ .name = "read-only vars", .members = init ++ "len(vars(self))\n        vars(self).get('v')\n        'v' in self.__dict__", .fact = true },
-        .{ .name = "literal class attributes", .members = "    v = (1, 'a')\n    w: int = -1\n    u: str", .fact = true },
-        .{ .name = "property with setter", .members = "    @property\n    def p(self):\n        return self._p\n    @p.setter\n    def p(self, v):\n        self._p = v", .fact = true },
-        .{ .name = "factory classmethod", .members = "    @classmethod\n    def make(cls):\n        return cls()", .fact = true },
-        .{ .name = "rebound receiver", .members = "    def h(self):\n        self = None", .fact = true },
-        .{ .name = "class used as a type", .post = "def check(v: C) -> list[C]:\n    if isinstance(v, (C, int)) or type(v) is C:\n        return [C()]\n    return []", .fact = true },
-        .{ .name = "class names read", .post = "def label(o):\n    return type(o).__name__ + o.__class__.__name__", .fact = true },
-        .{ .name = "leak after the call", .pre = patch, .body = "    r = x.pick()\n    patch(x)\n    return r", .fact = true },
-        .{ .name = "returned after the call", .body = "    x.pick()\n    return x", .fact = true },
-        .{ .name = "unaffected class beside a leaking one", .pre = "class Open:\n    def me(self):\n        return self", .fact = true },
-        // Accepted coverage boundary: an unused leaking method opens the class.
+        // Controls where CPython calls `C.pick`: the same evidence, so the same answer.
+        .{ .name = "no initializer" },
+        .{ .name = "plain attributes", .members = init ++ "self.v = 1\n        self.v += 1\n        print(self.v)\n        del self.v" },
+        .{ .name = "own method call", .members = init ++ "self.h()\n    def h(self):\n        self.v = 2" },
+        .{ .name = "super initializer", .members = init ++ "super().__init__()" },
+        .{ .name = "super initializer of a base", .pre = "class B:\n    def __init__(self):\n        self.v = 1", .bases = "(B)", .members = init ++ "super().__init__()" },
+        .{ .name = "literal setattr", .members = init ++ "setattr(self, 'v', 1)" },
+        .{ .name = "read-only vars", .members = init ++ "len(vars(self))\n        vars(self).get('v')\n        'v' in self.__dict__" },
+        .{ .name = "literal class attributes", .members = "    v = (1, 'a')\n    w: int = -1\n    u: str" },
+        .{ .name = "property with setter", .members = "    @property\n    def p(self):\n        return self._p\n    @p.setter\n    def p(self, v):\n        self._p = v" },
+        .{ .name = "factory classmethod", .members = "    @classmethod\n    def make(cls):\n        return cls()" },
+        .{ .name = "rebound receiver", .members = "    def h(self):\n        self = None" },
+        .{ .name = "class used as a type", .post = "def check(v: C) -> list[C]:\n    if isinstance(v, (C, int)) or type(v) is C:\n        return [C()]\n    return []" },
+        .{ .name = "class names read", .post = "def label(o):\n    return type(o).__name__ + o.__class__.__name__" },
+        .{ .name = "leak after the call", .pre = patch, .body = "    r = x.pick()\n    patch(x)\n    return r" },
+        .{ .name = "returned after the call", .body = "    x.pick()\n    return x" },
+        .{ .name = "unaffected class beside a leaking one", .pre = "class Open:\n    def me(self):\n        return self" },
         .{ .name = "unused return self", .members = "    def me(self):\n        return self" },
     };
     for (cases) |case| {
@@ -6607,59 +6547,32 @@ test "python instance calls are facts only while the instance and its class stay
             .name = case.name,
             .files = &.{.{ "reader.py", source }},
             .call = "pick",
-            .target = if (case.fact) "reader.py:C.pick" else null,
+            .target = null,
         });
     }
 }
 
-test "python class changes reach importing units and imported classes changed by the reader" {
-    const class = "class C:\n    def pick(self):\n        return 1\n";
-    const make = "\ndef go():\n    x = C()\n    return x.pick()\n";
+test "python method calls across units stay unresolved" {
+    const class = "class C:\n    def pick(self):\n        return 1\n    @staticmethod\n    def make():\n        return 1\n    def __hid(self):\n        return 1\n";
     const cases = [_]PythonCase{
-        .{ .name = "provider changes its class", .call = "pick", .target = null, .files = &.{
-            .{ "c.py", class ++ "setattr(C, 'pick', len)\n" }, .{ "reader.py", "from c import C\n" ++ make },
+        .{ .name = "imported class changed under a local alias", .call = "pick", .target = null, .files = &.{
+            .{ "c.py", class },
+            .{ "reader.py", "from c import C\ndef prep():\n    from c import C as K\n    K.pick = len\nprep()\n\ndef go():\n    x = C()\n    return x.pick()\n" },
         } },
-        .{ .name = "provider method leaks the instance", .call = "pick", .target = null, .files = &.{
-            .{ "c.py", class ++ "    def __init__(self):\n        print(self)\n" }, .{ "reader.py", "from c import C\n" ++ make },
+        .{ .name = "inherited dataclass field", .call = "pick", .target = null, .files = &.{
+            .{ "reader.py", "from dataclasses import dataclass\n@dataclass\nclass B:\n    pick: object = None\n@dataclass\nclass C(B):\n    def pick(self):\n        return 1\n\ndef go():\n    x = C(len)\n    return x.pick()\n" },
         } },
-        .{ .name = "reader changes the imported class", .call = "pick", .target = null, .files = &.{
-            .{ "c.py", class }, .{ "reader.py", "from c import C\nC.pick = len\n" ++ make },
+        .{ .name = "private method from outside", .call = "__hid", .target = null, .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "from c import C\n\ndef go():\n    x = C()\n    return x.__hid()\n" },
         } },
-        .{ .name = "reader changes the class through its module", .call = "pick", .target = null, .files = &.{
-            .{ "c.py", class }, .{ "reader.py", "import c\nfrom c import C\nc.C.pick = len\n" ++ make },
+        .{ .name = "static method of an imported class", .call = "make", .target = null, .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "from c import C\n\ndef go():\n    return C.make()\n" },
         } },
-        .{ .name = "reader leaks the class through its module", .call = "pick", .target = null, .files = &.{
-            .{ "c.py", class }, .{ "reader.py", "import c\nfrom c import C\nprint(c.C)\n" ++ make },
-        } },
-        .{ .name = "reader leaks the imported base", .call = "pick", .target = null, .files = &.{
-            .{ "c.py", "class B:\n    def pick(self):\n        return 1\n" },
-            .{ "reader.py", "from c import B\nclass C(B):\n    pass\nprint(B)\n" ++ make },
-        } },
-        .{ .name = "class call", .call = "pick", .target = null, .files = &.{
-            .{ "c.py", "class C:\n    @staticmethod\n    def pick():\n        return 1\nsetattr(C, 'pick', len)\n" },
-            .{ "reader.py", "from c import C\n\ndef go():\n    return C.pick()\n" },
-        } },
-        .{ .name = "unchanged import", .call = "pick", .target = "c.py:C.pick", .files = &.{
-            .{ "c.py", class }, .{ "reader.py", "import c\nfrom c import C\nprint(c.__name__)\n" ++ make },
+        .{ .name = "static method through the module", .call = "make", .target = null, .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "import c\n\ndef go():\n    return c.C.make()\n" },
         } },
     };
     for (cases) |case| try expectPythonCase(case);
-
-    // The label crosses units, so a provider edit must update the reader.
-    var tree = try Tree.init(testing.allocator);
-    defer tree.deinit();
-    const opened = class ++ "    def __init__(self):\n        print(self)\n";
-    try tree.write("c.py", class);
-    try tree.write("reader.py", "from c import C\n" ++ make);
-    const sources = [_][]const u8{ class, opened, class };
-    for (sources, [_]usize{ 2, 1, 2 }) |source, facts| {
-        try tree.write("c.py", source);
-        _ = try tree.rescan();
-        var snap = try tree.index.publish();
-        defer snap.deinit();
-        const go = snap.findDefinition("reader.py", "go").?;
-        try testing.expectEqual(facts, snap.countRelationships(.{ .kind = .calls, .source = go.id, .resolution = .fact }));
-    }
 }
 
 test "python private names inside a class body resolve under their mangled spelling" {

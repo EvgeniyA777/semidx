@@ -11,7 +11,9 @@ updated: "2026-12-02"
 
 ## Status
 
-Accepted.
+Accepted. **Method-call resolution withdrawn on 2026-12-02**: see
+[Method calls stay unresolved](#method-calls-stay-unresolved). Decision 1 keeps
+the C3 order for type evidence only, and decision 2 keeps type `REFERENCES`.
 
 ## Context
 
@@ -40,28 +42,13 @@ Raise `frontend.python` to **Level 3** with no shared-core kind additions:
      is covered, undecorated (or decorated exclusively by allowlisted stdlib
      class decorators), and has every base class resolved to a covered class
      with no cycle and a consistent C3 merge.
-   - Resolve `self.m(...)`, `cls.m(...)`, `ClassName.m(...)`, `super().m(...)`,
-     and `super(ClassName, self).m(...)` against the closed MRO, declaring
-     `DraftDependency` edges to every ancestor provider unit so base-class
-     method edits invalidate subclasses.
-   - Any open, cyclic, ambiguous, or C3-inconsistent hierarchy stays
-     `unresolved` with an explicit reason.
+   - The closed MRO serves type lookups: whether `Box[int]` in an annotation
+     names `Box`. It selects no call target.
 
-2. **Type-annotation `REFERENCES` and typed value receivers**:
+2. **Type-annotation `REFERENCES`**:
    - Emit `REFERENCES` for type annotations on parameters, return types,
      variable annotations, and class attributes, unwrapping `Optional[T]` and
      `T | None` (when `Optional` is unshadowed).
-   - Resolve `obj.m(...)` when `obj` is:
-     - a parameter with an explicit annotation `p: Cls` that is never rebound
-       in the body; or
-     - a local variable bound exactly once via an explicit annotation
-       `x: Cls = ...` or direct constructor call `x = Cls(...)` where `Cls`
-       resolves to a covered class with a closed MRO; or
-     - `self.attr` where `self` is not rebound and the enclosing class declares
-       a single annotated class attribute `attr: Cls` (including `@dataclass`
-       fields).
-   - Rebound variables, union types with multiple classes, or open hierarchies
-     remain `unresolved` with a specific reason.
 
 3. **Explicit `__init__.py` re-exports and static `__all__`**:
    - Allow `python_modules` to follow explicit re-exports
@@ -80,6 +67,29 @@ Raise `frontend.python` to **Level 3** with no shared-core kind additions:
      `@dataclasses.dataclass` (with optional call arguments such as
      `@dataclass(frozen=True)` or `@lru_cache(maxsize=128)`), provided the
      decorator name is not shadowed by a local/module rebinding or `import *`.
+
+## Method Calls Stay Unresolved
+
+Revised 2026-12-02 by operator decision. Every Python method call is an
+unresolved `CALLS` with a dynamic-dispatch reason: `x.m()`, `self.m()`, `cls.m()`,
+`C.m()`, `mod.C.m()`, and `super(...).m()`. A decorator written as `@C.m` records
+no reference.
+
+- **Why.** The target depends on the receiver's runtime class and attributes, and
+  any code that reaches the object or its class can change them. Seven
+  [review rounds](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#review-iteration-history)
+  found false facts next to each fixed case. An exact rule (constitution §3)
+  would have to follow every object through arbitrary code.
+- **What it costs.** On two corpora of 1,334 files, the withdrawal and the fixes
+  beside it removed 93 of 96,416 facts.
+- **What remains.** Method definitions, `DEFINES`, type `REFERENCES`, `C()`, and
+  proven function calls, including `mod.f()`. The unresolved call keeps its
+  written name, so `semidx_references` lists it under `unresolved_mentions` of a
+  method with the same name.
+
+The [constitutional decision test](../../ARCHITECTURE_CONSTITUTION.md#11-architectural-decision-test)
+is unaffected except question 3, which this strengthens: an assertion that
+cannot be fully established is no longer presented as a fact.
 
 ## Consequences
 

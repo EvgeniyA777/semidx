@@ -1,16 +1,15 @@
 //! Python class hierarchy & C3 MRO projection ([ADR 025](../../docs/adr/025_python_mro_super_typed_receivers_and_reexports.md)).
 //!
-//! Reads already-indexed `class` and `method` definitions and base-class
-//! `REFERENCES` claims from `core.Graph`, combines them with the in-progress
-//! local classes of the unit currently being analyzed, and computes Python's
-//! exact C3 linearization (MRO) fail-closed.
+//! Reads already-indexed `class` definitions and base-class `REFERENCES` claims
+//! from `core.Graph`, combines them with the local classes of the analyzed unit,
+//! and computes Python's C3 linearization (MRO) fail-closed. The order serves type
+//! lookups (`Box[int]`). It selects no call target.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const core = @import("semidx_core");
 const model = core.model;
-const contract = core.contract;
 const Graph = core.Graph;
 
 /// Prefix placed on base-class `REFERENCES` resolution explanations so
@@ -21,9 +20,6 @@ pub const base_class_prefix = "base class: ";
 pub const bases_closed_key = "python.bases_closed";
 pub const method_kind_key = "python.method_kind";
 pub const shadowed_members_key = "python.shadowed_members";
-pub const instance_assigned_key = "python.instance_assigned";
-pub const receiver_open_key = "python.receiver_open";
-pub const receiver_reads_key = "python.receiver_reads";
 pub const inherits_generic_key = "python.inherits_generic";
 
 pub const max_depth: usize = 16;
@@ -67,17 +63,6 @@ pub const ClassId = union(enum) {
     }
 };
 
-pub const MethodTarget = union(enum) {
-    local: u32,
-    external: contract.ExternalTarget,
-};
-
-pub const MethodEntry = struct {
-    name: []const u8,
-    target: MethodTarget,
-    kind: MethodKind,
-};
-
 pub const ClassNode = struct {
     id: ClassId,
     name: []const u8,
@@ -89,19 +74,10 @@ pub const ClassNode = struct {
     /// True iff class directly lists stdlib `typing.Generic` as a base.
     inherits_generic: bool = false,
     bases: []const ClassId,
-    methods: []const MethodEntry,
-    /// Non-`def` class-body bindings and synthesized `@dataclass` dunders
-    /// (shadow inherited methods if no direct `def` exists on this class).
+    /// Names of the direct `def` members.
+    methods: []const []const u8,
+    /// Names the class body binds outside a direct `def`.
     shadowed_members: []const []const u8 = &.{},
-    /// Attributes assigned on `self.<attr>` (or alias of `self`) in methods of
-    /// this class (shadow both direct and inherited methods on instances).
-    instance_assigned_members: []const []const u8 = &.{},
-    /// Attributes read on the receiver without a call. Reading a method this
-    /// way yields a bound method that carries the instance.
-    receiver_reads: []const []const u8 = &.{},
-    /// True iff an instance of the class, or the class object, reaches code that
-    /// `python_confinement` cannot follow, so no method lookup is established.
-    open: bool = false,
 };
 
 pub const MroResult = union(enum) {
@@ -187,7 +163,7 @@ pub fn loadExternalClasses(
         // Collect direct methods of this class from the provider unit.
         var defs: std.ArrayList(model.EntityId) = .empty;
         try graph.definitionsInUnit(unit_id, &defs, allocator);
-        var methods: std.ArrayList(MethodEntry) = .empty;
+        var methods: std.ArrayList([]const u8) = .empty;
         for (defs.items) |def_id| {
             const m = graph.entity(def_id) orelse continue;
             if (!m.isLive() or m.kind != .definition) continue;
@@ -196,18 +172,11 @@ pub fn loadExternalClasses(
             if (m.identity.container_path.len != 1) continue;
             if (!std.mem.eql(u8, m.identity.container_path[0], cls_name)) continue;
             const mname = m.identity.name orelse continue;
-            try methods.append(allocator, .{
-                .name = mname,
-                .target = .{ .external = .{ .entity = def_id, .provider = unit_id } },
-                .kind = MethodKind.fromLabel(m.extension.get(method_kind_key)),
-            });
+            try methods.append(allocator, mname);
         }
 
         const inherits_generic = std.mem.eql(u8, entity.extension.get(inherits_generic_key) orelse "false", "true");
-        const open = std.mem.eql(u8, entity.extension.get(receiver_open_key) orelse "false", "true");
-        const reads = try splitCommaList(allocator, entity.extension.get(receiver_reads_key) orelse "");
         const shadowed = try splitCommaList(allocator, entity.extension.get(shadowed_members_key) orelse "");
-        const inst_assigned = try splitCommaList(allocator, entity.extension.get(instance_assigned_key) orelse "");
 
         try nodes.append(allocator, .{
             .id = .{ .external = cls_id },
@@ -218,9 +187,6 @@ pub fn loadExternalClasses(
             .bases = try bases.toOwnedSlice(allocator),
             .methods = try methods.toOwnedSlice(allocator),
             .shadowed_members = shadowed,
-            .instance_assigned_members = inst_assigned,
-            .receiver_reads = reads,
-            .open = open,
         });
     }
 

@@ -147,7 +147,7 @@ documents that own history, rationale, and evidence.
   ([capability matrix](docs/spec/capability_matrix.md#zig)).
 - Python (Level 4, [ADR 024](docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md), [ADR 025](docs/adr/025_python_mro_super_typed_receivers_and_reexports.md), [ADR 026](docs/adr/026_python_type_checking_generics_stubs_and_coverage.md)):
   `.pyi` as type evidence and `.py` as runtime evidence, PEP 420, `python_modules` + `python_hierarchy`
-  (C3 MRO on exact receivers whose instance and classes stay confined, `python_confinement`),
+  (type evidence only; method calls stay unresolved as dynamic dispatch, ADR 025),
   `if TYPE_CHECKING:`, `TypeAlias`, type/base/decorator `REFERENCES`, `python_coverage`
   ([capability matrix](docs/spec/capability_matrix.md#python)).
 - Elixir covers `defmodule`, `defprotocol`, single/inline/multi-target `defimpl`,

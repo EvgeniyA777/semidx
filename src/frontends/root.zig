@@ -2042,7 +2042,7 @@ test "python Level 2 resolves cross-unit imports, relative imports, and reports 
     }));
 }
 
-test "python Level 2 resolves exact ClassName/constructor calls and keeps dynamic self/cls unresolved" {
+test "python method calls through a class, a constructed local, self, and cls stay unresolved" {
     var analyzer = Analyzer.init(testing.allocator, null);
     defer analyzer.deinit();
     var graph = try core.Graph.init(testing.allocator, "fixtures");
@@ -2108,18 +2108,18 @@ test "python Level 2 resolves exact ClassName/constructor calls and keeps dynami
         }
     }
 
-    // Exact class calls `Box.make()`, `Box.util()` and exact constructor `b = Box(); b.helper()` resolve as facts.
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, box_work, box_make.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, box_work, box_util.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, box_work, box_helper.?));
+    // `Box.make()`, `Box.util()`, and `b = Box(); b.helper()` depend on runtime dispatch.
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, box_work, box_make.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, box_work, box_util.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, box_work, box_helper.?));
     // Dynamic `cls.util()` and `self.helper()` stay unresolved (runtime subclass may override in CPython).
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, box_make.?, box_util.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, box_rebound.?, box_helper.?));
-    // Exact constructor `c = Child(); c.helper()` resolves via C3 MRO to `Base.helper` (1 fact; `self.helper()` stays unresolved).
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, child_work.?, base_helper.?));
+    // `c = Child(); c.helper()` does too.
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, child_work.?, base_helper.?));
 }
 
-test "python Level 3 resolves C3 diamond MRO on exact receivers, super(Anchor, exact), and rejects inconsistent MRO" {
+test "python method calls through super and diamond hierarchies stay unresolved" {
     var analyzer = Analyzer.init(testing.allocator, null);
     defer analyzer.deinit();
     var graph = try core.Graph.init(testing.allocator, "fixtures");
@@ -2195,24 +2195,21 @@ test "python Level 3 resolves C3 diamond MRO on exact receivers, super(Anchor, e
 
     // `Left.ping` -> `super().ping()` stays unresolved (dynamic MRO).
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, left_ping.?, root_ping.?));
-    // Exact constructor `d = Diamond()`: `d.ping()` and `super(Diamond, d).ping()` -> `Left.ping` (2 facts).
-    try testing.expectEqual(@as(usize, 2), countPythonCallFacts(&snapshot, run_diamond, left_ping.?));
-    // `super(Left, d).ping()` -> `Right.ping` (C3 order: Diamond, Left, Right, Root).
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, run_diamond, right_ping.?));
-    // `super(Right, d).ping()` -> `Root.ping` (cross-unit!).
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, run_diamond, root_ping.?));
+    // `d = Diamond()`: neither `d.ping()` nor `super(..., d).ping()` selects a method.
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, run_diamond, left_ping.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, run_diamond, right_ping.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, run_diamond, root_ping.?));
 
-    // Inconsistent C3 MRO stays unresolved with explicit reason.
+    // Inconsistent and open hierarchies give the same reason.
     var bad_calls = snapshot.relationships(.{ .kind = .calls, .source = run_bad.id, .designator = "ping" });
     const bad_call = bad_calls.next().?;
     try testing.expect(!bad_call.resolution.isFact());
-    try testing.expect(std.mem.indexOf(u8, bad_call.resolution.unresolved.explanation, "C3 method resolution order") != null);
+    try testing.expect(std.mem.indexOf(u8, bad_call.resolution.unresolved.explanation, "dynamic dispatch") != null);
 
-    // Open base class stays unresolved with explicit reason.
     var open_calls = snapshot.relationships(.{ .kind = .calls, .source = run_open.id, .designator = "ping" });
     const open_call = open_calls.next().?;
     try testing.expect(!open_call.resolution.isFact());
-    try testing.expect(std.mem.indexOf(u8, open_call.resolution.unresolved.explanation, "open") != null);
+    try testing.expect(std.mem.indexOf(u8, open_call.resolution.unresolved.explanation, "dynamic dispatch") != null);
 }
 
 test "python Level 3 resolves exact constructor calls, type REFERENCES, __init__.py re-exports, __all__, and stdlib decorators" {
@@ -2283,10 +2280,9 @@ test "python Level 3 resolves exact constructor calls, type REFERENCES, __init__
         if (std.mem.eql(u8, e.identity.container_path[0], "Service") and std.mem.eql(u8, ename, "dispatch")) service_dispatch = e;
     }
 
-    // Dynamic `self.client.send()`, `c.send()`, `d.send()` stay unresolved (subclass may override);
-    // exact constructor `local = Client(); local.send()` resolves to `Client.send` (1 fact).
+    // `self.client.send()`, `c.send()`, `d.send()`, and `local = Client(); local.send()` stay unresolved.
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, service_dispatch.?, client_send.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, handle_fn, client_send.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, handle_fn, client_send.?));
     // Type-annotation `REFERENCES`: `Service -> Client` (1) and `handle -> Client` (3: `c`, `d`, return).
     try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
         .kind = .references,
@@ -2706,7 +2702,7 @@ test "python round-2 regressions: staticmethod/final super, dynamic dispatch, __
     // P1-3: `__getattribute__` blocks `b = Intercepted(); b.pick()`.
     const call_intercepted = pythonDefinition(&snapshot, "call_intercepted", "function").?;
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_intercepted, intercepted_pick.?));
-    try expectPythonCallUnresolved(&snapshot, "call_intercepted", "pick", "__getattribute__");
+    try expectPythonCallUnresolved(&snapshot, "call_intercepted", "pick", "dynamic dispatch");
 
     // P1-4: `from pkg import sub; sub.ping()` stays unresolved (not `pkg/sub.py::ping`).
     const sub_ping = snapshot.findDefinition("pkg/sub.py", "ping").?;
@@ -2954,29 +2950,27 @@ test "python round-3 regressions: ctor assignment ordering, submodule fallback, 
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_super_param, left_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_call_param, first_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_before_assign, first_pick.?));
-    // Positive control: calls strictly AFTER `x = First()` on a non-parameter local DO resolve.
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_after_assign, first_pick.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_after_assign, left_pick.?));
+    // A call after `x = First()` is dynamic dispatch too.
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_after_assign, first_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_after_assign, left_pick.?));
 
-    // P2-3: `super(Anchor, First).pick(First())` resolves to `Left.pick`, while 0-arg `super(Anchor, First).pick()` stays unresolved.
+    // Both class forms of two-argument `super` stay unresolved.
     const probe_super_with_arg = pythonDefinition(&snapshot, "probe_super_class_with_arg", "function").?;
     const probe_super_no_arg = pythonDefinition(&snapshot, "probe_super_class_no_arg", "function").?;
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_super_with_arg, left_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_super_with_arg, left_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_super_no_arg, left_pick.?));
-    try expectPythonCallUnresolved(&snapshot, "probe_super_class_no_arg", "pick", "without an explicit instance argument");
+    try expectPythonCallUnresolved(&snapshot, "probe_super_class_no_arg", "pick", "dynamic dispatch");
 
-    // P1-3: `alias = self`, `setattr` with a computed name, and `alias.__dict__[...]`
-    // let the instance escape, which blocks every method call on the class
-    // (accepted coverage boundary, Plan 029 review round 6 decision 4).
+    // P1-3: aliases of `self`, `setattr`, and `__dict__` writes never give a method fact.
     const call_aliased = pythonDefinition(&snapshot, "call_aliased", "function").?;
     const call_dyn_setattr = pythonDefinition(&snapshot, "call_dynamic_setattr", "function").?;
     const call_dyn_dict = pythonDefinition(&snapshot, "call_dynamic_dict", "function").?;
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_aliased, aliased_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_aliased, aliased_keep.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_dyn_setattr, dyn_setattr_keep.?));
-    try expectPythonCallUnresolved(&snapshot, "call_dynamic_setattr", "keep", "lets an instance or itself reach code");
+    try expectPythonCallUnresolved(&snapshot, "call_dynamic_setattr", "keep", "dynamic dispatch");
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_dyn_dict, dyn_dict_keep.?));
-    try expectPythonCallUnresolved(&snapshot, "call_dynamic_dict", "keep", "lets an instance or itself reach code");
+    try expectPythonCallUnresolved(&snapshot, "call_dynamic_dict", "keep", "dynamic dispatch");
 
     // P1-2 & P2-2: submodule fallback soundness + `from . import sub` support.
     const ga_ping = snapshot.findDefinition("pkg_ga/sub.py", "ping").?;
@@ -3301,18 +3295,18 @@ test "python round-4 regressions: __class__ super, stub class vs runtime, ancest
         if (std.mem.eql(u8, path, "stub_ok_pkg/__init__.py") and std.mem.eql(u8, cls, "sub") and std.mem.eql(u8, ename, "ping")) ok_runtime_ping = e;
     }
 
-    // P1-1: `__class__` mutation in `__init__` or in caller blocks both `x.pick()` and `super(Anchor, x).pick()`.
+    // P1-1: neither `x.pick()` nor `super(Anchor, x).pick()` selects a method, with or without a `__class__` write.
     const probe_mut_super = pythonDefinition(&snapshot, "probe_mutating_super", "function").?;
     const probe_caller_mut = pythonDefinition(&snapshot, "probe_caller_mutates_class", "function").?;
     const probe_clean_super = pythonDefinition(&snapshot, "probe_clean_super", "function").?;
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_mut_super, mut_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_mut_super, left_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_caller_mut, left_pick.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_clean_super, clean_pick.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_clean_super, left_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_clean_super, clean_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_clean_super, left_pick.?));
 
     // P1-2: stub-exported `class sub` with competing `sub = Other()` in `.py` blocks runtime `CALLS`
-    // while keeping type-annotation `REFERENCES`; confirmed companion `.py` class still resolves.
+    // while keeping type-annotation `REFERENCES`. A matching class is dynamic dispatch as well.
     const bad_stub_cls = snapshot.findDefinition("stub_cls_pkg/__init__.pyi", "sub").?;
     const probe_stub_mismatch = pythonDefinition(&snapshot, "probe_stub_mismatch", "function").?;
     const probe_stub_match = pythonDefinition(&snapshot, "probe_stub_match", "function").?;
@@ -3323,7 +3317,7 @@ test "python round-4 regressions: __class__ super, stub class vs runtime, ancest
         .target = bad_stub_cls.id,
         .resolution = .fact,
     }));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_stub_match, ok_runtime_ping.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_stub_match, ok_runtime_ping.?));
 
     // P1-3: ordinary `anc.py` blocks `from anc.nested import sub`, `from anc.nested.sub import ping`,
     // and `import anc.nested.sub`, while real package hierarchy `ok_pkg.nested.sub` resolves.
@@ -3334,8 +3328,7 @@ test "python round-4 regressions: __class__ super, stub class vs runtime, ancest
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_blocked_anc, anc_sub_ping));
     try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_ok_nested, ok_sub_ping));
 
-    // P1-4: `for` and `match` aliases of `self` let the instance escape, which
-    // blocks `keep()` too (accepted coverage boundary).
+    // P1-4: neither do `for` and `match` aliases of `self`.
     const call_for = pythonDefinition(&snapshot, "call_for_alias", "function").?;
     const call_match = pythonDefinition(&snapshot, "call_match_alias", "function").?;
     const call_match_cls = pythonDefinition(&snapshot, "call_match_class_alias", "function").?;
@@ -3346,19 +3339,18 @@ test "python round-4 regressions: __class__ super, stub class vs runtime, ancest
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_match_cls, match_cls_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_match_cls, match_cls_keep.?));
 
-    // P2-5: unrelated `setattr(target, ...)` and read-only `vars(self).get(...)` keep exact calls,
-    // while escaped/mutated `vars(self)` stays blocked and static `setattr(self, "pick", ...)` blocks only `pick`.
+    // P2-5: attribute writes and reads on the instance make no difference.
     const call_unrel = pythonDefinition(&snapshot, "call_unrelated_setattr", "function").?;
     const call_ro_vars = pythonDefinition(&snapshot, "call_readonly_vars", "function").?;
     const call_esc_vars = pythonDefinition(&snapshot, "call_escaped_vars", "function").?;
     const call_mut_vars = pythonDefinition(&snapshot, "call_mutated_vars", "function").?;
     const call_stat_self = pythonDefinition(&snapshot, "call_static_setattr_self", "function").?;
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_unrel, unrel_pick.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_ro_vars, ro_vars_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_unrel, unrel_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_ro_vars, ro_vars_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_esc_vars, esc_vars_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_mut_vars, mut_vars_pick.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_stat_self, stat_self_pick.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_stat_self, stat_self_keep.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_stat_self, stat_self_keep.?));
 }
 
 fn indexElixir(analyzer: *Analyzer, graph: *core.Graph, path: []const u8, source: []const u8) !core.reconcile.Outcome {

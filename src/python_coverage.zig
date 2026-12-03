@@ -62,7 +62,8 @@ pub fn classifyExplanation(explanation: []const u8) Bucket {
     {
         return .external_or_builtin;
     }
-    if (std.mem.indexOf(u8, explanation, "import *") != null or
+    if (std.mem.indexOf(u8, explanation, "dynamic dispatch") != null or
+        std.mem.indexOf(u8, explanation, "import *") != null or
         std.mem.indexOf(u8, explanation, "__all__") != null or
         std.mem.indexOf(u8, explanation, "TYPE_CHECKING") != null or
         std.mem.indexOf(u8, explanation, "rebound") != null or
