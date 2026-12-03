@@ -2760,9 +2760,24 @@ test "python P2-1: allocation failure during class member indexing has no double
         \\    def work(self):
         \\        return self.item
         \\
+        \\class Plain:
+        \\    def __init__(self):
+        \\        self.v = self.w
+        \\    def pick(self):
+        \\        return self.v
+        \\
         \\def run():
         \\    w = Widget()
         \\    w.work()
+        \\    p = Plain()
+        \\    p.a = 1
+        \\    p.pick()
+        \\    f = lambda: print(p, p.pick)
+        \\    for _i in (1, 2):
+        \\        super(Plain, p).pick()
+        \\    return f
+        \\
+        \\print(Widget, helper.Other)
         \\
     ;
     const input: contract.FrontendInput = .{ .unit = .{
@@ -2950,17 +2965,18 @@ test "python round-3 regressions: ctor assignment ordering, submodule fallback, 
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_super_no_arg, left_pick.?));
     try expectPythonCallUnresolved(&snapshot, "probe_super_class_no_arg", "pick", "without an explicit instance argument");
 
-    // P1-3: `alias = self; alias.pick = ...` blocks `a.pick()` while keeping `a.keep()` resolved;
-    // `setattr` and `alias.__dict__[...]` block all instance method calls on the class.
+    // P1-3: `alias = self`, `setattr` with a computed name, and `alias.__dict__[...]`
+    // let the instance escape, which blocks every method call on the class
+    // (accepted coverage boundary, Plan 029 review round 6 decision 4).
     const call_aliased = pythonDefinition(&snapshot, "call_aliased", "function").?;
     const call_dyn_setattr = pythonDefinition(&snapshot, "call_dynamic_setattr", "function").?;
     const call_dyn_dict = pythonDefinition(&snapshot, "call_dynamic_dict", "function").?;
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_aliased, aliased_pick.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_aliased, aliased_keep.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_aliased, aliased_keep.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_dyn_setattr, dyn_setattr_keep.?));
-    try expectPythonCallUnresolved(&snapshot, "call_dynamic_setattr", "keep", "bound locally");
+    try expectPythonCallUnresolved(&snapshot, "call_dynamic_setattr", "keep", "lets an instance or itself reach code");
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_dyn_dict, dyn_dict_keep.?));
-    try expectPythonCallUnresolved(&snapshot, "call_dynamic_dict", "keep", "mutates instance attributes dynamically");
+    try expectPythonCallUnresolved(&snapshot, "call_dynamic_dict", "keep", "lets an instance or itself reach code");
 
     // P1-2 & P2-2: submodule fallback soundness + `from . import sub` support.
     const ga_ping = snapshot.findDefinition("pkg_ga/sub.py", "ping").?;
@@ -3318,16 +3334,17 @@ test "python round-4 regressions: __class__ super, stub class vs runtime, ancest
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_blocked_anc, anc_sub_ping));
     try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_ok_nested, ok_sub_ping));
 
-    // P1-4: `for` and `match` aliases of `self` block overridden `pick()` while keeping `keep()`.
+    // P1-4: `for` and `match` aliases of `self` let the instance escape, which
+    // blocks `keep()` too (accepted coverage boundary).
     const call_for = pythonDefinition(&snapshot, "call_for_alias", "function").?;
     const call_match = pythonDefinition(&snapshot, "call_match_alias", "function").?;
     const call_match_cls = pythonDefinition(&snapshot, "call_match_class_alias", "function").?;
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_for, for_pick.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_for, for_keep.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_for, for_keep.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_match, match_pick.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_match, match_keep.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_match, match_keep.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_match_cls, match_cls_pick.?));
-    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_match_cls, match_cls_keep.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_match_cls, match_cls_keep.?));
 
     // P2-5: unrelated `setattr(target, ...)` and read-only `vars(self).get(...)` keep exact calls,
     // while escaped/mutated `vars(self)` stays blocked and static `setattr(self, "pick", ...)` blocks only `pick`.

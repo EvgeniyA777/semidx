@@ -74,6 +74,22 @@ fail-closed guarantees:
      and `REFERENCES` into `fact`, `ambiguous`, `open_hierarchy`,
      `external_or_builtin`, `dynamic_or_shadowed`, and `other_unresolved`.
 
+7. **Confinement of instances and classes** (added 2026-12-02 after
+   [review round 6](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#step-2-review-decisions)):
+   - A method call on a constructed instance or a class is a fact only while
+     `src/frontends/python_confinement.zig` recognizes every use of the receiver
+     parameter in the MRO, of the local instance before the call, and of the class
+     in its own and the calling unit. An unrecognized use leaves the call
+     unresolved.
+   - A unit that changes or leaks a class it does not name (`type(x)`,
+     `x.__class__`, `C.__mro__`) opens every class it declares, and leaves the
+     method calls it contains unresolved.
+   - Any bare `self` opens the whole class, including in a method that never
+     runs. This is the accepted initial coverage boundary.
+   - Changes made by other units, frame, closure-cell, or garbage-collector
+     introspection, and rebinding of `builtins` stay outside, as in
+     [ADR 015](015_add_minimal_python_frontend.md#the-boundary-of-exactness).
+
 ## Consequences
 
 - No shared-core entity or relationship kinds are added (`CORE.md` unchanged).

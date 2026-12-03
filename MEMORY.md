@@ -146,8 +146,8 @@ documents that own history, rationale, and evidence.
   namespaces, and container-member targets stay unresolved
   ([capability matrix](docs/spec/capability_matrix.md#zig)).
 - Python (Level 4, [ADR 024](docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md), [ADR 025](docs/adr/025_python_mro_super_typed_receivers_and_reexports.md), [ADR 026](docs/adr/026_python_type_checking_generics_stubs_and_coverage.md)):
-  `.py`/`.pyi` (PEP 484 precedence), PEP 420, `python_modules` + `python_hierarchy`
-  (C3 MRO on exact class/constructor/`super(Anchor, exact)` receivers, `Protocol`/`ABC`/`Generic`),
+  `.pyi` as type evidence and `.py` as runtime evidence, PEP 420, `python_modules` + `python_hierarchy`
+  (C3 MRO on exact receivers whose instance and classes stay confined, `python_confinement`),
   `if TYPE_CHECKING:`, `TypeAlias`, type/base/decorator `REFERENCES`, `python_coverage`
   ([capability matrix](docs/spec/capability_matrix.md#python)).
 - Elixir covers `defmodule`, `defprotocol`, single/inline/multi-target `defimpl`,

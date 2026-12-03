@@ -309,8 +309,8 @@ pub fn aspectsOf(
             const bc = entity.extension.get(python_hierarchy.bases_closed_key) orelse "";
             const sh = entity.extension.get(python_hierarchy.shadowed_members_key) orelse "";
             const ia = entity.extension.get(python_hierarchy.instance_assigned_key) orelse "";
-            const da = entity.extension.get(python_hierarchy.dynamic_instance_attrs_key) orelse "";
-            const mc = entity.extension.get(python_hierarchy.mutates_class_key) orelse "";
+            const da = entity.extension.get(python_hierarchy.receiver_open_key) orelse "";
+            const mc = entity.extension.get(python_hierarchy.receiver_reads_key) orelse "";
             const ig = entity.extension.get(python_hierarchy.inherits_generic_key) orelse "";
             const detail = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}|{s}|{s}", .{ bc, sh, ia, da, mc, ig });
             defer gpa.free(detail);

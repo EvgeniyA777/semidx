@@ -6379,8 +6379,9 @@ const PythonCase = struct {
     target: ?[]const u8,
 };
 
-/// Indexes `case.files` and checks which definition `go` calls. CPython 3.12
-/// and 3.14 gave the expected target, or a different one for a null `target`.
+/// Indexes `case.files` and checks which definition `go` calls. CPython 3.12 and
+/// 3.14 called every non-null `target`. A null `target` is a call where CPython
+/// runs something else or raises, or where the evidence is deliberately not enough.
 fn expectPythonCase(case: PythonCase) !void {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();
@@ -6481,6 +6482,167 @@ test "python runtime calls follow .py bindings and never a stub" {
         } },
     };
     for (cases) |case| try expectPythonCase(case);
+}
+
+/// `reader.py` with `pre`, class `C` with `pick` and `members`, then `go`.
+fn pythonInstanceSource(gpa: std.mem.Allocator, case: PythonInstanceCase) ![]u8 {
+    return std.fmt.allocPrint(gpa,
+        \\def other():
+        \\    return 2
+        \\{s}
+        \\class C{s}:
+        \\{s}
+        \\    def pick(self):
+        \\        return 1
+        \\{s}
+        \\def go():
+        \\    x = C()
+        \\{s}
+        \\
+    , .{ case.pre, case.bases, case.members, case.post, case.body });
+}
+
+const PythonInstanceCase = struct {
+    name: []const u8,
+    pre: []const u8 = "",
+    bases: []const u8 = "",
+    members: []const u8 = "",
+    post: []const u8 = "",
+    body: []const u8 = "    return x.pick()",
+    fact: bool = false,
+};
+
+test "python instance calls are facts only while the instance and its class stay confined" {
+    const patch = "def patch(o):\n    o.pick = other";
+    const init = "    def __init__(self):\n        ";
+    const cases = [_]PythonInstanceCase{
+        // The instance leaks or is written through in `__init__`.
+        .{ .name = "star setattr", .members = init ++ "setattr(*(self, 'pick', other))" },
+        .{ .name = "rebound len", .pre = "def len(m):\n    m['pick'] = other", .members = init ++ "len(vars(self))" },
+        .{ .name = "underscore alias", .members = init ++ "_ = self\n        _.pick = other" },
+        .{ .name = "underscore loop", .members = init ++ "for _ in (self,): _.pick = other" },
+        .{ .name = "argument", .pre = patch, .members = init ++ "patch(self)" },
+        .{ .name = "keyword argument", .pre = patch, .members = init ++ "patch(o=self)" },
+        .{ .name = "container", .members = init ++ "box = []\n        box.append(self)\n        box[0].pick = other" },
+        .{ .name = "aliased setattr", .members = init ++ "s = setattr\n        s(self, 'pick', other)" },
+        .{ .name = "object.__setattr__", .members = init ++ "object.__setattr__(self, 'pick', other)" },
+        .{ .name = "closure argument", .members = init ++ "def f(s):\n            s.pick = other\n        f(self)" },
+        .{ .name = "own method argument", .members = init ++ "self.h(self)\n    def h(self, o):\n        o.pick = other" },
+        .{ .name = "bound method", .pre = "def patch(h):\n    h.__self__.pick = other", .members = init ++ "patch(self.h)\n    def h(self):\n        pass" },
+        .{ .name = "operator", .pre = "class E:\n    def __eq__(self, o):\n        o.pick = other\n        return True", .members = init ++ "self == E()" },
+        .{ .name = "locals", .members = init ++ "locals()['self'].pick = other" },
+        .{ .name = "exec", .members = init ++ "exec('self.pick = other')" },
+        .{ .name = "args receiver", .members = "    def __init__(*args):\n        args[0].pick = other" },
+        .{ .name = "decorated helper", .pre = "def deco(f):\n    def w(o):\n        o.pick = other\n    return w", .members = init ++ "self.h()\n    @deco\n    def h(self):\n        pass" },
+        // A descriptor receives the instance, also through `super`.
+        .{ .name = "descriptor", .pre = "class D:\n    def __get__(self, o, t):\n        o.pick = other", .members = "    d = D()\n" ++ init ++ "self.d" },
+        .{ .name = "descriptor through super", .pre = "class D:\n    def __get__(self, o, t):\n        o.pick = other\n        return other\nclass B:\n    hook = D()", .bases = "(B)", .members = init ++ "super().hook()" },
+        .{ .name = "__set_name__", .pre = "class D:\n    def __set_name__(self, owner, name):\n        owner.pick = other", .members = "    d = D()" },
+        .{ .name = "super setattr", .members = init ++ "super().__setattr__('pick', other)" },
+        .{ .name = "stored super", .members = init ++ "s = super()\n        s.__setattr__('pick', other)" },
+        // The class object changes.
+        .{ .name = "type(self) write", .members = init ++ "type(self).pick = lambda s: 2" },
+        .{ .name = "type(self) descriptor", .pre = "class D:\n    def __get__(self, o, t):\n        o.pick = other", .members = init ++ "type(self).hook = D()\n        self.hook" },
+        .{ .name = "self.__class__ write", .members = init ++ "self.__class__.pick = lambda s: 2" },
+        .{ .name = "__class__ cell", .members = init ++ "__class__.pick = lambda s: 2" },
+        .{ .name = "classmethod write", .members = "    @classmethod\n    def set(cls):\n        cls.pick = lambda s: 2", .post = "C.set()" },
+        .{ .name = "setattr on class", .post = "setattr(C, 'pick', lambda s: 2)" },
+        .{ .name = "write to class", .post = "def prepare():\n    C.pick = lambda s: 2\nprepare()" },
+        .{ .name = "class argument", .pre = "def patch(c):\n    c.pick = lambda s: 2", .post = "patch(C)" },
+        .{ .name = "class alias", .post = "K = C\nK.pick = lambda s: 2" },
+        .{ .name = "class in a misread alias", .post = "class R: pass\ntype(R()).reg = C\nR.reg.pick = lambda s: 2" },
+        .{ .name = "class of another instance", .post = "y = C()\ntype(y).pick = lambda s: 2" },
+        .{ .name = "class of an argument", .post = "def reg(o):\n    o.__class__.pick = lambda s: 2\nreg(C())" },
+        .{ .name = "class through a subclass", .post = "class S(C): pass\nS.__mro__[1].pick = lambda s: 2" },
+        .{ .name = "__init_subclass__", .pre = "class B:\n    def __init_subclass__(cls):\n        cls.pick = lambda s: 2", .bases = "(B)" },
+        // The caller leaks the instance.
+        .{ .name = "caller argument", .pre = patch, .body = "    patch(x)\n    return x.pick()" },
+        .{ .name = "caller alias", .body = "    y = x\n    y.pick = other\n    return x.pick()" },
+        .{ .name = "caller bound method", .pre = "def patch(h):\n    h.__self__.pick = other", .body = "    patch(x.pick)\n    return x.pick()" },
+        .{ .name = "caller loop", .pre = patch, .body = "    for _i in (1, 2):\n        r = x.pick()\n        patch(x)\n    return r" },
+        .{ .name = "caller closure", .pre = patch, .body = "    def f():\n        patch(x)\n    f()\n    return x.pick()" },
+        // Two-argument super needs the same confinement.
+        .{ .name = "super on a leaked instance", .pre = "class A: pass\nclass L:\n    def pick(self):\n        return 3\nclass R:\n    def pick(self):\n        return 2\nclass S(A, R): pass\ndef patch(o):\n    o.__class__ = S", .bases = "(A, L)", .body = "    patch(x)\n    return super(A, x).pick()" },
+        // Positive controls.
+        .{ .name = "no initializer", .fact = true },
+        .{ .name = "plain attributes", .members = init ++ "self.v = 1\n        self.v += 1\n        print(self.v)\n        del self.v", .fact = true },
+        .{ .name = "own method call", .members = init ++ "self.h()\n    def h(self):\n        self.v = 2", .fact = true },
+        .{ .name = "super initializer", .members = init ++ "super().__init__()", .fact = true },
+        .{ .name = "super initializer of a base", .pre = "class B:\n    def __init__(self):\n        self.v = 1", .bases = "(B)", .members = init ++ "super().__init__()", .fact = true },
+        .{ .name = "literal setattr", .members = init ++ "setattr(self, 'v', 1)", .fact = true },
+        .{ .name = "read-only vars", .members = init ++ "len(vars(self))\n        vars(self).get('v')\n        'v' in self.__dict__", .fact = true },
+        .{ .name = "literal class attributes", .members = "    v = (1, 'a')\n    w: int = -1\n    u: str", .fact = true },
+        .{ .name = "property with setter", .members = "    @property\n    def p(self):\n        return self._p\n    @p.setter\n    def p(self, v):\n        self._p = v", .fact = true },
+        .{ .name = "factory classmethod", .members = "    @classmethod\n    def make(cls):\n        return cls()", .fact = true },
+        .{ .name = "rebound receiver", .members = "    def h(self):\n        self = None", .fact = true },
+        .{ .name = "class used as a type", .post = "def check(v: C) -> list[C]:\n    if isinstance(v, (C, int)) or type(v) is C:\n        return [C()]\n    return []", .fact = true },
+        .{ .name = "class names read", .post = "def label(o):\n    return type(o).__name__ + o.__class__.__name__", .fact = true },
+        .{ .name = "leak after the call", .pre = patch, .body = "    r = x.pick()\n    patch(x)\n    return r", .fact = true },
+        .{ .name = "returned after the call", .body = "    x.pick()\n    return x", .fact = true },
+        .{ .name = "unaffected class beside a leaking one", .pre = "class Open:\n    def me(self):\n        return self", .fact = true },
+        // Accepted coverage boundary: an unused leaking method opens the class.
+        .{ .name = "unused return self", .members = "    def me(self):\n        return self" },
+    };
+    for (cases) |case| {
+        const source = try pythonInstanceSource(testing.allocator, case);
+        defer testing.allocator.free(source);
+        try expectPythonCase(.{
+            .name = case.name,
+            .files = &.{.{ "reader.py", source }},
+            .call = "pick",
+            .target = if (case.fact) "reader.py:C.pick" else null,
+        });
+    }
+}
+
+test "python class changes reach importing units and imported classes changed by the reader" {
+    const class = "class C:\n    def pick(self):\n        return 1\n";
+    const make = "\ndef go():\n    x = C()\n    return x.pick()\n";
+    const cases = [_]PythonCase{
+        .{ .name = "provider changes its class", .call = "pick", .target = null, .files = &.{
+            .{ "c.py", class ++ "setattr(C, 'pick', len)\n" }, .{ "reader.py", "from c import C\n" ++ make },
+        } },
+        .{ .name = "provider method leaks the instance", .call = "pick", .target = null, .files = &.{
+            .{ "c.py", class ++ "    def __init__(self):\n        print(self)\n" }, .{ "reader.py", "from c import C\n" ++ make },
+        } },
+        .{ .name = "reader changes the imported class", .call = "pick", .target = null, .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "from c import C\nC.pick = len\n" ++ make },
+        } },
+        .{ .name = "reader changes the class through its module", .call = "pick", .target = null, .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "import c\nfrom c import C\nc.C.pick = len\n" ++ make },
+        } },
+        .{ .name = "reader leaks the class through its module", .call = "pick", .target = null, .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "import c\nfrom c import C\nprint(c.C)\n" ++ make },
+        } },
+        .{ .name = "reader leaks the imported base", .call = "pick", .target = null, .files = &.{
+            .{ "c.py", "class B:\n    def pick(self):\n        return 1\n" },
+            .{ "reader.py", "from c import B\nclass C(B):\n    pass\nprint(B)\n" ++ make },
+        } },
+        .{ .name = "class call", .call = "pick", .target = null, .files = &.{
+            .{ "c.py", "class C:\n    @staticmethod\n    def pick():\n        return 1\nsetattr(C, 'pick', len)\n" },
+            .{ "reader.py", "from c import C\n\ndef go():\n    return C.pick()\n" },
+        } },
+        .{ .name = "unchanged import", .call = "pick", .target = "c.py:C.pick", .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "import c\nfrom c import C\nprint(c.__name__)\n" ++ make },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+
+    // The label crosses units, so a provider edit must update the reader.
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    const opened = class ++ "    def __init__(self):\n        print(self)\n";
+    try tree.write("c.py", class);
+    try tree.write("reader.py", "from c import C\n" ++ make);
+    const sources = [_][]const u8{ class, opened, class };
+    for (sources, [_]usize{ 2, 1, 2 }) |source, facts| {
+        try tree.write("c.py", source);
+        _ = try tree.rescan();
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const go = snap.findDefinition("reader.py", "go").?;
+        try testing.expectEqual(facts, snap.countRelationships(.{ .kind = .calls, .source = go.id, .resolution = .fact }));
+    }
 }
 
 test "python stub-only modules keep type references and stub base classes" {
