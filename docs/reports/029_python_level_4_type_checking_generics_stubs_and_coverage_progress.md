@@ -1530,10 +1530,16 @@ that evidence.
 
 ## Fix cycle 9, 2026-12-03
 
-Status: fixed, pending review, commit `d78c36d`.
+Status: fixed, pending the acceptance review. Commits `d78c36d` and `aa095be`. `34cc176`
+belongs to the [3.15.2 check](#cpython-3152-check-2026-12-03).
+
+The [acceptance boundary](#acceptance-boundary-agreed-2026-12-03) was committed while this
+cycle was under way and was read only after `52118f1`. `aa095be` aligns the work with it.
+The numbers below are for `aa095be`, unless a row says otherwise.
 
 Each finding was reproduced with CPython 3.12.2 and 3.14.3 beside the graph, in a set of
-81 probes with neighbors and controls. They showed more false facts on `c71182b` with the same causes.
+81 probes with neighbors and controls. The round 9 reproductions ran on the `e60acd8`
+source and on the fixed build. They showed more false facts on `c71182b` with the same causes.
 
 ### Findings and rules
 
@@ -1541,7 +1547,8 @@ Each finding was reproduced with CPython 3.12.2 and 3.14.3 beside the graph, in 
 | --- | --- | --- | --- |
 | [Round 9](#round-9-findings) 1, NFKC | Identifiers are compared as bytes | A unit with an identifier that NFKC may change has open names, like a unit with `import *` | Fixed by withholding |
 | [Round 9](#round-9-findings) 2, `Optional` | The stdlib shortcuts looked only at module bindings | `KnownNames` answers every stdlib and builtin shortcut from the scope that reads the name | Fixed |
-| [Round 9](#round-9-findings) 3, dotted import | The root was treated as bound whatever the path held | `import a.b` binds `a` only if each module on the path parses and `a.b` is a runtime module or a directory | Fixed |
+| [Round 9](#round-9-findings) 3, dotted import | The root was treated as bound whatever the path held | `import a.b` binds `a` only if each module on the path parses and `a.b` is a `.py` module or a namespace package with a `.py` unit below it | Fixed |
+| Self-review, P1: path over two source roots | `pkg/__init__.py` at the root and `src/pkg/sub.py` counted as one package, while CPython raises `ModuleNotFoundError` | A path through a regular package stays in its source root. This also covers `from pkg.sub import f`, aliases, and re-exports | Found and fixed |
 | Self-review, P1: indexed module with a stdlib name | `typing.py`, `dataclasses.py`, or `functools.py` in the index was taken for the stdlib | The shortcuts need the name to be absent from the index | Found and fixed |
 | Self-review, P1: `A \| None` with a metaclass `__or__` | The wrapper was removed without asking the class | The class hierarchy must be closed | Found and fixed |
 | Self-review, P1: wrapper around an alias | `X: TypeAlias = Box` and then `X[int]` recorded the reference before the check | The check runs where the reference is recorded, with the wrappers of every alias on the way | Found and fixed |
@@ -1554,10 +1561,12 @@ CPython 3.12 and 3.14 raise `TypeError` there, so the fixture now subscripts the
 
 ### Invalidation
 
-`import a.b` also reads the member key `a.b/`, which the units that establish the
-member carry. Adding, removing, or moving a module or a directory reaches the readers.
-The edit tests compare eleven such steps with a fresh index, and three steps each for a
-`functools.py` that appears and leaves and for a normalized parameter name.
+`import a.b` also reads the member key `a.b/`, which the units at or below the member
+carry. Adding, removing, or moving a module or a directory reaches the readers. Every
+edit test compares `sync` with a fresh index after each step. They cover the load path,
+a `functools.py` that appears and leaves, a parameter, a duplicate definition, and a
+package member under an equivalent spelling, and the bindings that shadow `Optional` and
+`typing`.
 
 ### Two defects of this cycle, fixed before the commit
 
@@ -1593,28 +1602,42 @@ No identifier that NFKC changes was found in about 37,000 local Python files, ex
 two of CPython's own tests.
 
 Cold indexing, five runs each, median: 1.99 s before and 2.04 s after on the installed
-packages, 1.86 s and 1.95 s on the standard library.
+packages, 1.86 s and 1.93 s on the standard library.
+
+The table was taken before `aa095be`. That commit changed no relationship on click and rich
+and no fact or unresolved total on the two large corpora.
 
 ### Verification
 
 | Check | Result |
 | --- | --- |
-| New tests on the `c71182b` source | All four integration tests fail |
+| New tests on the `c71182b` source | The four integration tests of `d78c36d` fail. The tests added later were not run there |
 | `zig fmt --check build.zig src tests` | Passed |
-| `zig build test test-mcp preview-gate --summary all` | Exit 0, 37/37 steps, 448 tests passed, 2 skipped. Zig 0.16.0 |
+| `zig build test test-mcp preview-gate --summary all` | Exit 0, 37/37 steps, 450 tests passed, 2 skipped. Zig 0.16.0 |
 | The stable character table against `unicodedata` 15.0.0 and 16.0.0 | 27 ranges, about 83,000 identifier characters, none unstable. NFKC changed none of 300,000 random strings |
 | ReleaseSafe build over the four corpora | Exit 0 |
 | Cycle 8 probes on both builds | Same output, except the wording of one reason |
 | [Plan 030 baseline](030_python_method_call_candidates_progress.md#results) | Both query sets give the same output as before |
 
+### Against the acceptance boundary
+
+| Check | Evidence in `tests/vertical_slice_test.zig` |
+| --- | --- |
+| Name binding | "python names that Unicode normalization may change are never facts", with edits of all three places. The round 8 private-name shadows and the attribute receiver are in "python names bound in an enclosing scope hide module bindings under their runtime spelling" |
+| Dotted import | "python import of a dotted module binds its root only when the module is there", with `from pkg.sub import ping`, the namespace path, and edits. Both round 8 package cases are in "python dotted imports follow the attributes package initializers leave" |
+| Annotation scope | "python type wrappers mean the stdlib name only where the annotation reads it" and "python edits that shadow Optional remove the type reference and match a fresh index" |
+| Existing method boundary | "python method calls stay unresolved in every known counterexample and control" and "python method dispatch forms keep a call, a name, and a reason across edits", both unchanged |
+
 ### For review
 
 - A changeable identifier anywhere in a unit withholds all of its module names, also
   names that it cannot spell. ADR 026 gives the reason.
-- `import pkg.sub` with `pkg/__init__.py` at the root and `pkg/sub.py` under `src/`
-  still counts as one package. CPython raises `ModuleNotFoundError`. This comes from the
-  merged roots of [ADR 024](../adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md),
-  reproduces on `e60acd8`, and is open.
+- A directory that holds only stubs is importable in CPython, and `pkg.ping()` after
+  `import pkg.sub` would be correct there. It is withheld, because the boundary and ADR 026
+  accept no stub as runtime evidence. The same directory does contest a package name.
+- Three changes go past the boundary's minimum. A non-ASCII module path that NFKC keeps now
+  resolves, which the contested-name rule needed. `X | None` asks the class hierarchy.
+  Wrappers are checked through aliases. Each closes a false fact reproduced on CPython.
 - A submodule that raises while it runs also leaves `a` unbound. Source evidence does
   not settle that in general, and it is not checked.
 - Source in an encoding other than UTF-8 was not probed.
@@ -1631,7 +1654,7 @@ used.
 
 | Scenario set | Result |
 | --- | --- |
-| Tables in `tests/vertical_slice_test.zig` at `f5bdf85`: 162 cases, 54 states of the edit tests, 20 wrapper annotations, 8 scope annotations | 3.14.3 and 3.15.2 give the same calls, exceptions, and annotations in all 244. Each recorded call target that a Python frame can show was called, 61 on each version. A class without `__init__` has no frame, and one edit state has no reader yet |
+| Tables in `tests/vertical_slice_test.zig` at `aa095be`: 171 cases, 69 states of the edit tests, 20 wrapper annotations, 8 scope annotations | 3.14.3 and 3.15.2 give the same calls, exceptions, and annotations in 267 of 268. The difference is the `__lazy_modules__` case below, which the graph withholds. Each recorded call target that a Python frame can show was called, 69 on each of 3.12.2, 3.14.3, and 3.15.2. A class without `__init__` has no frame, and one edit state has no reader yet |
 | 143 probes of cycles 8 and 9 | Same outcome. Four differ in text: import machinery frames, the `repr` of an alias, an error hint, and a fake `functools.py` that breaks other stdlib imports earlier on 3.15. The graph withholds that call |
 | Stable identifier ranges against `unicodedata` 17.0.0 | No unstable character in 27 ranges |
 | Standard library of 3.15.2 without its tests, 694 files | 27 files end as `analysis_failed`. All 27 use `lazy import` or `lazy from`. On 3.14.3 none of 656 files fails |
@@ -1660,8 +1683,7 @@ Any unit that uses the keyword loses all its Python facts until the grammar cove
 fact. Fixed in `34cc176`: an initializer with `__lazy_modules__` no longer counts as
 loading the submodule first, so the name is contested. The same re-export without
 `import pkg.sub` is correct on 3.15 and is withheld too. No file in the four corpora uses
-`__lazy_modules__`. The scenario was added to the tables after the run above and was
-checked on 3.14.3 and 3.15.2 with a separate probe.
+`__lazy_modules__`.
 
 ### Not established
 
