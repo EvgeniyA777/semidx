@@ -1516,3 +1516,14 @@ found no regression relative to `b1dc596` in these probes.
   `unresolved_mentions` and the constructor fact.
 - The corpus relationship counts, single-run timings, and Plan 030 baseline
   comparison in cycle 8 were outside this verification.
+
+## Acceptance boundary agreed, 2026-12-03
+
+After nine reviews and eight reviewed fix cycles, the operator agreed to set
+the [final acceptance boundary](../plans/029_python_level_4_type_checking_generics_stubs_and_coverage.md#final-acceptance-boundary)
+before the next correction. Both round 8 reproductions pass. The three
+[round 9 findings](#round-9-findings) reproduced on the earlier revision and
+remain open for the next fix cycle. The plan now names the evidence required
+to publish a fact, paired positive controls, edit checks, and the stop rule
+for the independent acceptance review. Acceptance remains `blocked` pending
+that evidence.
