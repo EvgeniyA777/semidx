@@ -52,7 +52,9 @@ focused repro.
    before deciding whether to accept the implementation or mark a finding
    fixed. Use the
    [progress log policy](../../../docs/agent-policy/documentation.md#progress-logs)
-   to record the assessment and its evidence.
+   to record the assessment and its evidence. Follow the
+   [review fix cycle policy](../../../docs/agent-policy/documentation.md#review-fix-cycles)
+   for follow-up reviews and final acceptance.
 
 For changes to hooks, MCP launchers, or agent permissions, trace the changed
 entry from its trigger to the executable and arguments. Check which directory

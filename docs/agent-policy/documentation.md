@@ -354,6 +354,23 @@ repo-local skill instead of growing this policy section.
 - Do not leave progress logs as stale checklists. Label backfilled entries as
   historical notes instead of pretending they were updated live.
 
+### Review Fix Cycles
+
+Track fix cycles in the progress log or standalone review report for the
+reviewed work. Count one cycle for each set of review fixes followed by a
+review. The initial review starts the count at zero.
+
+For each follow-up review, record the reviewed revision, the outcome of the
+original reproductions, and the reasons for another cycle when one is needed.
+Record whether a reported finding remains open, the fix introduced a
+regression, or the review uncovered a previously unrecorded defect that
+already existed. Use evidence from the previous revision to distinguish
+regressions from existing defects and record uncertainty when the origin is
+unknown.
+
+At acceptance, record the accepted revision and the total number of completed
+fix cycles.
+
 ## Follow-up Reports
 
 - Store accepted deferred findings under `docs/followups/`; keep
