@@ -179,6 +179,7 @@ const TypeAliasEntry = struct {
 const DecoratedItem = struct {
     entity_index: u32,
     outer: ts.Node,
+    class_name: ?[]const u8 = null,
 };
 
 const ModuleScope = struct {
@@ -202,6 +203,22 @@ const ModuleScope = struct {
     open_imports: []const ClassId = &.{},
     /// This unit changes or leaks a class without naming it, so any class may be it.
     reaches_unnamed_class: bool = false,
+    /// The class whose body lexically contains the analyzed code.
+    class_name: ?[]const u8 = null,
+
+    fn within(self: ModuleScope, class_name: ?[]const u8) ModuleScope {
+        var scoped = self;
+        scoped.class_name = class_name;
+        return scoped;
+    }
+
+    /// The name CPython looks up for a written identifier or attribute: a
+    /// private name (`__f`) inside class `C` is `_C__f`.
+    fn runtimeName(self: ModuleScope, builder: *contract.BatchBuilder, name: []const u8) ![]const u8 {
+        const class = std.mem.trimStart(u8, self.class_name orelse return name, "_");
+        if (class.len == 0 or !std.mem.startsWith(u8, name, "__") or std.mem.endsWith(u8, name, "__")) return name;
+        return builder.print("_{s}{s}", .{ class, name });
+    }
 
     fn confinementScope(self: ModuleScope) confinement.Scope {
         return .{
@@ -1072,7 +1089,7 @@ pub fn analyze(
                 });
                 definitions += 1;
                 if (member.decorated) {
-                    try decorated_items.append(gpa, .{ .entity_index = member_index, .outer = member.outer });
+                    try decorated_items.append(gpa, .{ .entity_index = member_index, .outer = member.outer, .class_name = name });
                 }
                 try cls.methods.append(gpa, .{
                     .name = member_name,
@@ -1164,13 +1181,13 @@ pub fn analyze(
     // same-file generic fields (`field: Box[int]`) can validate `Box`'s MRO!
     for (classes.items) |*cls| {
         if (cls.statement.definition.childByFieldName("body")) |class_body| {
-            try collectClassFields(builder, module, cls, class_body);
+            try collectClassFields(builder, module.within(cls.name), cls, class_body);
         }
     }
 
     // Emit decorator `REFERENCES` for decorated definitions.
     for (decorated_items.items) |item| {
-        try emitDecoratorReferences(builder, module, item.entity_index, item.outer);
+        try emitDecoratorReferences(builder, module.within(item.class_name), item.entity_index, item.outer);
     }
 
     // Walk calls and type annotations in covered function and method bodies.
@@ -1186,8 +1203,10 @@ pub fn analyze(
         for (local_types.items) |*lt| lt.deinit(gpa);
         local_types.clearRetainingCapacity();
         try collectBindings(gpa, source, body.definition, .definition, &locals);
-        try emitFunctionTypeRefsAndCollectLocalTypes(builder, module, body, locals.items, &local_types);
-        try walkCalls(builder, module, body, locals.items, local_types.items, &uncovered);
+        const enclosing = if (body.enclosing_class_index) |index| module.findLocalClassByIndex(index) else null;
+        const scoped = module.within(if (enclosing) |cls| cls.name else null);
+        try emitFunctionTypeRefsAndCollectLocalTypes(builder, scoped, body, locals.items, &local_types);
+        try walkCalls(builder, scoped, body, locals.items, local_types.items, &uncovered);
     }
 
     // Walk calls in module-level executable statements, attributed to `file`.
@@ -2133,7 +2152,7 @@ fn resolveTypeAnnotationDepth(
     if (written.len == 0) return null;
 
     // Follow PEP 695 / PEP 613 `TypeAlias` when uniquely bound at module level.
-    if (std.mem.eql(u8, kind, "identifier") and !module.wildcard) {
+    if (std.mem.eql(u8, kind, "identifier") and !module.wildcard and std.mem.eql(u8, try module.runtimeName(builder, written), written)) {
         if ((module.binding_counts.get(written) orelse 0) == 1) {
             for (module.type_aliases) |ta| {
                 if (std.mem.eql(u8, ta.name, written)) {
@@ -2608,22 +2627,22 @@ const CallDecision = union(enum) {
 fn checkAncestorPackages(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
+    mode: python_modules.LookupMode,
     dotted_mod_name: []const u8,
 ) !?[]const u8 {
     var i: usize = 0;
     while (i < dotted_mod_name.len) : (i += 1) {
         if (dotted_mod_name[i] != '.' or i == 0) continue;
         const anc = dotted_mod_name[0..i];
-        const anc_res = module.context.lookup(anc) orelse continue;
+        const anc_res = module.context.lookup(mode, anc) orelse continue;
         switch (anc_res) {
-            .missing => {},
+            .missing, .stub_only => {},
             .ambiguous => |count| return try builder.print(
                 "{d} indexed Python modules establish ancestor `{s}`, so importing `{s}` is ambiguous",
                 .{ count, anc, dotted_mod_name },
             ),
             .unique => |au| {
                 try module.ensureProviderDependency(builder, au.unit);
-                if (au.runtime_unit) |aru| try module.ensureProviderDependency(builder, aru);
                 if (!au.is_package) {
                     return try builder.print(
                         "ancestor `{s}` is a module (not a package), blocking import of `{s}`",
@@ -2644,10 +2663,11 @@ fn resolveExternalSymbol(
     require_class: bool,
     allow_type_only: bool,
 ) !CallDecision {
-    if (try checkAncestorPackages(builder, module, mod_name)) |reason| {
+    const mode: python_modules.LookupMode = if (allow_type_only) .type else .runtime;
+    if (try checkAncestorPackages(builder, module, mode, mod_name)) |reason| {
         return .{ .unresolved = reason };
     }
-    const res = module.context.lookup(mod_name) orelse {
+    const res = module.context.lookup(mode, mod_name) orelse {
         return .{ .unresolved = try builder.print(
             "imported Python module `{s}` is not indexed in scope",
             .{mod_name},
@@ -2658,35 +2678,23 @@ fn resolveExternalSymbol(
             "imported Python module `{s}` is not indexed in scope",
             .{mod_name},
         ) },
+        .stub_only => .{ .unresolved = try builder.print(
+            "module `{s}` has only a `.pyi` stub indexed, which gives type evidence but no runtime target",
+            .{mod_name},
+        ) },
         .ambiguous => |count| .{ .unresolved = try builder.print(
             "{d} indexed Python modules establish `{s}`, so the target is ambiguous",
             .{ count, mod_name },
         ) },
         .unique => |u| blk: {
             try module.ensureProviderDependency(builder, u.unit);
-            if (u.runtime_unit) |ru| try module.ensureProviderDependency(builder, ru);
-            const mode: python_modules.LookupMode = if (allow_type_only) .type else .runtime;
-            if (mode == .runtime and u.runtime_unit == null) {
-                break :blk .{ .unresolved = try builder.print(
-                    "module `{s}` has only a `.pyi` stub indexed, which gives type evidence but no runtime target",
-                    .{mod_name},
-                ) };
-            }
-            const all_dynamic = switch (mode) {
-                .type => u.type_all_dynamic,
-                .runtime => u.runtime_all_dynamic,
-            };
-            const exports = switch (mode) {
-                .type => u.type_exports,
-                .runtime => u.runtime_exports,
-            };
-            if (all_dynamic) {
+            if (u.all_dynamic) {
                 break :blk .{ .unresolved = try builder.print(
                     "module `{s}` mutates `__all__` dynamically, so its export surface is open",
                     .{mod_name},
                 ) };
             }
-            for (exports) |exp| {
+            for (u.exports) |exp| {
                 if (!std.mem.eql(u8, exp.name, sym_name)) continue;
                 try module.ensureProviderDependency(builder, exp.provider_unit);
                 for (exp.chain_units) |cu| {
@@ -2712,15 +2720,16 @@ fn decideBareName(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
     locals: []const []const u8,
-    name: []const u8,
+    written: []const u8,
     require_class: bool,
     allow_type_only: bool,
 ) !CallDecision {
     for (locals) |local| {
-        if (std.mem.eql(u8, local, name)) {
+        if (std.mem.eql(u8, local, written)) {
             return .{ .unresolved = "a parameter or a binding in the enclosing definition has this name" };
         }
     }
+    const name = try module.runtimeName(builder, written);
     if (module.wildcard) {
         return .{ .unresolved = "the unit has a `from ... import *`, which can bind any module-level name" };
     }
@@ -2929,7 +2938,7 @@ fn decideAttribute(
         return .{ .unresolved = "attribute callee has no receiver object" };
     const attr = attr_node.childByFieldName("attribute") orelse
         return .{ .unresolved = "attribute callee has no attribute name" };
-    const attr_name = attr.text(module.source);
+    const attr_name = try module.runtimeName(builder, attr.text(module.source));
 
     // 1. `super(Anchor, exact_receiver).m(...)`:
     //    In CPython, `super()` (0-arg) and `super(Anchor, self)` dispatch on the
@@ -3094,8 +3103,9 @@ fn decideAttribute(
     var matches: u32 = 0;
     var binding: Binding = .other;
     var is_type_only = false;
+    const root_name = try module.runtimeName(builder, root_ident);
     for (module.bindings) |entry| {
-        if (!std.mem.eql(u8, entry.name, root_ident)) continue;
+        if (!std.mem.eql(u8, entry.name, root_name)) continue;
         matches += 1;
         binding = entry.binding;
         is_type_only = entry.type_only;
@@ -3131,8 +3141,9 @@ fn decideAttribute(
             return .{ .unresolved = "chained attribute access does not match an imported module path" };
         },
         .imported_from_package => |imp| {
+            const mode: python_modules.LookupMode = if (allow_type_only) .type else .runtime;
             if (std.mem.eql(u8, obj.kind(), "identifier")) {
-                if (try checkAncestorPackages(builder, module, imp.package_name)) |reason| {
+                if (try checkAncestorPackages(builder, module, mode, imp.package_name)) |reason| {
                     return .{ .unresolved = reason };
                 }
                 if (!require_class) {
@@ -3152,7 +3163,7 @@ fn decideAttribute(
                 //    `__getattr__`, dynamic `__all__`, or `import *`;
                 // 3. `pkg` does NOT bind `sub` directly to a non-submodule attribute
                 //    (whereas explicit `from . import sub` IS allowed to fall back).
-                if (module.context.lookup(imp.package_name)) |pkg_res| {
+                if (module.context.lookup(mode, imp.package_name)) |pkg_res| {
                     switch (pkg_res) {
                         .ambiguous => |count| return .{ .unresolved = try builder.print(
                             "{d} indexed Python modules establish `{s}`, so package attribute vs submodule lookup is ambiguous",
@@ -3160,7 +3171,6 @@ fn decideAttribute(
                         ) },
                         .unique => |pkg| {
                             try module.ensureProviderDependency(builder, pkg.unit);
-                            if (pkg.runtime_unit) |ru| try module.ensureProviderDependency(builder, ru);
                             if (!pkg.is_package) {
                                 return .{ .unresolved = try builder.print(
                                     "`{s}` is a module (not a package), so `{s}` cannot fall back to a submodule",
@@ -3188,7 +3198,7 @@ fn decideAttribute(
                                 ) };
                             }
                         },
-                        .missing => {},
+                        .missing, .stub_only => {},
                     }
                 }
                 return try resolveExternalSymbol(builder, module, imp.submodule_name, attr_name, require_class, allow_type_only);

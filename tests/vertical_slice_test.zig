@@ -6471,6 +6471,23 @@ test "python runtime calls follow .py bindings and never a stub" {
         .{ .name = "namespace package member", .call = "ping", .target = "ns/a.py:ping", .files = &.{
             .{ "ns/a.py", def }, .{ "reader.py", "from ns.a import ping\n\ndef go():\n    return ping()\n" },
         } },
+        // A stub neither provides nor blocks a runtime module.
+        .{ .name = "stub hook beside an empty package", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg/__init__.pyi", "def __getattr__(name: str) -> int: ...\n" },           .{ "pkg/__init__.py", "" }, .{ "pkg/sub.py", def },
+            .{ "reader.py", "from pkg import sub\n\ndef go():\n    return sub.ping()\n" },
+        } },
+        .{ .name = "stub hook beside a namespace package", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg/__init__.pyi", "sub: int\n" },                                         .{ "pkg/sub.py", def },
+            .{ "reader.py", "from pkg import sub\n\ndef go():\n    return sub.ping()\n" },
+        } },
+        .{ .name = "stub module beside a namespace package", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg.pyi", "" },                                                             .{ "pkg/sub.py", def },
+            .{ "reader.py", "from pkg.sub import ping\n\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "runtime package hook", .call = "ping", .target = null, .files = &.{
+            .{ "pkg/__init__.pyi", "" },                                                   .{ "pkg/__init__.py", "def __getattr__(name):\n    return 1\n" }, .{ "pkg/sub.py", def },
+            .{ "reader.py", "from pkg import sub\n\ndef go():\n    return sub.ping()\n" },
+        } },
         // A path that returns to a module needs proof of initialization order.
         // CPython calls `leaf.actual` in the first order and raises ImportError
         // in the second. Neither order is proved here, so both are withheld.
@@ -6642,6 +6659,39 @@ test "python class changes reach importing units and imported classes changed by
         defer snap.deinit();
         const go = snap.findDefinition("reader.py", "go").?;
         try testing.expectEqual(facts, snap.countRelationships(.{ .kind = .calls, .source = go.id, .resolution = .fact }));
+    }
+}
+
+test "python private names inside a class body resolve under their mangled spelling" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("reader.py",
+        \\def __f():
+        \\    return 1
+        \\def _C__g():
+        \\    return 2
+        \\def top():
+        \\    return __f()
+        \\class C:
+        \\    def run(self):
+        \\        return __f()
+        \\    def named(self):
+        \\        return __g()
+        \\class __:
+        \\    def plain(self):
+        \\        return __f()
+        \\
+    );
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const f = snap.findDefinition("reader.py", "__f").?;
+    const g = snap.findDefinition("reader.py", "_C__g").?;
+    // CPython 3.12 and 3.14: `run` raises NameError for `_C__f`.
+    for ([_][]const u8{ "top", "run", "named", "plain" }, [_]?model.EntityId{ f.id, null, g.id, f.id }) |from, target| {
+        const source = snap.findDefinition("reader.py", from).?;
+        try testing.expectEqual(@as(usize, if (target == null) 0 else 1), snap.countRelationships(.{ .kind = .calls, .source = source.id, .resolution = .fact }));
+        if (target) |id| try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = source.id, .target = id, .resolution = .fact }));
     }
 }
 

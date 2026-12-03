@@ -159,30 +159,27 @@ pub const ExportedSymbol = struct {
 /// base class, or decorator reads only the `.py` bindings CPython executes.
 pub const LookupMode = enum { type, runtime };
 
+/// What one lookup mode finds for a dotted module name.
 pub const ModuleResolution = union(enum) {
     missing,
+    /// Runtime mode only: a `.pyi` stub exists and no `.py` implements it.
+    stub_only,
     ambiguous: u32,
     unique: struct {
-        /// Type surface: the `.pyi` stub when one exists, else the `.py` unit.
         unit: model.SourceUnitId,
-        /// The `.py` unit CPython executes. Null for a stub without one.
-        runtime_unit: ?model.SourceUnitId = null,
         is_package: bool,
-        /// Either surface has a dynamic `__all__`.
         all_dynamic: bool,
-        type_all_dynamic: bool,
-        runtime_all_dynamic: bool,
         has_wildcard: bool,
         bound_names: []const []const u8,
         explicit_submodules: []const []const u8,
-        type_exports: []const ExportedSymbol,
-        runtime_exports: []const ExportedSymbol,
+        exports: []const ExportedSymbol,
     },
 };
 
 pub const ContextEntry = struct {
     module_name: []const u8,
-    resolution: ModuleResolution,
+    type: ModuleResolution,
+    runtime: ModuleResolution,
 };
 
 pub const Context = struct {
@@ -192,9 +189,13 @@ pub const Context = struct {
     /// re-export targets) so `Analyzer` registers reader hints for all of them.
     traversed_modules: []const []const u8 = &.{},
 
-    pub fn lookup(self: *const Context, module_name: []const u8) ?ModuleResolution {
+    pub fn lookup(self: *const Context, mode: LookupMode, module_name: []const u8) ?ModuleResolution {
         for (self.entries) |entry| {
-            if (std.mem.eql(u8, entry.module_name, module_name)) return entry.resolution;
+            if (!std.mem.eql(u8, entry.module_name, module_name)) continue;
+            return switch (mode) {
+                .type => entry.type,
+                .runtime => entry.runtime,
+            };
         }
         return null;
     }
@@ -437,58 +438,56 @@ pub const Modules = struct {
         }
     }
 
-    const SingleProvider = struct {
-        unit: model.SourceUnitId,
-        runtime_unit: ?model.SourceUnitId = null,
-        is_package: bool,
-
-        fn surfaceUnit(self: SingleProvider, mode: LookupMode) ?model.SourceUnitId {
-            return switch (mode) {
-                .type => self.unit,
-                .runtime => self.runtime_unit,
-            };
-        }
+    const Provider = union(enum) {
+        missing,
+        stub_only,
+        ambiguous: u32,
+        unique: struct { unit: model.SourceUnitId, is_package: bool },
     };
 
+    /// The one unit that `mode` reads for `mod_name`. Runtime lookups see only
+    /// `.py` units, so a stub can neither provide nor block a runtime module.
+    /// Type lookups prefer a stub that pairs with at most one `.py` of the same
+    /// shape (PEP 484).
     fn lookupUniqueProvider(
         self: *const Modules,
         graph: *Graph,
+        mode: LookupMode,
         mod_name: []const u8,
         allocator: Allocator,
-    ) Allocator.Error!union(enum) { missing, ambiguous: u32, unique: SingleProvider } {
-        var stub_count: u32 = 0;
-        var impl_count: u32 = 0;
-        var chosen_stub: SingleProvider = undefined;
-        var chosen_impl: SingleProvider = undefined;
-        if (self.providers.get(mod_name)) |unit_list| {
-            for (unit_list.items) |u| {
-                const record = graph.unit(u) orelse continue;
-                if (!record.isLive() or record.language != .python) continue;
-                const actual = (try moduleNameForPath(allocator, record.path)) orelse continue;
-                if (!std.mem.eql(u8, actual.name, mod_name)) continue;
-                if (actual.is_stub) {
-                    stub_count += 1;
-                    chosen_stub = .{ .unit = u, .is_package = actual.is_package };
-                } else {
-                    impl_count += 1;
-                    chosen_impl = .{ .unit = u, .runtime_unit = u, .is_package = actual.is_package };
-                }
+    ) Allocator.Error!Provider {
+        var stubs: u32 = 0;
+        var impls: u32 = 0;
+        var stub: Provider = .missing;
+        var impl: Provider = .missing;
+        const unit_list = self.providers.get(mod_name) orelse return .missing;
+        for (unit_list.items) |u| {
+            const record = graph.unit(u) orelse continue;
+            if (!record.isLive() or record.language != .python) continue;
+            const actual = (try moduleNameForPath(allocator, record.path)) orelse continue;
+            if (!std.mem.eql(u8, actual.name, mod_name)) continue;
+            const found: Provider = .{ .unique = .{ .unit = u, .is_package = actual.is_package } };
+            if (actual.is_stub) {
+                stubs += 1;
+                stub = found;
+            } else {
+                impls += 1;
+                impl = found;
             }
         }
-        // One `.pyi` stub pairs with at most one `.py` file that agrees on
-        // `is_package`. The stub is the type surface and the `.py` the runtime one.
-        if (stub_count == 1 and impl_count == 0) return .{ .unique = chosen_stub };
-        if (stub_count == 1 and impl_count == 1) {
-            if (chosen_stub.is_package != chosen_impl.is_package) {
-                return .{ .ambiguous = 2 };
-            }
-            var paired = chosen_stub;
-            paired.runtime_unit = chosen_impl.unit;
-            return .{ .unique = paired };
+        switch (mode) {
+            .runtime => {
+                if (impls > 1) return .{ .ambiguous = impls };
+                if (impls == 1) return impl;
+                return if (stubs > 0) .stub_only else .missing;
+            },
+            .type => {
+                if (stubs > 1 or impls > 1) return .{ .ambiguous = stubs + impls };
+                if (stubs == 0) return impl;
+                if (impls == 1 and stub.unique.is_package != impl.unique.is_package) return .{ .ambiguous = 2 };
+                return stub;
+            },
         }
-        if (stub_count == 0 and impl_count == 1) return .{ .unique = chosen_impl };
-        if (stub_count + impl_count == 0) return .missing;
-        return .{ .ambiguous = stub_count + impl_count };
     }
 
     fn appendUniqueMod(
@@ -524,6 +523,7 @@ pub const Modules = struct {
     fn checkAncestorsPermitted(
         self: *const Modules,
         graph: *Graph,
+        mode: LookupMode,
         mod_name: []const u8,
         chain_units: *std.ArrayList(model.SourceUnitId),
         traversed_modules: *std.ArrayList([]const u8),
@@ -534,12 +534,11 @@ pub const Modules = struct {
             if (mod_name[i] != '.') continue;
             const anc = mod_name[0..i];
             try appendUniqueMod(allocator, traversed_modules, anc);
-            switch (try self.lookupUniqueProvider(graph, anc, allocator)) {
-                .missing => {},
+            switch (try self.lookupUniqueProvider(graph, mode, anc, allocator)) {
+                .missing, .stub_only => {},
                 .ambiguous => return false,
                 .unique => |au| {
                     try appendUniqueUnit(allocator, chain_units, au.unit);
-                    if (au.runtime_unit) |aru| try appendUniqueUnit(allocator, chain_units, aru);
                     if (!au.is_package) return false;
                 },
             }
@@ -598,17 +597,15 @@ pub const Modules = struct {
         defer _ = visited.pop();
         try appendUniqueMod(allocator, traversed_modules, mod_name);
 
-        if (!(try self.checkAncestorsPermitted(graph, mod_name, chain_units, traversed_modules, allocator))) {
+        if (!(try self.checkAncestorsPermitted(graph, mode, mod_name, chain_units, traversed_modules, allocator))) {
             return null;
         }
 
-        const prov = switch (try self.lookupUniqueProvider(graph, mod_name, allocator)) {
-            .unique => |u| u,
+        const unit = switch (try self.lookupUniqueProvider(graph, mode, mod_name, allocator)) {
+            .unique => |u| u.unit,
             else => return null,
         };
-        try appendUniqueUnit(allocator, chain_units, prov.unit);
-        if (prov.runtime_unit) |ru| try appendUniqueUnit(allocator, chain_units, ru);
-        const unit = prov.surfaceUnit(mode) orelse return null;
+        try appendUniqueUnit(allocator, chain_units, unit);
 
         const surf = self.surfaces.getPtr(unit);
         if (surf) |s| {
@@ -723,6 +720,40 @@ pub const Modules = struct {
         return try exports.toOwnedSlice(allocator);
     }
 
+    fn resolveModule(
+        self: *const Modules,
+        graph: *Graph,
+        mode: LookupMode,
+        mod_name: []const u8,
+        seed_classes: *std.ArrayList(model.EntityId),
+        traversed_modules: *std.ArrayList([]const u8),
+        allocator: Allocator,
+    ) Allocator.Error!ModuleResolution {
+        const provider = switch (try self.lookupUniqueProvider(graph, mode, mod_name, allocator)) {
+            .missing => return .missing,
+            .stub_only => return .stub_only,
+            .ambiguous => |count| return .{ .ambiguous = count },
+            .unique => |found| found,
+        };
+        const empty: ModuleSurface = .{};
+        const surface = self.surfaces.getPtr(provider.unit) orelse &empty;
+        return .{ .unique = .{
+            .unit = provider.unit,
+            .is_package = provider.is_package,
+            .all_dynamic = surface.all_filter == .dynamic,
+            .has_wildcard = surface.has_wildcard,
+            .bound_names = try dupeNames(allocator, surface.bound_names),
+            .explicit_submodules = try dupeNames(allocator, surface.explicit_submodules),
+            .exports = try self.exportsOf(graph, mode, provider.unit, mod_name, seed_classes, traversed_modules, allocator),
+        } };
+    }
+
+    fn dupeNames(allocator: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+        const out = try allocator.alloc([]const u8, names.len);
+        for (names, out) |name, *slot| slot.* = try allocator.dupe(u8, name);
+        return out;
+    }
+
     pub fn contextFor(
         self: *const Modules,
         graph: *Graph,
@@ -736,84 +767,10 @@ pub const Modules = struct {
 
         for (requested_modules) |mod_name| {
             try appendUniqueMod(allocator, &traversed_modules, mod_name);
-            const res: ModuleResolution = switch (try self.lookupUniqueProvider(graph, mod_name, allocator)) {
-                .missing => .missing,
-                .ambiguous => |n| .{ .ambiguous = n },
-                .unique => |prov| blk: {
-                    const surf = self.surfaces.getPtr(prov.unit);
-                    const type_exports = try self.exportsOf(graph, .type, prov.unit, mod_name, &seed_classes, &traversed_modules, allocator);
-                    // A plain `.py` module still resolves twice: a re-export may
-                    // pass through a module whose stub and `.py` disagree.
-                    const runtime_exports: []const ExportedSymbol = if (prov.runtime_unit) |ru|
-                        try self.exportsOf(graph, .runtime, ru, mod_name, &seed_classes, &traversed_modules, allocator)
-                    else
-                        &.{};
-
-                    const paired = prov.runtime_unit != null and prov.runtime_unit.? != prov.unit;
-                    const rt_surf = if (paired) self.surfaces.getPtr(prov.runtime_unit.?) else null;
-                    const type_all_dynamic = if (surf) |s| s.all_filter == .dynamic else false;
-                    const runtime_all_dynamic = if (paired)
-                        (if (rt_surf) |rs| rs.all_filter == .dynamic else false)
-                    else
-                        type_all_dynamic;
-                    const has_wildcard = (if (surf) |s| s.has_wildcard else false) or
-                        (if (rt_surf) |rs| rs.has_wildcard else false);
-
-                    var bound_copy: std.ArrayList([]const u8) = .empty;
-                    if (surf) |s| {
-                        for (s.bound_names) |bn| try appendUniqueMod(allocator, &bound_copy, bn);
-                    }
-                    if (rt_surf) |rs| {
-                        for (rs.bound_names) |bn| try appendUniqueMod(allocator, &bound_copy, bn);
-                    }
-
-                    // A name is a confirmed explicit submodule import when at least one
-                    // surface explicitly imports it via `from . import sub` and neither
-                    // surface binds it to a competing non-submodule attribute.
-                    var explicit_subs: std.ArrayList([]const u8) = .empty;
-                    const surfaces = [_]?*const ModuleSurface{ surf, rt_surf };
-                    for (surfaces) |maybe_s| {
-                        const s = maybe_s orelse continue;
-                        for (s.explicit_submodules) |es| {
-                            var conflict = false;
-                            for (surfaces) |other_maybe| {
-                                const other = other_maybe orelse continue;
-                                if (!other.bindsName(es)) continue;
-                                var other_explicit = false;
-                                for (other.explicit_submodules) |oes| {
-                                    if (std.mem.eql(u8, oes, es)) {
-                                        other_explicit = true;
-                                        break;
-                                    }
-                                }
-                                if (!other_explicit) {
-                                    conflict = true;
-                                    break;
-                                }
-                            }
-                            if (!conflict) try appendUniqueMod(allocator, &explicit_subs, es);
-                        }
-                    }
-
-                    break :blk .{ .unique = .{
-                        .unit = prov.unit,
-                        .runtime_unit = prov.runtime_unit,
-                        .is_package = prov.is_package,
-                        .all_dynamic = type_all_dynamic or runtime_all_dynamic,
-                        .type_all_dynamic = type_all_dynamic,
-                        .runtime_all_dynamic = runtime_all_dynamic,
-                        .has_wildcard = has_wildcard,
-                        .bound_names = try bound_copy.toOwnedSlice(allocator),
-                        .explicit_submodules = try explicit_subs.toOwnedSlice(allocator),
-                        .type_exports = type_exports,
-                        .runtime_exports = runtime_exports,
-                    } };
-                },
-            };
-
             try entries.append(allocator, .{
                 .module_name = try allocator.dupe(u8, mod_name),
-                .resolution = res,
+                .type = try self.resolveModule(graph, .type, mod_name, &seed_classes, &traversed_modules, allocator),
+                .runtime = try self.resolveModule(graph, .runtime, mod_name, &seed_classes, &traversed_modules, allocator),
             });
         }
 
