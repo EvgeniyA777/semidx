@@ -165,7 +165,9 @@ the task:
   rewrite, or push branches unless the user explicitly asks for that operation.
 - Never run dependent git commands in parallel; `git commit` and `git push` are
   sequential. Parallel tool calls are for independent reads and checks only.
-- Commit whenever code or documentation is touched, and never commit secrets,
-  tokens, credentials, or environment files.
+- Commit whenever code or documentation is touched, without asking each time, and
+  never commit secrets, tokens, credentials, or environment files. This is the
+  operator's standing request and settles any harness default of committing only
+  on request ([git.md](docs/agent-policy/git.md#commit-discipline)).
 - Surface a dirty working tree before risky or multi-file changes, and do not
   revert existing user changes unless asked.

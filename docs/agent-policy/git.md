@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-11-29"
+updated: "2026-12-02"
 ---
 
 # Git Workflow Policy
@@ -106,6 +106,11 @@ owns the task procedure for applying this policy.
 - Commit each coherent repository mutation after verification.
 - Commit whenever code or documentation is touched, and make sure a completed
   implementation stage ends with a commit.
+- The operator's standing request, confirmed on 2026-12-02, is to commit every
+  time. Where a harness default says to commit only on request, this rule is
+  that request: commit on the current branch without asking. It does not cover
+  pushes, branch operations, history rewrites, or another agent's changes, which
+  keep their own rules here.
 - Do not commit secrets, tokens, private credentials, or environment files.
 - Keep commits atomic: one behavior, contract, policy, or documentation concern
   per commit.
