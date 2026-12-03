@@ -4,7 +4,7 @@ doc_type: "reference"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-12-01"
+updated: "2026-12-03"
 ---
 
 # semidx Glossary
@@ -34,6 +34,13 @@ resolves exactly, stays unresolved, or is outside coverage. Analysis context is
 not itself graph authority: only assertions emitted and reconciled into the
 graph become observable graph claims.
 
+**analysis state** — A source unit's analysis status within one snapshot.
+`pending` means no successful analysis yet, `current` means analysis covers
+the unit's contents in that snapshot, and `stale` means the latest successful analysis
+describes earlier contents. *Working-copy status* answers whether discovery
+still sees the snapshot's source state.
+[ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
+
 **aspect** — One separately comparable part of what a unit exposes to others,
 recorded in a projection so that a change reaches only the units whose answers
 may depend on that part. Java's class-shape projection keeps a class-level
@@ -47,11 +54,11 @@ under the data categories the operator consented to. It carries no source text
 and no process-local id
 ([ADR 013](docs/adr/013_optional_jev_ranking_projection.md)).
 
-**capability matrix** — The published statement of what `semidx` can and cannot
-analyze, per language, producer version, and entity or relationship kind,
-including identity limitations of frontends and source ingestion. It exists so
-partial coverage is visible to consumers rather than hidden behind a
-uniform-looking graph.
+**capability matrix** — The documented coverage of the current preview, by
+producer and language. It describes which entities and relationships can be
+established and where the frontend returns unresolved results, diagnostics, or
+no claims. Coverage is scoped to the recorded fixtures and evidence.
+[Preview capability matrix](docs/spec/capability_matrix.md)
 
 **class shape** — The part of a covered type other units' analysis depends on,
 as distinct from the type's existence: its current declared member set, the
@@ -94,16 +101,14 @@ same bytes, currently recorded as a SHA-256 value. It is evidence used by
 source-unit correspondence; it is not a semantic identity by itself.
 
 **continuation cursor** — A preview-tool token that resumes a truncated list.
-It is bound to the process, tool, arguments, and snapshot revision that issued
-it, so it is refused rather than applied to a different state of the graph.
+It is bound to the issuing process, tool, snapshot revision, and query
+arguments. The item limit and byte budget may change between pages. A no-op
+sync preserves the cursor's revision. [MCP cursors](docs/mcp/local_preview.md#cursors)
 
-**covered** — Inside a producer's currently implemented exact rules. A covered
-construct, shape, or rule is one the producer can decide exactly today; anything
-outside it stays unsupported or unresolved, and those answers stay
-distinguishable from each other. Covered is therefore a claim about a producer's
-present reach rather than about the language, it changes as frontends grow, and
-what it currently reaches per language is reported in the
-[capability matrix](docs/spec/capability_matrix.md).
+**covered** — Within the constructs and claims a producer currently handles.
+Coverage can establish a call occurrence while leaving its target unresolved.
+The [capability matrix](docs/spec/capability_matrix.md) records what each
+frontend can establish.
 
 **dependency declaration** — A record that one source unit's analysis read
 something about another source unit. A change to the provider obliges the
@@ -121,12 +126,12 @@ This is intentionally distinct from containment: a repository containing a file
 does not by itself introduce the file as a program definition. Relationship
 names and admission status are owned by [CORE.md](CORE.md).
 
-**designator** — The target of an unresolved relationship: a name read from
-source that no entity was established for. It is a structured name, the
-identifier the producer read plus a *qualifier* only where the producer knows
-the prefix the source wrote names a scope. It never becomes a node, and equal
-designator names are not evidence of one target
-([ADR 010](docs/adr/010_designator_is_a_structured_name.md)).
+**designator** — The structured name at the target of an unresolved
+relationship. It carries the identifier the producer read and an optional
+*qualifier* for a prefix established as a scope. If the producer records a call
+without an identifier, such as a computed callee, the designator name is empty.
+Its occurrence retains source evidence and has no entry in the name lookup.
+[ADR 010](docs/adr/010_designator_is_a_structured_name.md)
 
 **detail level** — A preview-tool output mode that controls how much graph
 detail a consumer asks for. Detail levels may change the shape and size of an
@@ -143,13 +148,20 @@ temporary copy of it. Dogfood checks are useful because they exercise real
 project patterns, but they are still evidence for the current implementation,
 not a broad language-support claim.
 
+**dynamic dispatch** — Selection of a call target during execution based on
+the receiver and the language's lookup rules. The Python frontend records
+method call sites as unresolved. A search from a same-name definition can
+find those sites through *unresolved mentions*.
+[ADR 025](docs/adr/025_python_mro_super_typed_receivers_and_reexports.md#method-calls-stay-unresolved)
+
 **edge** — The graph's representation of a relationship. Use it only where the
 representation itself is the subject; the relationship is the thing being
 modeled, the edge is how it is stored.
 
 **evidence text** — Bounded source text recorded with an assertion as evidence
-for what the producer observed, such as a name or callee. MCP output omits it by
-default; enabling it is separate from returning arbitrary source bodies.
+for what the producer observed, such as a name or callee. The MCP preview
+includes it only when launched with `--allow-evidence-text`.
+[MCP source text](docs/mcp/local_preview.md#source-text)
 
 **extension label** — A language-specific key and value a frontend attaches to
 an entity or assertion it establishes, such as a construct kind or a package
@@ -165,14 +177,14 @@ the source unit currently being analyzed and supplied to the frontend through
 analysis context. Reconciliation must still validate that the target is current,
 compatible with the relationship kind, and backed by a dependency declaration.
 
-**fail closed** — To return an error and no answer when the condition an answer
-depends on cannot be confirmed, instead of answering from what is at hand. The
-*sync preflight* is the main instance.
+**fail closed** — To withhold a claim or answer when a condition it depends on
+cannot be established. A frontend can emit an unresolved relationship when it
+cannot establish the target. A graph-reading MCP tool returns a tool error and
+no graph data when its *sync preflight* fails.
 
-**false fact** — A claim presented as a fact that the program does not bear
-out, such as a call edge to a function that call can never reach. It is a
-defect of a different kind from a *false negative*: a producer may decline a
-claim it cannot establish, but must not guess one.
+**false fact** — A claim marked `fact` whose target or other semantic content
+is wrong under the applicable language rules. A call published to a module
+function when the call's local parameter is the callee is a false fact.
 
 **false negative** — A relationship the program has that the graph does not
 record as a fact, because it is unresolved, unsupported, or not recorded. Known
@@ -185,23 +197,21 @@ dependency generations, change epochs, or another mechanism instead. The
 requirement is the semantic ability to distinguish changes that matter
 differently, not this word.
 
-**freshness** — Whether an assertion was established about the current contents
-of the source unit it was observed in. It is a separate axis from *resolution
-level*, and collapsing the two loses information in both directions: a fully
-resolved fact about source that has since changed is still a fact about what its
-producer read and still not current, while an unresolved assertion about the
-contents on disk right now is current and still unresolved.
+**freshness** — Whether the source evidence for a graph claim describes the
+current contents of its unit within the snapshot. The claim is `current` or
+`stale` independently of its *resolution level*. A fact can be stale and an
+unresolved call can be current. *Working-copy status* records a separate
+comparison with discovery on disk.
+[ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
 
-**frontend** — A language-specific component that produces assertions about
-source code for the model: a parser, a Tree-sitter grammar, a SCIP indexer, a
-compiler API, a language server, a static analyzer, or a custom extractor.
-Frontends differ in coverage and in how much they resolve. They do not define
-the model they feed.
+**frontend** — A language-specific producer that turns source observations into
+assertions for reconciliation. The current frontends inspect syntax through
+the Tree-sitter adapter and apply their own coverage and resolution rules.
 
-**habit loop** — The repeatable local agent workflow for using the MCP preview:
-start with graph-backed orientation, follow focused definition or context calls,
-read exact files only where needed, and refresh after edits before trusting new
-graph answers.
+**habit loop** — The repeatable local workflow of syncing with `semidx_sync`,
+orienting with the graph, querying definitions or context, reading exact
+files where needed, and syncing after edits before querying again.
+[MCP first calls](docs/mcp/local_preview.md#first-calls)
 
 **identity correspondence** — Evidence that an entity or source unit observed
 before and after a change is the same semantic thing. Exact correspondence may
@@ -217,20 +227,21 @@ delete/create sequence.
 established for something that existed before: its id does not carry over. It is
 recorded as an *identity event* so the break is visible as a break.
 
-**import alias** — Frontend-local evidence that a source-language alias refers
-to an imported source unit or package under a frontend's covered rules. An
-import alias is not a graph relationship by itself and does not admit `IMPORTS`
-or `module`; those candidates are owned by [CORE.md](CORE.md).
+**import alias** — A local name for an imported module, package, or member. A
+frontend uses the binding as evidence when resolving a use of that name.
+[CORE.md](CORE.md) owns the admission status of `IMPORTS` and `module`.
+
+**import root** — In the Python frontend, the directory relative to which a
+source unit's path is mapped to a dotted module name. The current projection
+uses the repository root or strips a leading `src/` segment.
+[ADR 024](docs/adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md#decision)
 
 **invalidation** — The process of deciding which source units must be
 reanalyzed because a source change may affect assertions they previously
-produced. Invalidation is driven by changed contents, dependency declarations,
-and producer-specific channels, of which Java package exports are the first. A
-producer-specific channel is needed exactly where an earlier answer was
-unresolved and so declared no dependency to propagate along; the roster of
-channels therefore grows with the producers that need one, and which channels
-are specified is owned by [SPEC.md](SPEC.md). *Reader hints* are how a channel
-finds the units it owes.
+produced. Changed contents, dependency declarations, and changes to
+producer-specific evidence can all trigger reanalysis. Java package exports
+and class shapes, Elixir callable exports, and Python module exports use
+*reader hints* to reach units that may depend on the changed evidence.
 
 **Kernel meaning** — The Elixir frontend's precondition that `def`, `if`, `|>`,
 and the other `Kernel` forms mean what `Kernel` defines in a given scope. A form
@@ -242,9 +253,10 @@ withholds the claims that relied on it
 graph snapshots. It is a preview tool surface, not a published semantic
 contract, and it does not define graph semantics.
 
-**narrowing hint** — Usage guidance on a truncated preview result naming the
-declared arguments that would make the next query narrower. It is not a claim
-about the program.
+**narrowing hint** — Usage guidance attached to a bounded MCP result. It names
+the affected list and the arguments that allow a narrower query, a larger
+limit, or continuation where supported.
+[MCP narrowing hints](docs/mcp/local_preview.md#narrowing-hints)
 
 **producer** — The named and versioned component that made an assertion or a
 diagnostic, such as `source-ingestion` or `frontend.java`. The *provenance* of
@@ -264,28 +276,27 @@ it, and neither carries authority.
 **provenance** — The record of what produced an assertion: source ingestion, a
 frontend, an analyzer, exact system resolution, or another recorded method.
 
-**provider source unit** — A source unit whose current graph facts were read by
-another unit's analysis. Provider changes can invalidate dependents through
-dependency declarations or producer-specific export tracking.
+**provider source unit** — A source unit whose definitions, exports, or other
+evidence another unit's analysis consults. In Python a `.pyi` supplies type
+evidence and a `.py` can supply type and runtime evidence. Provider changes can
+reach dependents through declarations and producer-specific export tracking.
+[ADR 026](docs/adr/026_python_type_checking_generics_stubs_and_coverage.md#decision)
 
 **qualifier** — The part of a *designator* naming the scope the source wrote in
 front of the name, such as an import alias, a namespace, or a type. It is absent
 where the prefix is a value expression or the producer cannot tell
 ([ADR 010](docs/adr/010_designator_is_a_structured_name.md)).
 
-**ranking projection** — An optional consumer-side *projection* that only
-reorders graph-selected candidates. It cannot create, resolve, or change a graph
-claim, its output is recorded apart from resolution and producer, and sending
-data to its provider needs explicit operator consent
-([ADR 013](docs/adr/013_optional_jev_ranking_projection.md)).
+**ranking projection** — The experimental consumer-side ordering of
+graph-selected context candidates exposed by `semidx_rank_context` with explicit
+operator consent. Its result keeps the graph's claims, resolutions, and
+producers and adds separate ranking data. [MCP tools](docs/mcp/local_preview.md#tools)
 
 **reader hint** — A conservative record of which source units may read some
-piece of another unit's evidence, kept by a projection so that a change to that
-evidence can reach a unit whose earlier answer declared no dependency, because
-an unresolved answer read no provider. A hint may be a superset: reanalyzing a
-unit that no longer reads the evidence costs a pass and changes no claim.
-Under-inclusion is a freshness defect, over-inclusion is only a cost, and the
-asymmetry is deliberate.
+piece of provider evidence, keyed by what a reader may look up. It lets
+invalidation reach readers when a provider appears, disappears, or changes,
+including readers whose earlier lookup established no target. The hint can
+include extra units and coexist with a dependency declaration.
 
 **reason family** — The class an explanation of a negative answer belongs to,
 such as no source, out of scope, ambiguous, overloaded, or outside covered
@@ -314,6 +325,11 @@ expressed through item limits, detail levels, include flags, and explicit
 metadata rather than by cutting JSON bytes. Response budgets keep consumer
 context usable without changing graph authority.
 
+**runtime spelling** — In covered Python name lookup, the spelling used after
+class-private name mangling. Within class `C`, `__f` can be looked up as `_C__f`.
+Source evidence keeps the spelling written at the occurrence.
+[ADR 026](docs/adr/026_python_type_checking_generics_stubs_and_coverage.md#decision)
+
 **semantic contract** — A future published promise about the semantic model,
 schema shape, capability matrix, and migration behavior exposed to consumers.
 The current preview reports `semantic_contract_version: null`; publication and
@@ -323,20 +339,21 @@ migration procedures are owned by [SPEC.md](SPEC.md).
 against. A consumer never observes a graph assembled from more than one
 snapshot.
 
+**snapshot revision** — The process-local number ordering a server's published
+snapshots. Compare *source-state identities* to determine whether two processes
+observed the same discovery input. [ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
+
 **source root** — For a Java unit, what remains of its path once the directories
 its declared package spells and the file name are removed from the end. It is
 derived from the unit alone, with no build descriptor, and a unit whose path
 does not spell its package has none
 ([ADR 008](docs/adr/008_java_visibility_boundaries.md)).
 
-**source-derived graph values** — Paths, names, designators, ranges, ids,
-diagnostic messages, and other values returned from the graph that are derived
-from local source without being source text. A designator is a name in parts —
-the identifier a producer read, plus the scope the source wrote in front of it
-where the producer knows there is one — and never a run of source text
-([ADR 010](docs/adr/010_designator_is_a_structured_name.md)). Sending them to a hosted consumer is
-still outbound source-derived data and requires the user's configured
+**source-derived graph values** — Graph metadata derived from local source,
+including paths, names, designators, ranges, ids, and diagnostic messages.
+Sending these values to a hosted consumer is governed by the user's configured
 destination and consent boundary.
+[MCP data handling](docs/mcp/local_preview.md#data-leaving-the-server)
 
 **source ingestion** — The producer path that discovers source units and records
 source-organization facts such as repository/file entities and containment. It
@@ -383,13 +400,16 @@ inherited member; an open chain leaves the answer unresolved
 symbol is a subset of entities: anonymous constructs are entities but not
 symbols.
 
-**sync preflight** — The source discovery scan and source-state identity
-comparison a local MCP consumer runs immediately before answering a
-graph-reading tool call or performing synchronization. A match permits the
-read; a mismatch or scan failure fails the call closed and names
-synchronization as the next action, rather than answering from a snapshot the
-preflight could not confirm still matches the working copy
-([ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)).
+**sync preflight** — The read-only comparison of a fresh discovery scan's
+identity with the published snapshot's source-state identity. The MCP server
+answers graph-reading calls only on a match. `semidx_health` reports the
+comparison status for diagnosis. [ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
+
+**synchronization** — The explicit scan, compare, reconcile, and publish
+operation exposed by `semidx_sync` and its compatibility alias `semidx_refresh`.
+A matching scan with no pending recovery keeps the published snapshot. A failed
+sync leaves the previous snapshot and its source-state identity paired.
+[ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
 
 **tool schema** — A consumer-interface schema that advertises the accepted
 arguments for an experimental tool surface such as MCP. Tool schemas describe
@@ -401,16 +421,13 @@ items. Truncation must say which result set was bounded and preserve enough
 metadata for the consumer to decide whether to make a narrower or more detailed
 follow-up query.
 
-**unresolved mention** — A recorded assertion whose producer could not resolve
-it and whose designator name equals a definition's name exactly, in that
-definition's language, rendered beside that definition so the claim can be found
-from the name it wrote. A mention is a name match over unresolved claims, never
-a relationship to the definition it is shown beside: it keeps its own
-resolution, reason, producer, freshness and evidence, and names no target. It
-establishes nothing, which is why it does not contradict
-[ADR 003](docs/adr/003_reject_name_match_assertions.md); the designator it
-matches on is the structured name
-[ADR 010](docs/adr/010_designator_is_a_structured_name.md) defines.
+**unresolved mention** — An existing unresolved claim shown in a separate
+`semidx_references` list because its designator name matches the definition's
+name byte for byte in the same language. The item preserves the original
+occurrence, resolution, reason, producer, freshness, and evidence. The name
+match supplies a place to inspect and leaves the target unresolved.
+[MCP unresolved mentions](docs/mcp/local_preview.md#unresolved-mentions) ·
+[ADR 003](docs/adr/003_reject_name_match_assertions.md)
 
 **unsupported construct** — Source that exists but lies outside a producer's
 *covered* rules, reported by a diagnostic. Nothing is claimed about it, which is
@@ -430,13 +447,12 @@ access path it replaced and stays reliable on any machine, which a timing
 threshold does not. Wall-clock measurements remain useful as observations of
 what users feel; they are not the committed bound.
 
-**working-copy status** — Whether a source discovery scan run immediately
-before an MCP result matches the source-state identity paired with the
-published snapshot: `in_sync`, `out_of_date`, or `scan_failed`. It is a
-separate axis from snapshot-relative *freshness* (`pending`/`current`/`stale`):
-a unit reported `current` still describes only what the published snapshot
-holds, not whether the configured root still has those bytes
-([ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)).
+**working-copy status** — The result of comparing a fresh discovery scan with
+the source-state identity paired with the published snapshot. `in_sync` means
+the identities match, `out_of_date` means they differ, and `scan_failed` means
+discovery could not establish the current source state. A unit's *analysis
+state* and a claim's *freshness* are both relative to the snapshot.
+[ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
 
 ## Document Ownership
 
