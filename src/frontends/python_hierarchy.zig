@@ -22,6 +22,7 @@ pub const bases_closed_key = "python.bases_closed";
 pub const method_kind_key = "python.method_kind";
 pub const shadowed_members_key = "python.shadowed_members";
 pub const instance_assigned_key = "python.instance_assigned";
+pub const dynamic_instance_attrs_key = "python.dynamic_instance_attrs";
 pub const inherits_generic_key = "python.inherits_generic";
 
 pub const max_depth: usize = 16;
@@ -91,9 +92,12 @@ pub const ClassNode = struct {
     /// Non-`def` class-body bindings and synthesized `@dataclass` dunders
     /// (shadow inherited methods if no direct `def` exists on this class).
     shadowed_members: []const []const u8 = &.{},
-    /// Attributes assigned on `self.<attr>` in methods of this class
-    /// (shadow both direct and inherited methods on instances).
+    /// Attributes assigned on `self.<attr>` (or alias of `self`) in methods of
+    /// this class (shadow both direct and inherited methods on instances).
     instance_assigned_members: []const []const u8 = &.{},
+    /// True iff any method mutates instance attributes dynamically (`setattr`,
+    /// `delattr`, `self.__dict__`).
+    has_dynamic_instance_attrs: bool = false,
 };
 
 pub const MroResult = union(enum) {
@@ -196,6 +200,7 @@ pub fn loadExternalClasses(
         }
 
         const inherits_generic = std.mem.eql(u8, entity.extension.get(inherits_generic_key) orelse "false", "true");
+        const has_dynamic_inst = std.mem.eql(u8, entity.extension.get(dynamic_instance_attrs_key) orelse "false", "true");
         const shadowed = try splitCommaList(allocator, entity.extension.get(shadowed_members_key) orelse "");
         const inst_assigned = try splitCommaList(allocator, entity.extension.get(instance_assigned_key) orelse "");
 
@@ -209,6 +214,7 @@ pub fn loadExternalClasses(
             .methods = try methods.toOwnedSlice(allocator),
             .shadowed_members = shadowed,
             .instance_assigned_members = inst_assigned,
+            .has_dynamic_instance_attrs = has_dynamic_inst,
         });
     }
 

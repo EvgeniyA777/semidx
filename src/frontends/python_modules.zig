@@ -95,6 +95,9 @@ pub const ModuleSurface = struct {
     /// Every module-level name bound in this unit (including non-def assignments
     /// such as `sub = Other()` in `pkg/__init__.py` that shadow submodules).
     bound_names: []const []const u8 = &.{},
+    /// Package-level single-binding explicit imports of same-named submodules
+    /// (e.g. `from . import sub` in `pkg/__init__.py`).
+    explicit_submodules: []const []const u8 = &.{},
     /// True if the unit contains `from ... import *`.
     has_wildcard: bool = false,
 
@@ -114,6 +117,8 @@ pub const ModuleSurface = struct {
         if (self.reexports.len > 0) gpa.free(self.reexports);
         for (self.bound_names) |bn| gpa.free(bn);
         if (self.bound_names.len > 0) gpa.free(self.bound_names);
+        for (self.explicit_submodules) |es| gpa.free(es);
+        if (self.explicit_submodules.len > 0) gpa.free(self.explicit_submodules);
         self.* = .{};
     }
 
@@ -154,10 +159,13 @@ pub const ModuleResolution = union(enum) {
     ambiguous: u32,
     unique: struct {
         unit: model.SourceUnitId,
+        /// Companion `.py` runtime unit when `unit` is a `.pyi` stub.
+        runtime_unit: ?model.SourceUnitId = null,
         is_package: bool,
         all_dynamic: bool,
         has_wildcard: bool,
         bound_names: []const []const u8,
+        explicit_submodules: []const []const u8,
         exports: []const ExportedSymbol,
     },
 };
@@ -200,6 +208,30 @@ pub const Aspect = struct {
     }
 };
 
+fn appendAspect(
+    gpa: Allocator,
+    out: *std.ArrayList(Aspect),
+    module_name: []const u8,
+    symbol_name: []const u8,
+    role: []const u8,
+    detail: []const u8,
+    exportable: bool,
+) Allocator.Error!void {
+    const mod_dup = try gpa.dupe(u8, module_name);
+    errdefer gpa.free(mod_dup);
+    const sym_dup: []const u8 = if (symbol_name.len > 0) try gpa.dupe(u8, symbol_name) else "";
+    errdefer if (sym_dup.len > 0) gpa.free(sym_dup);
+    const det_dup: []const u8 = if (detail.len > 0) try gpa.dupe(u8, detail) else "";
+    errdefer if (det_dup.len > 0) gpa.free(det_dup);
+    try out.append(gpa, .{
+        .module_name = mod_dup,
+        .symbol_name = sym_dup,
+        .role = role,
+        .detail = det_dup,
+        .exportable = exportable,
+    });
+}
+
 pub fn aspectsOf(
     graph: *Graph,
     modules: *const Modules,
@@ -210,65 +242,43 @@ pub fn aspectsOf(
     const record = graph.unit(unit) orelse return;
     if (!record.isLive() or record.language != .python) return;
     const mod = (try moduleNameForPath(gpa, record.path)) orelse return;
-    try out.append(gpa, .{
-        .module_name = mod.name,
-        .symbol_name = "",
-        .role = if (mod.is_package) "package" else "module",
-        .detail = if (mod.is_stub) try gpa.dupe(u8, "stub") else "",
-        .exportable = true,
-    });
+    defer gpa.free(mod.name);
 
-    // Include `ModuleSurface` (`__all__` and explicit re-exports) so edits to
-    // intermediate re-export modules invalidate transitive readers in `Upkeep`.
+    try appendAspect(
+        gpa,
+        out,
+        mod.name,
+        "",
+        if (mod.is_package) "package" else "module",
+        if (mod.is_stub) "stub" else "",
+        true,
+    );
+
+    // Include `ModuleSurface` (`__all__`, re-exports, wildcard, bound names, and
+    // explicit submodule imports) so edits invalidate transitive readers in `Upkeep`.
     if (modules.surfaces.getPtr(unit)) |surf| {
         switch (surf.all_filter) {
             .none => {},
-            .dynamic => try out.append(gpa, .{
-                .module_name = try gpa.dupe(u8, mod.name),
-                .symbol_name = try gpa.dupe(u8, "__all__"),
-                .role = "all",
-                .detail = try gpa.dupe(u8, "dynamic"),
-                .exportable = false,
-            }),
+            .dynamic => try appendAspect(gpa, out, mod.name, "__all__", "all", "dynamic", false),
             .static => |items| {
                 for (items) |item| {
-                    try out.append(gpa, .{
-                        .module_name = try gpa.dupe(u8, mod.name),
-                        .symbol_name = try gpa.dupe(u8, "__all__"),
-                        .role = "all",
-                        .detail = try gpa.dupe(u8, item),
-                        .exportable = true,
-                    });
+                    try appendAspect(gpa, out, mod.name, "__all__", "all", item, true);
                 }
             },
         }
         for (surf.reexports) |r| {
             const target = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ r.target_module, r.target_name });
-            try out.append(gpa, .{
-                .module_name = try gpa.dupe(u8, mod.name),
-                .symbol_name = try gpa.dupe(u8, r.local_name),
-                .role = "reexport",
-                .detail = target,
-                .exportable = true,
-            });
+            defer gpa.free(target);
+            try appendAspect(gpa, out, mod.name, r.local_name, "reexport", target, true);
         }
         if (surf.has_wildcard) {
-            try out.append(gpa, .{
-                .module_name = try gpa.dupe(u8, mod.name),
-                .symbol_name = try gpa.dupe(u8, "*"),
-                .role = "wildcard",
-                .detail = "",
-                .exportable = false,
-            });
+            try appendAspect(gpa, out, mod.name, "*", "wildcard", "", false);
         }
         for (surf.bound_names) |bn| {
-            try out.append(gpa, .{
-                .module_name = try gpa.dupe(u8, mod.name),
-                .symbol_name = try gpa.dupe(u8, bn),
-                .role = "bound",
-                .detail = "",
-                .exportable = false,
-            });
+            try appendAspect(gpa, out, mod.name, bn, "bound", "", false);
+        }
+        for (surf.explicit_submodules) |es| {
+            try appendAspect(gpa, out, mod.name, es, "explicit_submodule", "", true);
         }
     }
 
@@ -289,25 +299,16 @@ pub fn aspectsOf(
             const bc = entity.extension.get(python_hierarchy.bases_closed_key) orelse "";
             const sh = entity.extension.get(python_hierarchy.shadowed_members_key) orelse "";
             const ia = entity.extension.get(python_hierarchy.instance_assigned_key) orelse "";
+            const da = entity.extension.get(python_hierarchy.dynamic_instance_attrs_key) orelse "";
             const ig = entity.extension.get(python_hierarchy.inherits_generic_key) orelse "";
-            const detail = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}", .{ bc, sh, ia, ig });
-            try out.append(gpa, .{
-                .module_name = try gpa.dupe(u8, mod.name),
-                .symbol_name = try gpa.dupe(u8, sym_name),
-                .role = entity.identity.role,
-                .detail = detail,
-                .exportable = is_exp,
-            });
+            const detail = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}|{s}", .{ bc, sh, ia, da, ig });
+            defer gpa.free(detail);
+            try appendAspect(gpa, out, mod.name, sym_name, entity.identity.role, detail, is_exp);
         } else if (entity.identity.container_path.len == 1 and std.mem.eql(u8, entity.identity.role, "method")) {
             const mkind = entity.extension.get(python_hierarchy.method_kind_key) orelse "instance";
             const qualified = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ entity.identity.container_path[0], sym_name });
-            try out.append(gpa, .{
-                .module_name = try gpa.dupe(u8, mod.name),
-                .symbol_name = qualified,
-                .role = "method",
-                .detail = try gpa.dupe(u8, mkind),
-                .exportable = true,
-            });
+            defer gpa.free(qualified);
+            try appendAspect(gpa, out, mod.name, qualified, "method", mkind, true);
         }
     }
 }
@@ -427,6 +428,7 @@ pub const Modules = struct {
 
     const SingleProvider = struct {
         unit: model.SourceUnitId,
+        runtime_unit: ?model.SourceUnitId = null,
         is_package: bool,
     };
 
@@ -455,8 +457,18 @@ pub const Modules = struct {
                 }
             }
         }
-        // PEP 484 stub precedence: 1 `.pyi` stub takes precedence over at most 1 `.py` file.
-        if (stub_count == 1 and impl_count <= 1) return .{ .unique = chosen_stub };
+        // PEP 484 stub precedence: 1 `.pyi` stub pairs with at most 1 matching `.py`
+        // file (must agree on `is_package`); attach `runtime_unit` so runtime bindings
+        // in `.py` (like `sub = Other()` or `__getattr__`) are never hidden by `.pyi`!
+        if (stub_count == 1 and impl_count == 0) return .{ .unique = chosen_stub };
+        if (stub_count == 1 and impl_count == 1) {
+            if (chosen_stub.is_package != chosen_impl.is_package) {
+                return .{ .ambiguous = 2 };
+            }
+            var paired = chosen_stub;
+            paired.runtime_unit = chosen_impl.unit;
+            return .{ .unique = paired };
+        }
         if (stub_count == 0 and impl_count == 1) return .{ .unique = chosen_impl };
         if (stub_count + impl_count == 0) return .missing;
         return .{ .ambiguous = stub_count + impl_count };
@@ -659,20 +671,55 @@ pub const Modules = struct {
                         }
                     }
 
-                    const has_wildcard = if (surf) |s| s.has_wildcard else false;
+                    const rt_surf = if (prov.runtime_unit) |ru| self.surfaces.getPtr(ru) else null;
+                    const merged_all_dynamic = all_dynamic or (if (rt_surf) |rs| rs.all_filter == .dynamic else false);
+                    const has_wildcard = (if (surf) |s| s.has_wildcard else false) or
+                        (if (rt_surf) |rs| rs.has_wildcard else false);
+
                     var bound_copy: std.ArrayList([]const u8) = .empty;
                     if (surf) |s| {
-                        for (s.bound_names) |bn| {
-                            try bound_copy.append(allocator, try allocator.dupe(u8, bn));
+                        for (s.bound_names) |bn| try appendUniqueMod(allocator, &bound_copy, bn);
+                    }
+                    if (rt_surf) |rs| {
+                        for (rs.bound_names) |bn| try appendUniqueMod(allocator, &bound_copy, bn);
+                    }
+
+                    // A name is a confirmed explicit submodule import when at least one
+                    // surface explicitly imports it via `from . import sub` and neither
+                    // surface binds it to a competing non-submodule attribute.
+                    var explicit_subs: std.ArrayList([]const u8) = .empty;
+                    const surfaces = [_]?*const ModuleSurface{ surf, rt_surf };
+                    for (surfaces) |maybe_s| {
+                        const s = maybe_s orelse continue;
+                        for (s.explicit_submodules) |es| {
+                            var conflict = false;
+                            for (surfaces) |other_maybe| {
+                                const other = other_maybe orelse continue;
+                                if (!other.bindsName(es)) continue;
+                                var other_explicit = false;
+                                for (other.explicit_submodules) |oes| {
+                                    if (std.mem.eql(u8, oes, es)) {
+                                        other_explicit = true;
+                                        break;
+                                    }
+                                }
+                                if (!other_explicit) {
+                                    conflict = true;
+                                    break;
+                                }
+                            }
+                            if (!conflict) try appendUniqueMod(allocator, &explicit_subs, es);
                         }
                     }
 
                     break :blk .{ .unique = .{
                         .unit = prov.unit,
+                        .runtime_unit = prov.runtime_unit,
                         .is_package = prov.is_package,
-                        .all_dynamic = all_dynamic,
+                        .all_dynamic = merged_all_dynamic,
                         .has_wildcard = has_wildcard,
                         .bound_names = try bound_copy.toOwnedSlice(allocator),
+                        .explicit_submodules = try explicit_subs.toOwnedSlice(allocator),
                         .exports = try exports.toOwnedSlice(allocator),
                     } };
                 },

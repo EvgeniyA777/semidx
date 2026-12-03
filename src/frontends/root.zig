@@ -2768,6 +2768,254 @@ test "python P2-1: allocation failure during class member indexing has no double
     try testing.checkAllAllocationFailures(testing.allocator, pythonOomProbe, .{ input, tree });
 }
 
+test "python round-3 regressions: ctor assignment ordering, submodule fallback, self alias/dynamic writes, and class-form super" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    // P1-2a: package defining `__getattr__` intercepts `from pkg_ga import sub`.
+    _ = try indexPythonAt(&analyzer, &graph, "pkg_ga/sub.py", "def ping():\n    return 1\n");
+    _ = try indexPythonAt(&analyzer, &graph, "pkg_ga/__init__.py",
+        \\def __getattr__(name):
+        \\    return object()
+        \\
+    );
+
+    // P1-2b: companion `pkg_stub/__init__.py` binds `sub = Other()` behind empty `pkg_stub/__init__.pyi`.
+    _ = try indexPythonAt(&analyzer, &graph, "pkg_stub/sub.py", "def ping():\n    return 1\n");
+    _ = try indexPythonAt(&analyzer, &graph, "pkg_stub/__init__.pyi", "");
+    _ = try indexPythonAt(&analyzer, &graph, "pkg_stub/__init__.py",
+        \\class Other:
+        \\    def ping(self):
+        \\        return 2
+        \\sub = Other()
+        \\
+    );
+
+    // P1-2c: non-package module `plain_mod.py` cannot fall back to `plain_mod/sub.py`.
+    _ = try indexPythonAt(&analyzer, &graph, "plain_mod/sub.py", "def ping():\n    return 1\n");
+    _ = try indexPythonAt(&analyzer, &graph, "plain_mod.py", "VALUE = 1\n");
+
+    // P2-2 positive control: `from . import sub` in `pkg_exp/__init__.py` permits submodule fallback.
+    _ = try indexPythonAt(&analyzer, &graph, "pkg_exp/sub.py", "def ping():\n    return 1\n");
+    _ = try indexPythonAt(&analyzer, &graph, "pkg_exp/__init__.py", "from . import sub\n");
+
+    // P2-2 counterexample: `from . import sub` later overwritten by `sub = 1` blocks fallback.
+    _ = try indexPythonAt(&analyzer, &graph, "pkg_exp_shadow/sub.py", "def ping():\n    return 1\n");
+    _ = try indexPythonAt(&analyzer, &graph, "pkg_exp_shadow/__init__.py", "from . import sub\nsub = 1\n");
+
+    _ = try indexPythonAt(&analyzer, &graph, "round3.py",
+        \\from pkg_ga import sub as ga_sub
+        \\from pkg_stub import sub as stub_sub
+        \\from plain_mod import sub as pm_sub
+        \\from pkg_exp import sub as exp_sub
+        \\from pkg_exp_shadow import sub as es_sub
+        \\
+        \\class Anchor:
+        \\    pass
+        \\class Left:
+        \\    def pick(self):
+        \\        return 1
+        \\class First(Anchor, Left):
+        \\    def pick(self):
+        \\        return 2
+        \\
+        \\def probe_super_param(x):
+        \\    r = super(Anchor, x).pick()
+        \\    x = First()
+        \\    return r
+        \\
+        \\def probe_call_param(x):
+        \\    r = x.pick()
+        \\    x = First()
+        \\    return r
+        \\
+        \\def probe_before_assign():
+        \\    r = x.pick()
+        \\    x = First()
+        \\    return r
+        \\
+        \\def probe_after_assign():
+        \\    x = First()
+        \\    a = x.pick()
+        \\    b = super(Anchor, x).pick()
+        \\    return (a, b)
+        \\
+        \\def probe_super_class_with_arg():
+        \\    return super(Anchor, First).pick(First())
+        \\
+        \\def probe_super_class_no_arg():
+        \\    return super(Anchor, First).pick()
+        \\
+        \\class Aliased:
+        \\    def __init__(self):
+        \\        alias = self
+        \\        alias.pick = lambda: 99
+        \\    def pick(self):
+        \\        return 1
+        \\    def keep(self):
+        \\        return 2
+        \\
+        \\class DynamicSetattr:
+        \\    def __init__(self):
+        \\        setattr(self, "pick", lambda: 99)
+        \\    def keep(self):
+        \\        return 2
+        \\
+        \\class DynamicDict:
+        \\    def __init__(self):
+        \\        alias = self
+        \\        alias.__dict__["pick"] = lambda: 99
+        \\    def keep(self):
+        \\        return 2
+        \\
+        \\def call_aliased():
+        \\    a = Aliased()
+        \\    a.pick()
+        \\    a.keep()
+        \\
+        \\def call_dynamic_setattr():
+        \\    d = DynamicSetattr()
+        \\    d.keep()
+        \\
+        \\def call_dynamic_dict():
+        \\    dd = DynamicDict()
+        \\    dd.keep()
+        \\
+        \\def call_ga():
+        \\    ga_sub.ping()
+        \\
+        \\def call_stub():
+        \\    stub_sub.ping()
+        \\
+        \\def call_plain_mod():
+        \\    pm_sub.ping()
+        \\
+        \\def call_exp():
+        \\    exp_sub.ping()
+        \\
+        \\def call_exp_shadow():
+        \\    es_sub.ping()
+        \\
+    );
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    var left_pick: ?model.Entity = null;
+    var first_pick: ?model.Entity = null;
+    var aliased_pick: ?model.Entity = null;
+    var aliased_keep: ?model.Entity = null;
+    var dyn_setattr_keep: ?model.Entity = null;
+    var dyn_dict_keep: ?model.Entity = null;
+    for (snapshot.entities) |e| {
+        if (e.kind != .definition or e.identity.container_path.len != 1) continue;
+        const cls = e.identity.container_path[0];
+        const ename = e.identity.name orelse continue;
+        if (std.mem.eql(u8, cls, "Left") and std.mem.eql(u8, ename, "pick")) left_pick = e;
+        if (std.mem.eql(u8, cls, "First") and std.mem.eql(u8, ename, "pick")) first_pick = e;
+        if (std.mem.eql(u8, cls, "Aliased") and std.mem.eql(u8, ename, "pick")) aliased_pick = e;
+        if (std.mem.eql(u8, cls, "Aliased") and std.mem.eql(u8, ename, "keep")) aliased_keep = e;
+        if (std.mem.eql(u8, cls, "DynamicSetattr") and std.mem.eql(u8, ename, "keep")) dyn_setattr_keep = e;
+        if (std.mem.eql(u8, cls, "DynamicDict") and std.mem.eql(u8, ename, "keep")) dyn_dict_keep = e;
+    }
+
+    // P1-1: parameter or pre-assignment use must NOT resolve using a later `x = First()`.
+    const probe_super_param = pythonDefinition(&snapshot, "probe_super_param", "function").?;
+    const probe_call_param = pythonDefinition(&snapshot, "probe_call_param", "function").?;
+    const probe_before_assign = pythonDefinition(&snapshot, "probe_before_assign", "function").?;
+    const probe_after_assign = pythonDefinition(&snapshot, "probe_after_assign", "function").?;
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_super_param, left_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_call_param, first_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_before_assign, first_pick.?));
+    // Positive control: calls strictly AFTER `x = First()` on a non-parameter local DO resolve.
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_after_assign, first_pick.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_after_assign, left_pick.?));
+
+    // P2-3: `super(Anchor, First).pick(First())` resolves to `Left.pick`, while 0-arg `super(Anchor, First).pick()` stays unresolved.
+    const probe_super_with_arg = pythonDefinition(&snapshot, "probe_super_class_with_arg", "function").?;
+    const probe_super_no_arg = pythonDefinition(&snapshot, "probe_super_class_no_arg", "function").?;
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_super_with_arg, left_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_super_no_arg, left_pick.?));
+    try expectPythonCallUnresolved(&snapshot, "probe_super_class_no_arg", "pick", "without an explicit instance argument");
+
+    // P1-3: `alias = self; alias.pick = ...` blocks `a.pick()` while keeping `a.keep()` resolved;
+    // `setattr` and `alias.__dict__[...]` block all instance method calls on the class.
+    const call_aliased = pythonDefinition(&snapshot, "call_aliased", "function").?;
+    const call_dyn_setattr = pythonDefinition(&snapshot, "call_dynamic_setattr", "function").?;
+    const call_dyn_dict = pythonDefinition(&snapshot, "call_dynamic_dict", "function").?;
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_aliased, aliased_pick.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_aliased, aliased_keep.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_dyn_setattr, dyn_setattr_keep.?));
+    try expectPythonCallUnresolved(&snapshot, "call_dynamic_setattr", "keep", "mutates instance attributes dynamically");
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_dyn_dict, dyn_dict_keep.?));
+    try expectPythonCallUnresolved(&snapshot, "call_dynamic_dict", "keep", "mutates instance attributes dynamically");
+
+    // P1-2 & P2-2: submodule fallback soundness + `from . import sub` support.
+    const ga_ping = snapshot.findDefinition("pkg_ga/sub.py", "ping").?;
+    const stub_ping = snapshot.findDefinition("pkg_stub/sub.py", "ping").?;
+    const pm_ping = snapshot.findDefinition("plain_mod/sub.py", "ping").?;
+    const exp_ping = snapshot.findDefinition("pkg_exp/sub.py", "ping").?;
+    const es_ping = snapshot.findDefinition("pkg_exp_shadow/sub.py", "ping").?;
+
+    const call_ga = pythonDefinition(&snapshot, "call_ga", "function").?;
+    const call_stub = pythonDefinition(&snapshot, "call_stub", "function").?;
+    const call_plain_mod = pythonDefinition(&snapshot, "call_plain_mod", "function").?;
+    const call_exp = pythonDefinition(&snapshot, "call_exp", "function").?;
+    const call_exp_shadow = pythonDefinition(&snapshot, "call_exp_shadow", "function").?;
+
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_ga, ga_ping));
+    try expectPythonCallUnresolved(&snapshot, "call_ga", "ping", "__getattr__");
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_stub, stub_ping));
+    try expectPythonCallUnresolved(&snapshot, "call_stub", "ping", "shadowing any same-named submodule");
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_plain_mod, pm_ping));
+    try expectPythonCallUnresolved(&snapshot, "call_plain_mod", "ping", "not a package");
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_exp, exp_ping));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_exp_shadow, es_ping));
+}
+
+fn pythonAspectsOomProbe(
+    allocator: std.mem.Allocator,
+    graph: *core.Graph,
+    modules: *const python_modules.Modules,
+    unit: model.SourceUnitId,
+) !void {
+    var list: std.ArrayList(python_modules.Aspect) = .empty;
+    defer {
+        python_modules.freeAspects(allocator, &list);
+        list.deinit(allocator);
+    }
+    try python_modules.aspectsOf(graph, modules, unit, allocator, &list);
+}
+
+test "python round-3 P2-1: allocation failure in python_modules.aspectsOf has no leaks" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const unit = try graph.addSourceUnit("pkg/__init__.py", .python,
+        \\from . import sub
+        \\from .other import helper
+        \\__all__ = ["sub", "helper", "Widget"]
+        \\TAG = 1
+        \\class Widget:
+        \\    def __init__(self):
+        \\        setattr(self, "x", 1)
+        \\    def run(self):
+        \\        return 1
+        \\
+    );
+    try testing.expect((try analyzer.indexUnit(&graph, unit)).applied);
+
+    try testing.checkAllAllocationFailures(
+        testing.allocator,
+        pythonAspectsOomProbe,
+        .{ &graph, &analyzer.python_modules, unit },
+    );
+}
+
 fn indexElixir(analyzer: *Analyzer, graph: *core.Graph, path: []const u8, source: []const u8) !core.reconcile.Outcome {
     const unit = try graph.addSourceUnit(path, .elixir, source);
     return analyzer.indexUnit(graph, unit);

@@ -6135,6 +6135,51 @@ test "python sync matches fresh indexing on intermediate re-export edits and sam
             try testing.expect(std.mem.indexOf(u8, c.resolution.unresolved.explanation, "2 indexed Python modules establish `provider`") != null);
         }
     }
+
+    // Round-3 P1-2b incremental sync: editing companion `pkg/__init__.py` behind
+    // an unchanged `pkg/__init__.pyi` invalidates `consumer.py` so `sub.ping()`
+    // transitions from `fact` to `unresolved`.
+    {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("pkg/sub.py", "def ping():\n    return 1\n");
+        try tree.write("pkg/__init__.pyi", "");
+        try tree.write("pkg/__init__.py", "");
+        try tree.write("consumer.py", "from pkg import sub\ndef run():\n    sub.ping()\n");
+
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("pkg/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        try tree.write("pkg/__init__.py", "sub = object()\n");
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("pkg/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+            var calls = snap.relationships(.{ .kind = .calls, .source = run.id, .designator = "ping" });
+            const c = calls.next().?;
+            try testing.expect(!c.resolution.isFact());
+            try testing.expect(std.mem.indexOf(u8, c.resolution.unresolved.explanation, "shadowing any same-named submodule") != null);
+        }
+    }
 }
 
 test "an elixir tree resolves visible .ex modules, keeps duplicate modules unresolved, and invalidates dependents" {
