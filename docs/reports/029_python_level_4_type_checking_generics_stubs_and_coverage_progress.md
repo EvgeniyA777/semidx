@@ -22,7 +22,7 @@ frontend and coverage tests. Closure remains pending after the review below.
 
 ## Review iteration history
 
-Acceptance is `blocked` after eight review rounds and seven fix cycles.
+Acceptance is `blocked` after nine review rounds and eight fix cycles.
 A fix cycle is a set of corrections followed by a review.
 A finding can remain open when its original
 reproduction passes and a neighboring case still violates the same rule.
@@ -37,6 +37,7 @@ reproduction passes and a neighboring case still violates the same rule.
 | [Round 6](#review-round-6-2026-12-02), fix cycle 5 at `9ff6690` | The cycle crash is fixed. Round 5 findings 2–5 remain open while the next resolution rules are under review. | The shared module-only guard now withholds a previously correct call fact when runtime confirmation revisits a module for an already bound name. | An implicit receiver passed to a descriptor through `super` and a same-unit class mutation both reproduce false facts on both revisions. [Round 6 findings](#round-6-findings) |
 | [Round 7](#review-round-7-2026-12-02), fix cycle 6 at `7312f96` | Same-unit class confinement misses a bound class method escape. Stub metadata still affects runtime submodule fallback. The revisit case stays unresolved under the accepted initialization boundary. | — | Hidden receiver uses in nested annotations, inherited bound method reads, and private method name lookup still produce false facts. These probes also fail on the baseline. [Round 7 findings](#round-7-findings) |
 | [Round 8](#review-round-8-2026-12-03), fix cycle 7 at `95bbd52` | Round 7 findings 1–5 are fixed. The private-name correction still misses lexical shadowing when bindings use different spellings. | A private spelling can now resolve to a mangled module name even when an explicitly spelled local parameter shadows it. | The reverse spelling mismatch and dotted imports through a package member shadowed by another module both produced false facts on `7312f96`. |
+| [Round 9](#review-round-9-2026-12-03), fix cycle 8 at `e60acd8` | Both round 8 reproductions pass. The cycle's annotation-scope repair still bypasses local bindings when it unwraps `Optional`. | — | NFKC-equivalent bindings publish wrong call targets. A stub-only dotted import can authorize a call through its package root. Both reproduce on `b1dc596`. |
 
 The [round 2 retest](#first-round-retest) cleared the false facts in all
 eight original scenarios. Its next fix cycle was driven by the regressions
@@ -1325,7 +1326,7 @@ defect. The implementation score describes the reviewed scope only.
 
 ## Fix cycle 8, 2026-12-03
 
-Status: fixed, pending review, commit `e60acd8`. The cycle counts once reviewed.
+Status: reviewed in [round 9](#review-round-9-2026-12-03), commit `e60acd8`.
 
 Both findings were first reproduced with CPython 3.12.2 and 3.14.3 beside the graph.
 Neighboring probes on the same build then showed more false facts with the same
@@ -1415,5 +1416,103 @@ run.
 - The submodule check covers attributes that a package initializer binds in source.
   Attributes set from other modules stay outside, as in ADR 015.
 - Identifiers are compared as bytes. CPython also applies NFKC normalization, so two
-  spellings of one non-ASCII name are not matched. This was there before and was not
-  probed.
+  spellings of one non-ASCII name are not matched. This was noted at submission.
+  [Round 9](#round-9-findings) records the runtime evidence.
+
+## Review round 9, 2026-12-03
+
+**Acceptance is `blocked`.** Independently compared the Python source at
+`e60acd8` (checkout `c795f57`) with `b1dc596`. Both round 8 P1 reproductions
+pass on the new source. The findings below reproduce on both revisions.
+
+### Round 9 findings
+
+1. **P1 — NFKC-equivalent bindings publish false call targets.** With
+   `def K(): return "GLOBAL"` and `def run(K): return K()`, call
+   `run(lambda: "PARAM")`. CPython normalizes U+212A KELVIN SIGN to `K`
+   and returns `PARAM`. `semidx_context` on `run` publishes a `calls`
+   fact to the module's `reader.py:K`. Two module definitions `def K()`
+   and `def K()` also yield a fact to the first although CPython calls
+   the second. The package guard has the same gap. With `from . import K`
+   and `from . import other as K` in `pkg/__init__.py`, both
+   `import pkg.K as alias; alias.ping()` and
+   `import pkg.K; pkg.K.ping()` call `pkg/other.py:ping`, while the graph
+   targets `pkg/K.py:ping`. The fix-cycle note identified the byte
+   comparison. These probes establish false facts even when the call
+   site is entirely ASCII. Compare semantic identifier keys after NFKC
+   and then private-name mangling, or withhold facts where a normalization
+   collision is possible. Preserve the spelling and range of source
+   evidence. Normalize identifiers as syntax, with separate handling of
+   literal strings and physical source paths.
+   [Local and module matching](../../src/frontends/python.zig#L2460) ·
+   [Package member comparison](../../src/frontends/python.zig#L2376) ·
+   [Python lexical normalization](https://docs.python.org/3.14/reference/lexical_analysis.html#non-ascii-characters-in-names)
+2. **P1 — `Optional` unwrapping skips the enclosing annotation scope.**
+   Import `Optional` from `typing`, define classes `A` and `B`, and let
+   `Hook.__class_getitem__` return `B`. In class `C`, put
+   `Optional = Hook` and `def run(self) -> Optional[A]: pass`.
+   On both CPython versions, `C.run.__annotations__["return"] is B`.
+   The graph emits a type `references` fact to `A` by treating the
+   expression as stdlib `Optional`. Removing the class binding gives the
+   intended `Optional[A]` and retains the correct fact to `A`. Restoring
+   the binding leaves the false fact in both synced and fresh graphs.
+   `def run[Optional](x: Optional[A]): pass` shows the same bypass with a
+   type parameter. CPython raises `TypeError` when evaluating that annotation.
+   Check the same normalized lexical scope for the wrapper or its receiver
+   before recognizing the stdlib shortcut. Keep the unshadowed wrapper as
+   a positive control. This is a remaining gap in the cycle's annotation
+   scope fix.
+   [Wrapper recognition](../../src/frontends/python.zig#L1878) ·
+   [Unwrapping](../../src/frontends/python.zig#L2042) ·
+   [Python annotation scopes](https://docs.python.org/3.14/reference/executionmodel.html#annotation-scopes)
+3. **P2 — A stub-only dotted import authorizes a fact through the root
+   package.** With `pkg/__init__.py` defining `ping`, `pkg/sub.pyi` as the
+   only `sub` provider, and `import pkg.sub` followed by
+   `def run(): return pkg.ping()`, CPython raises `ModuleNotFoundError`
+   before the reader binds `pkg`. Both graph builds publish a `calls`
+   fact to the initializer's `ping`. Adding `pkg/sub.py` makes the fact
+   correct. Removing the file leaves the same fact in synced and fresh
+   graphs. The import stores the root module and full dotted target, and
+   the root-only receiver branch inspects just the root. Validate the
+   import path before treating its root as bound and keep a dependency on
+   its runtime availability. Test a runtime submodule, an implicit
+   namespace package, and the stub-only case.
+   [Import binding](../../src/frontends/python.zig#L1481) ·
+   [Root receiver branch](../../src/frontends/python.zig#L2561)
+
+### Implementation and fix quality
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 0 | The new reproductions publish false call or type facts. |
+| Supported coverage | 2 | Unshadowed private globals and dotted calls still resolve; `from pkg.sub import ping` reads the runtime module; and the `.pyi`/PEP 420 and ordinary `Optional[A]` controls pass. |
+| Incremental equivalence | 2 | Fresh and synced results matched at each checked edit. This includes replacing and restoring a package binding, adding and removing a submodule, Unicode parameter changes, and adding or removing the class binding of `Optional`. The findings reproduce in a fresh index. |
+| Failure handling | 2 | Full suite passes including allocation-failure coverage for contested names and preview recovery. The runtime hook and stub-only leaf controls still withhold their targets. |
+
+| Earlier finding | Root cause | Before and after | Neighboring counterexample | Positive control | Disposition and independent evidence |
+| --- | --- | --- | --- | --- | --- |
+| Round 8 P1 1, private names | 2 | 2 | 2 | 2 | Fixed for the reported ASCII normalization. Both spellings of a local parameter and the attribute receiver remain unresolved. A private local function shadows the global, and an unshadowed mangled global remains a fact. Finding 1 identifies a distinct lexical normalization step. |
+| Round 8 P1 2, dotted imports | 2 | 2 | 2 | 2 | Fixed for the reported package binding. Alias and non-alias calls both withhold their targets with an explicit competing binding, including a rebound intermediate segment. An empty initializer restores both facts. Finding 3 is on the root-only receiver branch. |
+| Cycle 8 self-review, enclosing scopes | 1 | 2 | 0 | 2 | The plain method decorator and bare annotation no longer name the shadowed module functions or classes. The stdlib wrapper shortcut still bypasses that lookup under finding 2. An ordinary `Optional[A]` retains the type fact. |
+| Cycle 8 self-review, contested package names | 2 | 2 | 2 | 2 | Fixed. `pkg.sub()` after `import pkg.sub` no longer targets the initializer's same-named function. The contested coverage guard follows adding and removing `pkg/sub.py`, and re-exporting the function from that same submodule preserves the exact target. |
+
+Using the [round 3 weighting](#round-3-scores), the implementation scores
+6 / 8 (**8 / 10**) and the fixes score 29 / 32 (**9 / 10**). Eight fix cycles
+have now been reviewed. The next cycle is driven by the remaining annotation
+scope gap and the newly confirmed Unicode and import-path defects. The review
+found no regression relative to `b1dc596` in these probes.
+
+### Verification
+
+- `./scripts/check-zig-version.sh` confirmed Zig 0.16.0 and
+  `zig fmt --check build.zig src tests` passed.
+  `zig build install test test-mcp preview-gate --summary all` exited 0
+  with 49/49 build steps, 443 tests passed and 2 skipped.
+- Replayed temporary fixtures through `semidx_context` and
+  `semidx_references` on local builds of both revisions, with `semidx_sync`
+  followed by a new server process as the fresh-index oracle.
+  Runtime observations used `python3.12 -I -B` (3.12.12) and
+  `python3.14 -I -B` (3.14.3). The method-call controls retained
+  `unresolved_mentions` and the constructor fact.
+- The corpus relationship counts, single-run timings, and Plan 030 baseline
+  comparison in cycle 8 were outside this verification.
