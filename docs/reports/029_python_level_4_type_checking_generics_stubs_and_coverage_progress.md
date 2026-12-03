@@ -1117,3 +1117,48 @@ These 52 facts are about 0.05% of the facts in both corpora. The second corpus i
 a local selection, and neither is a random sample of Python code.
 `python_confinement.zig` exists only for them, and they account for round 7
 findings 1–4 and the six probes above.
+
+### Decision for this cycle: withhold Python method targets
+
+The operator selected `CALLS unresolved` for Python method dispatch in
+Plan 029. Apply it to instance and class calls, including `self.m()`,
+`cls.m()`, `C.m()`, `super().m()`, and `super(A, x).m()`. Record the call
+site, the written method name, and a reason that states the coverage
+boundary. The four method findings from round 7 and the six self-review
+probes above remain open until this change is implemented and reviewed.
+
+Keep method definitions, type and base-class references, and established
+calls to functions in runtime `.py` modules, including `mod.f()` and
+functions reached through a PEP 420 namespace package. Retain any
+hierarchy analysis needed by those results. Remove confinement code and
+metadata whose only use was to authorize method-call facts, after
+checking their callers. Revise the method-call decisions in
+[ADR 025](../adr/025_python_mro_super_typed_receivers_and_reexports.md#decision)
+and [ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md#decision),
+and update the Python capability matrix with the new boundary.
+
+In the two measured corpora, method calls account for 52 emitted facts
+out of 96,416. The decision preserves the guarantee that a graph fact has
+an established target. PyCG provides an example of modeling possible
+callees for Python. A future proposal for `approximate` method targets should
+identify the evidence for each candidate and measure precision and recall
+on Python method call sites.
+[Constitution §3](../../ARCHITECTURE_CONSTITUTION.md#3-exact-unresolved-and-approximate-knowledge-stay-distinct) ·
+[PyCG](https://arxiv.org/abs/2103.00587)
+
+**Acceptance checks**
+
+- Replay the open method probes and a formerly resolved example of each
+  dispatch form. Check that each retains an unresolved call occurrence
+  with its reason and has no fact edge to a method.
+- Verify the existing `unresolved_mentions` behavior using a matching
+  written method name. The occurrence appears as an unresolved mention
+  and contributes no incoming call relationship to the method.
+  [MCP preview behavior](../mcp/local_preview.md#unresolved-mentions)
+- Verify that direct and module-qualified functions, explicit re-exports,
+  method declarations, and type and base-class references still resolve
+  where supported. The runtime package lookup fix in `2509357` remains
+  independently reviewable. Preserve its stub-only and runtime
+  `__getattr__` controls and the bare private-name mangling regression test.
+- Compare incremental and fresh results on a changed method-call fixture,
+  then run the Plan 029 test, MCP, and preview-gate checks.
