@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "active"
 status: "in_progress"
 agent_action: "reference_for_context"
-updated: "2026-12-02"
+updated: "2026-12-03"
 ---
 
 # 029: Python Level 4 Frontend Progress
@@ -22,9 +22,9 @@ frontend and coverage tests. Closure remains pending after the review below.
 
 ## Review iteration history
 
-Historical summary through round 7. Acceptance is `blocked` after seven
-review rounds and six fix cycles. A fix cycle is a set of corrections
-followed by a review. A finding can remain open when its original
+Acceptance is `blocked` after eight review rounds and seven fix cycles.
+A fix cycle is a set of corrections followed by a review.
+A finding can remain open when its original
 reproduction passes and a neighboring case still violates the same rule.
 
 | Review and revision | Previously reported issue that remained | Regression introduced by the fix | Issue first detected in this review |
@@ -36,6 +36,7 @@ reproduction passes and a neighboring case still violates the same rule.
 | [Round 5](#review-round-5-2026-12-02), fix cycle 4 at `7b660ea` | Paired stubs still supply incorrect runtime targets when exports share a name and role. A star-expanded setter can still invalidate exact class evidence for `super`. | Paired-stub re-export cycles now abort indexing and sync. Ordinary assignment to `_`, star-expanded writes, and a rebound `len` used with `vars(self)` can now emit false call facts. | The paired-stub probes exposed mismatched re-export targets and constructor behavior that already produced false facts on the previous revision. The loop probe with `_` also reproduced on both revisions. [Round 5 findings](#round-5-open-findings) |
 | [Round 6](#review-round-6-2026-12-02), fix cycle 5 at `9ff6690` | The cycle crash is fixed. Round 5 findings 2–5 remain open while the next resolution rules are under review. | The shared module-only guard now withholds a previously correct call fact when runtime confirmation revisits a module for an already bound name. | An implicit receiver passed to a descriptor through `super` and a same-unit class mutation both reproduce false facts on both revisions. [Round 6 findings](#round-6-findings) |
 | [Round 7](#review-round-7-2026-12-02), fix cycle 6 at `7312f96` | Same-unit class confinement misses a bound class method escape. Stub metadata still affects runtime submodule fallback. The revisit case stays unresolved under the accepted initialization boundary. | — | Hidden receiver uses in nested annotations, inherited bound method reads, and private method name lookup still produce false facts. These probes also fail on the baseline. [Round 7 findings](#round-7-findings) |
+| [Round 8](#review-round-8-2026-12-03), fix cycle 7 at `95bbd52` | Round 7 findings 1–5 are fixed. The private-name correction still misses lexical shadowing when bindings use different spellings. | A private spelling can now resolve to a mangled module name even when an explicitly spelled local parameter shadows it. | The reverse spelling mismatch and dotted imports through a package member shadowed by another module both produced false facts on `7312f96`. |
 
 The [round 2 retest](#first-round-retest) cleared the false facts in all
 eight original scenarios. Its next fix cycle was driven by the regressions
@@ -1074,9 +1075,9 @@ The work has completed seven reviews and six fix cycles. Plan acceptance is
 
 ## Fix cycle 7, 2026-12-02
 
-Status: fixed, pending review. The cycle counts once reviewed.
+Status: reviewed in [round 8](#review-round-8-2026-12-03).
 
-**Fixed, pending review.** Round 7 finding 5: type and runtime lookups now
+For round 7 finding 5, type and runtime lookups now
 choose providers independently, so a stub can neither provide nor block a
 runtime module. Tests cover a stub hook beside an empty package, a namespace
 package, and a plain stub module, with a runtime hook as the negative control.
@@ -1234,3 +1235,90 @@ varied too much between runs to compare.
 targets are the independent type and runtime provider lookup, package fallback to
 submodules, and private-name mangling. Module attributes changed at run time
 (`mod.f = other`) stay outside, as in ADR 015.
+
+## Review round 8, 2026-12-03
+
+**Acceptance is `blocked`.** Independently reviewed fix cycle 7 (`2509357`,
+`471c939`, `95bbd52`) against `7312f96`. Built the current checkout at
+`28de63d`, which has the same frontend and fixture source as `95bbd52`.
+The method-call withdrawal and the split of package metadata by lookup mode
+pass their original reproductions. Two P1 false call facts remain open.
+
+### Round 8 findings
+
+1. **P1 — Private-name lookup checks local shadowing before mangling.**
+   In `reader.py`, give the module `def _C__f(): return "GLOBAL"` and
+   class `C` the method `def run(self, _C__f): return __f()`. Calling
+   `C().run(lambda: "PARAM")` returns `PARAM` on both tested CPython
+   versions. `semidx_context` on `C.run` shows a `calls` fact targeting
+   the module definition `reader.py:_C__f`. With this exact input,
+   `7312f96` returned unresolved. The same regression establishes a wrong
+   cross-unit target with `import provider as _C__mod` at module scope and
+   `def run(self, _C__mod): return __mod.ping()` against an argument
+   with its own `ping`. The opposite spelling (`__f` as the parameter,
+   `_C__f()` at the call) was already wrong at `7312f96`. Renaming the
+   parameter out of the way makes the module fact correct, and restoring it
+   leaves the same false fact in both synced and fresh indexes. Compare
+   normalized call and local binding names in the declaring lexical scope,
+   for both bare calls and attribute roots. Preserve written spellings in
+   the evidence and retain an unshadowed positive control.
+   [Bare name](../../src/frontends/python.zig#L2330) ·
+   [Attribute receiver](../../src/frontends/python.zig#L2397) ·
+   [CPython private-name mangling](https://docs.python.org/3.14/reference/expressions.html#private-name-mangling)
+2. **P1 — Dotted imports use the indexed module even if a package init
+   binds that member to another module.** With both `pkg/sub.py` and
+   `pkg/other.py` defining `ping`, put `from . import sub` followed by
+   `from . import other as sub` in `pkg/__init__.py`. In `reader.py`, use
+   `import pkg.sub as alias` and `import pkg.sub` and call `alias.ping()`
+   and `pkg.sub.ping()` from separate functions. CPython runs
+   `pkg/other.py::ping` for both. `semidx_context` reports `calls` facts
+   targeting `pkg/sub.py::ping` on both revisions. An empty initializer
+   is the positive control. Restoring the conflicting imports changes
+   CPython's target and both the synced and fresh graphs still report
+   `pkg/sub.py::ping`. Dotted lookup checks whether each ancestor is a package, then
+   uses the imported dotted spelling as a provider key. Check that the
+   runtime package bindings along that path permit the observed object,
+   withhold the fact on a competing binding, and retain reader dependencies
+   on each consulted initializer. Apply the check to both dotted import forms.
+   [Dotted lookup](../../src/frontends/python.zig#L2431) ·
+   [Ancestor validation](../../src/frontends/python.zig#L2230) ·
+   [Existing package-member guard](../../src/frontends/python.zig#L2464)
+
+### Implementation and fix quality
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 0 | Both findings publish a `calls` fact to a definition CPython does not call. |
+| Supported coverage | 2 | Exact same-file and cross-unit function controls, `.pyi` annotation targets, and PEP 420 `from pkg import sub` pass. Method designators remain available to `unresolved_mentions`. |
+| Incremental equivalence | 2 | Fresh and synced contexts agree after stub edits, provider removal and restoration, paired re-export cycle and recovery, local parameter edits, package binding edits, and method provider edits. The two findings also reproduce on a fresh index. |
+| Failure handling | 2 | The paired-stub import cycle terminates on sync, yields unresolved, and recovers to the exact target. The full lane, including allocation-failure and preview recovery tests, passes. |
+
+| Earlier finding | Root cause | Before and after | Neighboring counterexample | Positive control | Disposition and independent evidence |
+| --- | --- | --- | --- | --- | --- |
+| Round 7 findings 1–4 (scored per finding) | 2 | 2 | 2 | 2 | Fixed by withdrawal. The nested annotation, bound classmethod, inherited bound method, and external private attribute reproduced the old method facts. Each now emits one unresolved call matching the written method name through MCP. Instance, imported class, and module-qualified class dispatch all stay unresolved together while `C()` retains its class fact. |
+| Round 7 finding 5, stub hook blocks runtime submodule | 2 | 2 | 2 | 2 | Fixed. Changing the stub hook to a competing stub member leaves the runtime target intact. A runtime hook blocks fallback. A namespace package beside `pkg.pyi` still reaches the real submodule. |
+| Cycle 7 private global correction | 1 | 2 | 0 | 2 | Original reproduction fixed. With only the unmangled global `__f`, the method no longer publishes the old fact. A real `_C__f` stays exact without a local shadow. Finding 1 shows the local name check still uses written forms. |
+
+Using the [round 3 weighting](#round-3-scores), the implementation scores
+6 / 8 (**8 / 10**) and the fixes score 45 / 48 (**9 / 10**). Plan acceptance
+remains blocked after seven completed fix cycles. The next cycle is driven
+by the private-name regression and the previously unrecorded dotted-import
+defect. The implementation score describes the reviewed scope only.
+
+### Verification
+
+- `./scripts/check-zig-version.sh` confirmed Zig 0.16.0.
+  `zig fmt --check build.zig src tests` passed.
+  `zig build test test-mcp preview-gate --summary all` exited 0 with
+  37/37 build steps, 436 tests passed and 2 skipped.
+- Ran the two local MCP binaries over independent temporary fixture roots.
+  Compared `semidx_context` and `semidx_references` after `semidx_sync`,
+  with fresh server processes as the edit oracle. Checked runtime outcomes
+  with `python3.12 -I -B` (3.12.12) and `python3.14 -I -B` (3.14.3).
+  A paired stub retains its type reference when the runtime provider is
+  removed. A paired re-export chain switched targets after a runtime-only
+  edit. A plain `pkg.py` blocks fallback and removing it restores the
+  namespace target.
+- The corpus counts and timings in cycle 7 were outside this verification.
+  The approved dynamic-dispatch boundary and the module-initialization
+  revisit boundary remain the acceptance criteria for those cases.
