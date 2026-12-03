@@ -22,8 +22,8 @@ frontend and coverage tests. Closure remains pending after the review below.
 
 ## Review iteration history
 
-Historical summary through round 4. Acceptance is `blocked` after four
-review rounds and three fix cycles. A fix cycle is a set of corrections
+Historical summary through round 5. Acceptance is `blocked` after five
+review rounds and four fix cycles. A fix cycle is a set of corrections
 followed by a review. A finding can remain open when its original
 reproduction passes and a neighboring case still violates the same rule.
 
@@ -33,6 +33,7 @@ reproduction passes and a neighboring case still violates the same rule.
 | [Round 2](#review-round-2-2026-12-02), fix cycle 1 at `7a7115c` | — | The fix introduced false facts under `@typing.final` and after an inactive `elif`, a double-free in class member analysis, and a loss of same-file generic field resolution. | Declared receiver types and inherited `self` gave false call facts. Custom `__getattribute__` and package attributes competing with submodules also reproduced on the previous revision. [Round 2 findings](#open-findings) |
 | [Round 3](#review-round-3-2026-12-02), fix cycle 2 at `effb7eb` | Package runtime checks still missed `__getattr__`, a conflicting runtime initializer behind a stub, and a plain module blocking a submodule. | Two-argument `super` began trusting a constructor assignment after the call site. The fix also introduced a package-aspect allocation leak and lost the fact for an explicit submodule re-export. | Ordinary calls before a later constructor assignment and instance writes through a `self` alias already produced false facts. The class form of `super` with an explicit instance was unresolved on both revisions. [Round 3 findings](#round-3-open-findings) |
 | [Round 4](#review-round-4-2026-12-02), fix cycle 3 at `04264b5` | Runtime package checks still miss stub-exported classes and blocking ancestor modules. Instance override detection still misses aliases bound by `for` or `match`. | A write to an unrelated object and a read-only `vars(self)` lookup now suppress otherwise exact instance calls. | Instance-form `super` still uses the constructor class after the initializer changes `__class__`. This false fact reproduced on both revisions. [Round 4 findings](#round-4-open-findings) |
+| [Round 5](#review-round-5-2026-12-02), fix cycle 4 at `7b660ea` | Paired stubs still supply incorrect runtime targets when exports share a name and role. A star-expanded setter can still invalidate exact class evidence for `super`. | Paired-stub re-export cycles now abort indexing and sync. Ordinary assignment to `_`, star-expanded writes, and a rebound `len` used with `vars(self)` can now emit false call facts. | The paired-stub probes exposed mismatched re-export targets and constructor behavior that already produced false facts on the previous revision. The loop probe with `_` also reproduced on both revisions. [Round 5 findings](#round-5-open-findings) |
 
 The [round 2 retest](#first-round-retest) cleared the false facts in all
 eight original scenarios. Its next fix cycle was driven by the regressions
@@ -466,3 +467,118 @@ Acceptance remains `blocked` by the open P1 findings.
   isolated archives. The new `aspectsOf` regression failed with a leak
   when copied to `effb7eb`, and passed in the regular `04264b5` suite.
   The reviewed revision also passed a temporary wildcard stub variation.
+
+## Review round 5, 2026-12-02
+
+Reviewed `7b660ea` against `04264b5`. **Acceptance is `blocked`.** The
+five original round 4 reproductions pass. Neighboring cases exposed a
+process crash and four ways to publish false call facts. The main runtime
+probes agreed across CPython 3.12.12 and 3.14.3.
+
+### Round 5 open findings
+
+1. **P1 — Paired-stub re-export cycles abort startup and sync.** Let both
+   `a.pyi` and `b.pyi` declare `def ping() -> int: ...`. Let `a.py`
+   re-export `ping` from `b` and `b.py` re-export `ping` from `a`.
+   A reader imports `a.ping`. CPython reports `ImportError`, and
+   `04264b5` answers `semidx_sync`. On `7b660ea`, the server aborts
+   before returning a response. Starting with a direct definition in
+   `b.py` and editing it into the cycle also aborts an already initialized
+   server. The trace alternates between `runtimeConfirmsExport` and
+   `resolveExportedSymbol`. Runtime confirmation starts a fresh
+   `visited` list, bypassing the resolver's cycle and depth checks.
+   Share cycle detection across the two paths and keep the export unresolved
+   when confirmation encounters a cycle.
+   [Fresh visit list](../../src/frontends/python_modules.zig#L580) ·
+   [Resolver guard](../../src/frontends/python_modules.zig#L608) ·
+   [Callback into runtime confirmation](../../src/frontends/python_modules.zig#L646)
+2. **P1 — A matching export name and role can still authorize the wrong
+   runtime target.** With `from .expected import ping as ping` in
+   `pkg/__init__.pyi` and `from .actual import ping as ping` in
+   `pkg/__init__.py`, CPython calls `pkg.actual.ping`. Both revisions
+   report a fact to `pkg.expected.ping`. Separately, declare `C.pick`
+   in a stub and give the companion's `C.__init__` a
+   `self.__class__ = D` assignment. For `x = C(); x.pick()`,
+   CPython calls `D.pick`. Both revisions report the stub's `C.pick`.
+   Resolve runtime targets from implementation bindings and use runtime
+   class evidence for constructor inference. Keep stub declarations as
+   type evidence.
+   [Direct role check](../../src/frontends/python_modules.zig#L572) ·
+   [Re-export role check](../../src/frontends/python_modules.zig#L591) ·
+   [Constructor MRO guard](../../src/frontends/python.zig#L2724)
+3. **P1 — Star-expanded setter arguments bypass the receiver write guard.**
+   In `C.__init__`, call `setattr(*(self, "pick", other))`. CPython
+   calls `other` for `C().pick()`. With a local `x = C()` followed by
+   `x.pick()`, `04264b5` returns unresolved and `7b660ea` emits
+   a fact to `C.pick`. Expanding `(self, "__class__", Second)` also
+   bypasses the exact-class guard. In the round 4 hierarchy, CPython calls
+   `Right.pick`. The revised graph records `Left.pick` for both
+   `x.pick()` and `super(Anchor, x).pick()`. The older revision already
+   emitted the false `super` fact and kept `x.pick()` unresolved.
+   Account for the expanded target and attribute, with conservative handling
+   when the expanded arguments cannot be established.
+   [Setter argument check](../../src/frontends/python.zig#L1917)
+4. **P1 — Rebinding a builtin name bypasses the dictionary escape check.**
+   Define a module-level `len(mapping)` that assigns
+   `mapping["pick"] = other`. In `C.__init__`, call
+   `len(vars(self))`. CPython calls `other` for the constructed
+   instance. `04264b5` returns unresolved and `7b660ea` emits a fact
+   to `C.pick`. The read-only check accepts the callee by spelling.
+   Confirm the builtin binding before treating a call as read-only.
+   [Builtin allowlist](../../src/frontends/python.zig#L1781)
+5. **P1 — The ordinary variable `_` is discarded from receiver aliases.**
+   In `C.__init__`, assign `_ = self` and then `_.pick = other`.
+   CPython calls the module function `other` and `04264b5` withholds
+   a call fact. `7b660ea` emits a fact to `C.pick`. The same false fact
+   occurs on both revisions with `for _ in (self,): _.pick = other`.
+   Keep `_` as a normal binding for assignment and loop targets. The
+   wildcard rule applies within match patterns.
+   [Ordinary binder](../../src/frontends/python.zig#L1588) ·
+   [Pattern binder](../../src/frontends/python.zig#L1617)
+
+### Implementation quality
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 0 | Round 5 findings 2–5 emit false call facts. |
+| Supported coverage | 2 | Read-only `vars` access, unrelated writes, unchanged methods, and matching stub companions retain or regain their expected facts in the tested controls. |
+| Incremental equivalence | 0 | The ancestor and companion edit sequences match fresh indexing. The paired-stub cycle aborts sync on a working root before it can publish the revised graph. |
+| Failure handling | 0 | The paired-stub cycle aborts the process. The committed allocation-failure tests passed. |
+
+### Round 4 fix assessment
+
+| Round 4 finding | Root cause | Before and after | Neighboring counterexample | Positive control | Disposition and evidence |
+| --- | --- | --- | --- | --- | --- |
+| 1. Class mutation before instance-form `super` | 1 | 2 | 0 | 2 | Open. Direct `__class__` assignment in the initializer or caller now withholds the fact. A stable receiver still resolves. A star-expanded setter bypasses the guard in round 5 finding 3. |
+| 2. Stub export vs runtime binding | 1 | 2 | 0 | 2 | Open. A stub class shadowed by a runtime instance now withholds the call fact. A valid companion retains the type reference and supported call. Equal roles still hide competing targets and constructor behavior in round 5 finding 2. |
+| 3. Non-package ancestor | 2 | 2 | 2 | 2 | Fixed. The original nested package probe and dotted, named, and re-exported variants with a blocking ancestor all stay unresolved. With the ancestor removed, resolution agrees with a fresh index and restores the submodule fact. |
+| 4. Aliases bound by `for` or `match` | 1 | 2 | 0 | 2 | Open. The original named targets now block the wrong call fact and a separate unaffected method still resolves. The loop target `_` remains unsafe and ordinary assignment to `_` regressed in round 5 finding 5. |
+| 5. Unrelated setter and read-only `vars` | 1 | 2 | 0 | 2 | Open. Both original correct calls are restored. A direct literal setter still blocks only the affected method. Star expansion and a rebound `len` invalidate the new proof in round 5 findings 3 and 4. |
+
+### Round 5 scores
+
+Using the weighting and rounding recorded in [round 3](#round-3-scores).
+
+| Assessment | Rubric points | Score |
+| --- | --- | --- |
+| Reviewed implementation | 2 / 8 | 3 / 10 |
+| Round 4 fixes reviewed in this round | 28 / 40 | 7 / 10 |
+
+Through this review, the work has completed five review rounds and four fix
+cycles. [Iteration history](#review-iteration-history) records the unresolved
+findings, regressions, and prior defects that drive the next cycle.
+
+### Round 5 verification
+
+- `./scripts/check-zig-version.sh` confirmed Zig 0.16.0.
+  `zig fmt --check build.zig src tests` and
+  `zig build --prefix <temp-prefix> test test-mcp preview-gate --summary all`
+  exited 0. The build reported 37/37 steps, 429 tests passed and 2 skipped.
+- Compared local MCP builds of `04264b5` and `7b660ea` on temporary
+  fixtures. Replayed the round 4 probes and the main round 5 probes on
+  CPython 3.12.12 and 3.14.3. The additional class mutation and import
+  spelling controls and the live cycle replay ran on CPython 3.14.3.
+- Companion and ancestor edits matched fresh indexing in the covered
+  noncyclic cases. The reviewed server exited on SIGABRT after a
+  segmentation-fault report both on cold indexing and when introducing the
+  cycle with `semidx_sync`. The baseline answered both requests.
