@@ -22,8 +22,8 @@ frontend and coverage tests. Closure remains pending after the review below.
 
 ## Review iteration history
 
-Historical summary through round 6. Acceptance is `blocked` after six
-review rounds and five fix cycles. A fix cycle is a set of corrections
+Historical summary through round 7. Acceptance is `blocked` after seven
+review rounds and six fix cycles. A fix cycle is a set of corrections
 followed by a review. A finding can remain open when its original
 reproduction passes and a neighboring case still violates the same rule.
 
@@ -35,6 +35,7 @@ reproduction passes and a neighboring case still violates the same rule.
 | [Round 4](#review-round-4-2026-12-02), fix cycle 3 at `04264b5` | Runtime package checks still miss stub-exported classes and blocking ancestor modules. Instance override detection still misses aliases bound by `for` or `match`. | A write to an unrelated object and a read-only `vars(self)` lookup now suppress otherwise exact instance calls. | Instance-form `super` still uses the constructor class after the initializer changes `__class__`. This false fact reproduced on both revisions. [Round 4 findings](#round-4-open-findings) |
 | [Round 5](#review-round-5-2026-12-02), fix cycle 4 at `7b660ea` | Paired stubs still supply incorrect runtime targets when exports share a name and role. A star-expanded setter can still invalidate exact class evidence for `super`. | Paired-stub re-export cycles now abort indexing and sync. Ordinary assignment to `_`, star-expanded writes, and a rebound `len` used with `vars(self)` can now emit false call facts. | The paired-stub probes exposed mismatched re-export targets and constructor behavior that already produced false facts on the previous revision. The loop probe with `_` also reproduced on both revisions. [Round 5 findings](#round-5-open-findings) |
 | [Round 6](#review-round-6-2026-12-02), fix cycle 5 at `9ff6690` | The cycle crash is fixed. Round 5 findings 2–5 remain open while the next resolution rules are under review. | The shared module-only guard now withholds a previously correct call fact when runtime confirmation revisits a module for an already bound name. | An implicit receiver passed to a descriptor through `super` and a same-unit class mutation both reproduce false facts on both revisions. [Round 6 findings](#round-6-findings) |
+| [Round 7](#review-round-7-2026-12-02), fix cycle 6 at `7312f96` | Same-unit class confinement misses a bound class method escape. Stub metadata still affects runtime submodule fallback. The revisit case stays unresolved under the accepted initialization boundary. | — | Hidden receiver uses in nested annotations, inherited bound method reads, and private method name lookup still produce false facts. These probes also fail on the baseline. [Round 7 findings](#round-7-findings) |
 
 The [round 2 retest](#first-round-retest) cleared the false facts in all
 eight original scenarios. Its next fix cycle was driven by the regressions
@@ -868,9 +869,10 @@ five completed fix cycles, with acceptance blocked.
 
 ## Fix cycle 6, 2026-12-02
 
-Status: fixed, pending review. The operator accepted all recommendations in
-[step 2](#decisions-for-the-reviewer), and the work follows the
-[round 6 decisions](#step-2-review-decisions). The cycle counts once reviewed.
+Reviewed in [round 7](#review-round-7-2026-12-02), with acceptance blocked.
+The operator accepted the [step 2 recommendations](#decisions-for-the-reviewer)
+and the work follows the [round 6 decisions](#step-2-review-decisions). The
+table records the scope reported at handoff.
 
 | Finding | Disposition | Commit |
 | --- | --- | --- |
@@ -954,3 +956,118 @@ replaced by `python.receiver_open` and `python.receiver_reads`.
   boundary.
 - The confinement list is sound only as far as each neutral position is. Review
   should attack `classify`, `classifyClass`, and `callable_dunders`.
+
+## Review round 7, 2026-12-02
+
+Reviewed `92e363b` and `7312f96` against `9ff6690`.
+**Acceptance is `blocked`.** The original round 5 probes and the two P1
+examples from round 6 pass. The permitted module-revisit case remains
+unresolved and paired re-export cycles still terminate. The findings below
+reproduced on both builds. The runtime outcomes agree on CPython 3.12.12 and
+3.14.3.
+
+### Round 7 findings
+
+1. **P1 — A nested parameter annotation can leak the enclosing receiver.**
+   In `C.__init__(self)`, define `def nested(self: patch(self)): pass`
+   and then read `nested.__annotations__`. Let `patch(o)` assign
+   `o.pick = replacement` and return `int`. CPython evaluates the
+   annotation using the enclosing `self`, at definition in 3.12 and on
+   the annotation read in 3.14. For `x = C(); x.pick()`, CPython calls
+   `replacement` and the graph reports `C.pick`. The walk skips the
+   nested body when a parameter shadows the receiver and descends only
+   into defaults. Visit parameter and return annotations in their
+   enclosing scope as well.
+   [Nested scope skip](../../src/frontends/python_confinement.zig#L465) ·
+   [Default-only walk](../../src/frontends/python_confinement.zig#L135)
+2. **P1 — Reading a classmethod can pass its class to an unknown
+   callable.** Let `C` define `@classmethod def expose(cls)` and an
+   instance method `pick`. At module level, call `patch(C.expose)`;
+   in `patch(bound)`, assign `bound.__self__.pick = replacement`.
+   CPython selects `replacement` for `x = C(); x.pick()`, while the
+   graph publishes `C.pick`. Class-leak collection discards the read of
+   `C` and tries to resolve the outer `C.expose` expression as a class
+   directly. Carry evidence of the class exposed by the bound method and
+   open that class when the method escapes.
+   [Class read handling](../../src/frontends/python_confinement.zig#L652) ·
+   [Leak target resolution](../../src/frontends/python.zig#L1118)
+3. **P1 — A write later in a method erases evidence of an inherited bound
+   method read.** Let `Base` define `hook(self)`. In
+   `C(Base).__init__`, call `patch(self.hook)` and then assign
+   `self.hook = 0`. The helper assigns
+   `bound.__self__.pick = replacement` and `C` defines its own
+   `pick`. CPython calls `replacement`; the graph reports `C.pick`.
+   The summary drops a read if the class assigns the name and declares
+   no method with that name in its own body. Preserve the read until MRO
+   lookup and binding order establish that it refers to plain data.
+   [Read filtering](../../src/frontends/python_confinement.zig#L431) ·
+   [Class summary](../../src/frontends/python.zig#L1517)
+4. **P1 — Method lookup compares an unmangled private definition with an
+   externally written attribute.** With `class C` declaring
+   `def __pick(self)`, CPython raises `AttributeError` for
+   `x.__pick()` in a module-level function, while the graph emits a
+   fact to `C.__pick`. The runtime spelling `x._C__pick()` calls
+   the declared method and is unresolved on the reviewed revision.
+   Use the declaring class and lexical access scope to compare runtime
+   spellings while retaining the declaration's source name and identity.
+   [Exact method name comparison](../../src/frontends/python.zig#L2881)
+5. **P2 — A type-only package hook suppresses a real runtime submodule.**
+   In `pkg/__init__.pyi`, declare `__getattr__`. Leave the paired
+   `pkg/__init__.py` empty, or omit it for an implicit namespace package.
+   With `pkg/sub.py` defining `ping`, CPython resolves
+   `from pkg import sub; sub.ping()` to the real submodule. The graph
+   returns unresolved because the fallback checks the union of stub and
+   runtime bindings. Editing only the stub changes the graph's runtime
+   result and leaves the CPython result constant. Take fallback metadata
+   from the selected lookup mode and preserve the runtime hook as a
+   negative control.
+   [Merged package bindings](../../src/frontends/python_modules.zig#L762) ·
+   [Fallback hook check](../../src/frontends/python.zig#L3176)
+
+### Implementation quality
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 0 | Round 7 findings 1–4 reproduce false call facts. |
+| Supported coverage | 0 | Round 7 finding 5 loses an exact runtime submodule call because of a type-only declaration. |
+| Incremental equivalence | 2 | The paired cycle, the stub-only edit, and edits that open and restore a runtime provider class matched fresh indexing at each state. |
+| Failure handling | 2 | Paired cycles terminate during cold indexing and sync. The full suite including the allocation-failure tests passed. |
+
+### Fix assessment
+
+| Earlier finding | Root cause | Before and after | Neighboring counterexample | Positive control | Disposition and evidence |
+| --- | --- | --- | --- | --- | --- |
+| Round 5 finding 2, runtime target behind a stub | 2 | 2 | 0 | 2 | The original mismatched re-export now points to the implementation and runtime class mutation blocks the instance call. Stub-only calls retain their type reference. Round 7 finding 5 shows that submodule fallback still mixes the lookup modes. |
+| Round 5 finding 3, star-expanded setter | 2 | 2 | 2 | 2 | Fixed. Both a star-expanded method replacement and a star-expanded `__class__` write withhold the old call fact. Unaffected direct instance calls still resolve. |
+| Round 5 finding 4, rebound `len` | 2 | 2 | 2 | 2 | Fixed. Both the module-level and local binding of `len` block the false fact. Read-only `vars` with the builtin retains the call fact. |
+| Round 5 finding 5, receiver aliased as `_` | 2 | 2 | 2 | 2 | Fixed. Assignment and loop target variants now block the fact. Assignment to an unrelated object named `_` still permits the correct call. |
+| Round 6 finding 1, descriptor reached through `super` | 2 | 2 | 2 | 2 | Fixed. Both implicit and two-argument `super` descriptor calls block exact dispatch. An ordinary `super().__init__()` path still resolves the inherited method. |
+| Round 6 finding 2, same-unit class mutation | 1 | 2 | 0 | 2 | Open for the wider confinement rule. Direct `setattr(C, ...)` now blocks the old fact, and a confined class still resolves. A bound classmethod can still expose `C` under round 7 finding 2. |
+| Round 6 finding 3, module revisit | N/A | N/A | N/A | N/A | Accepted coverage boundary. Both import orders stay unresolved, as documented in ADR 026 and agreed in round 6. |
+
+### Round 7 scores
+
+Using the weighting and rounding recorded in [round 3](#round-3-scores).
+
+| Assessment | Rubric points | Score |
+| --- | --- | --- |
+| Reviewed implementation | 4 / 8 | 6 / 10 |
+| Fixes reviewed in this round | 43 / 48 | 9 / 10 |
+
+The work has completed seven reviews and six fix cycles. Plan acceptance is
+`blocked` by the four confirmed false call facts above.
+
+### Round 7 verification
+
+- `./scripts/check-zig-version.sh` confirmed Zig 0.16.0.
+  `zig fmt --check build.zig src tests` and
+  `zig build test test-mcp preview-gate --summary all` exited 0 with
+  37/37 build steps, 435 tests passed and 2 skipped.
+- Compared local MCP builds of `9ff6690` and `7312f96`. The round 7
+  findings and neutral-position controls were run on CPython 3.12.12
+  and 3.14.3. Replayed round 5 and 6 controls and edit sequences against
+  the reviewed binary. Noncyclic paired imports now target `.py`,
+  while the stub-only annotation still resolves to `.pyi`.
+- The standard library count and timings in [cycle 6](#coverage-changes)
+  are the recorded single-run Debug measurements. The review reproduced
+  the fixture results and full test lane.
