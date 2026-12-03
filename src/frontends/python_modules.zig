@@ -152,6 +152,10 @@ pub const ExportedSymbol = struct {
     /// declare `DraftDependency` on every hop.
     chain_units: []const model.SourceUnitId = &.{},
     role: []const u8,
+    /// False when `unit` is a `.pyi` stub whose companion `.py` runtime file does
+    /// not confirm a matching single-binding export of the same role (e.g. `sub = Other()`).
+    /// Type-only lookups (`REFERENCES`) may still use the stub; runtime `CALLS` must not.
+    runtime_confirmed: bool = true,
 };
 
 pub const ModuleResolution = union(enum) {
@@ -300,8 +304,9 @@ pub fn aspectsOf(
             const sh = entity.extension.get(python_hierarchy.shadowed_members_key) orelse "";
             const ia = entity.extension.get(python_hierarchy.instance_assigned_key) orelse "";
             const da = entity.extension.get(python_hierarchy.dynamic_instance_attrs_key) orelse "";
+            const mc = entity.extension.get(python_hierarchy.mutates_class_key) orelse "";
             const ig = entity.extension.get(python_hierarchy.inherits_generic_key) orelse "";
-            const detail = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}|{s}", .{ bc, sh, ia, da, ig });
+            const detail = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}|{s}|{s}", .{ bc, sh, ia, da, mc, ig });
             defer gpa.free(detail);
             try appendAspect(gpa, out, mod.name, sym_name, entity.identity.role, detail, is_exp);
         } else if (entity.identity.container_path.len == 1 and std.mem.eql(u8, entity.identity.role, "method")) {
@@ -504,6 +509,92 @@ pub const Modules = struct {
         return count;
     }
 
+    fn checkAncestorsPermitted(
+        self: *const Modules,
+        graph: *Graph,
+        mod_name: []const u8,
+        chain_units: *std.ArrayList(model.SourceUnitId),
+        traversed_modules: *std.ArrayList([]const u8),
+        allocator: Allocator,
+    ) Allocator.Error!bool {
+        var i: usize = 0;
+        while (i < mod_name.len) : (i += 1) {
+            if (mod_name[i] != '.') continue;
+            const anc = mod_name[0..i];
+            try appendUniqueMod(allocator, traversed_modules, anc);
+            switch (try self.lookupUniqueProvider(graph, anc, allocator)) {
+                .missing => {},
+                .ambiguous => return false,
+                .unique => |au| {
+                    try appendUniqueUnit(allocator, chain_units, au.unit);
+                    if (au.runtime_unit) |aru| try appendUniqueUnit(allocator, chain_units, aru);
+                    if (!au.is_package) return false;
+                },
+            }
+        }
+        return true;
+    }
+
+    fn runtimeConfirmsExport(
+        self: *const Modules,
+        graph: *Graph,
+        runtime_unit: model.SourceUnitId,
+        mod_name: []const u8,
+        sym_name: []const u8,
+        expected_role: []const u8,
+        chain_units: *std.ArrayList(model.SourceUnitId),
+        traversed_modules: *std.ArrayList([]const u8),
+        allocator: Allocator,
+    ) Allocator.Error!bool {
+        try appendUniqueUnit(allocator, chain_units, runtime_unit);
+        const rt_surf = self.surfaces.getPtr(runtime_unit);
+        if (rt_surf) |rs| {
+            if (rs.has_wildcard or rs.all_filter == .dynamic) return false;
+            if (!rs.allowsName(sym_name)) return false;
+        }
+
+        // 1. Direct exportable definition of matching role in companion `.py`.
+        var defs: std.ArrayList(model.EntityId) = .empty;
+        try graph.definitionsInUnit(runtime_unit, &defs, allocator);
+        for (defs.items) |id| {
+            const entity = graph.entity(id) orelse continue;
+            if (!entity.isLive() or entity.kind != .definition) continue;
+            if (entity.identity.language != .python) continue;
+            if (entity.identity.container_path.len != 0) continue;
+            if (!isPythonFact(graph, id)) continue;
+            const ename = entity.identity.name orelse continue;
+            if (!std.mem.eql(u8, ename, sym_name)) continue;
+            const exp_val = entity.extension.get(exportable_key) orelse "false";
+            if (!std.mem.eql(u8, exp_val, "true")) continue;
+            if (rt_surf) |rs| {
+                if (countReexportsNamed(rs.reexports, sym_name) > 0) return false;
+            }
+            return std.mem.eql(u8, entity.identity.role, expected_role);
+        }
+
+        // 2. Single-binding explicit re-export in companion `.py`.
+        if (rt_surf) |rs| {
+            if (countReexportsNamed(rs.reexports, sym_name) != 1) return false;
+            for (rs.reexports) |r| {
+                if (!std.mem.eql(u8, r.local_name, sym_name)) continue;
+                var visited: std.ArrayList([]const u8) = .empty;
+                try visited.append(allocator, mod_name);
+                if (try self.resolveExportedSymbol(
+                    graph,
+                    r.target_module,
+                    r.target_name,
+                    &visited,
+                    chain_units,
+                    traversed_modules,
+                    allocator,
+                )) |resolved| {
+                    return resolved.runtime_confirmed and std.mem.eql(u8, resolved.role, expected_role);
+                }
+            }
+        }
+        return false;
+    }
+
     fn resolveExportedSymbol(
         self: *const Modules,
         graph: *Graph,
@@ -522,11 +613,16 @@ pub const Modules = struct {
         defer _ = visited.pop();
         try appendUniqueMod(allocator, traversed_modules, mod_name);
 
+        if (!(try self.checkAncestorsPermitted(graph, mod_name, chain_units, traversed_modules, allocator))) {
+            return null;
+        }
+
         const prov = switch (try self.lookupUniqueProvider(graph, mod_name, allocator)) {
             .unique => |u| u,
             else => return null,
         };
         try appendUniqueUnit(allocator, chain_units, prov.unit);
+        if (prov.runtime_unit) |ru| try appendUniqueUnit(allocator, chain_units, ru);
 
         const surf = self.surfaces.getPtr(prov.unit);
         if (surf) |s| {
@@ -546,11 +642,16 @@ pub const Modules = struct {
             if (!std.mem.eql(u8, ename, sym_name)) continue;
             const exp_val = entity.extension.get(exportable_key) orelse "false";
             if (!std.mem.eql(u8, exp_val, "true")) continue;
+            const rt_ok = if (prov.runtime_unit) |ru|
+                try self.runtimeConfirmsExport(graph, ru, mod_name, ename, entity.identity.role, chain_units, traversed_modules, allocator)
+            else
+                true;
             return .{
                 .name = ename,
                 .entity = id,
                 .provider_unit = prov.unit,
                 .role = entity.identity.role,
+                .runtime_confirmed = rt_ok,
             };
         }
 
@@ -568,11 +669,16 @@ pub const Modules = struct {
                     traversed_modules,
                     allocator,
                 )) |resolved| {
+                    const rt_ok = if (prov.runtime_unit) |ru|
+                        resolved.runtime_confirmed and try self.runtimeConfirmsExport(graph, ru, mod_name, r.local_name, resolved.role, chain_units, traversed_modules, allocator)
+                    else
+                        resolved.runtime_confirmed;
                     return .{
                         .name = try allocator.dupe(u8, r.local_name),
                         .entity = resolved.entity,
                         .provider_unit = resolved.provider_unit,
                         .role = resolved.role,
+                        .runtime_confirmed = rt_ok,
                     };
                 }
             }
@@ -618,11 +724,18 @@ pub const Modules = struct {
                                 // If also re-exported with the same name, fail closed.
                                 if (countReexportsNamed(s.reexports, sym_name) > 0) continue;
                             }
+                            var chain_units: std.ArrayList(model.SourceUnitId) = .empty;
+                            const rt_ok = if (prov.runtime_unit) |ru|
+                                try self.runtimeConfirmsExport(graph, ru, mod_name, sym_name, entity.identity.role, &chain_units, &traversed_modules, allocator)
+                            else
+                                true;
                             try exports.append(allocator, .{
                                 .name = sym_name,
                                 .entity = id,
                                 .provider_unit = prov.unit,
+                                .chain_units = try chain_units.toOwnedSlice(allocator),
                                 .role = entity.identity.role,
+                                .runtime_confirmed = rt_ok,
                             });
                             if (std.mem.eql(u8, entity.identity.role, "class")) {
                                 try seed_classes.append(allocator, id);
@@ -656,12 +769,17 @@ pub const Modules = struct {
                                     &traversed_modules,
                                     allocator,
                                 )) |resolved| {
+                                    const rt_ok = if (prov.runtime_unit) |ru|
+                                        resolved.runtime_confirmed and try self.runtimeConfirmsExport(graph, ru, mod_name, r.local_name, resolved.role, &chain_units, &traversed_modules, allocator)
+                                    else
+                                        resolved.runtime_confirmed;
                                     try exports.append(allocator, .{
                                         .name = try allocator.dupe(u8, r.local_name),
                                         .entity = resolved.entity,
                                         .provider_unit = resolved.provider_unit,
                                         .chain_units = try chain_units.toOwnedSlice(allocator),
                                         .role = resolved.role,
+                                        .runtime_confirmed = rt_ok,
                                     });
                                     if (std.mem.eql(u8, resolved.role, "class")) {
                                         try seed_classes.append(allocator, resolved.entity);

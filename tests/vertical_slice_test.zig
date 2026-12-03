@@ -6180,6 +6180,129 @@ test "python sync matches fresh indexing on intermediate re-export edits and sam
             try testing.expect(std.mem.indexOf(u8, c.resolution.unresolved.explanation, "shadowing any same-named submodule") != null);
         }
     }
+
+    // Round-4 P1-3 incremental sync: adding/removing non-package ancestor `anc.py`
+    // invalidates `consumer.py` importing `from anc.nested import sub`.
+    {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("anc/nested/__init__.py", "");
+        try tree.write("anc/nested/sub.py", "def ping():\n    return 1\n");
+        try tree.write("consumer.py", "from anc.nested import sub\ndef run():\n    sub.ping()\n");
+
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("anc/nested/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        // Adding ordinary `anc.py` blocks the nested package branch.
+        try tree.write("anc.py", "X = 1\n");
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("anc/nested/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        // Removing `anc.py` restores the PEP 420 namespace ancestor and the call fact.
+        try tree.remove("anc.py");
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("anc/nested/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+        }
+    }
+
+    // Round-4 P1-2 incremental sync: changing companion `stub_pkg/__init__.py`
+    // from matching `class sub` to `sub = Other()` behind an unchanged stub
+    // `stub_pkg/__init__.pyi` invalidates `consumer.py`.
+    {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("stub_pkg/__init__.pyi",
+            \\class sub:
+            \\    @staticmethod
+            \\    def ping() -> int: ...
+            \\
+        );
+        try tree.write("stub_pkg/__init__.py",
+            \\class sub:
+            \\    @staticmethod
+            \\    def ping():
+            \\        return 1
+            \\
+        );
+        try tree.write("consumer.py", "from stub_pkg import sub\ndef run():\n    sub.ping()\n");
+
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            var stub_ping: ?model.Entity = null;
+            for (snap.entities) |e| {
+                if (e.kind == .definition and e.identity.container_path.len == 1 and
+                    std.mem.eql(u8, e.identity.container_path[0], "sub") and
+                    std.mem.eql(u8, e.identity.name orelse "", "ping"))
+                {
+                    if (e.identity.scope == .unit) {
+                        if (snap.unit(e.identity.scope.unit)) |u| {
+                            if (std.mem.eql(u8, u.path, "stub_pkg/__init__.pyi")) stub_ping = e;
+                        }
+                    }
+                }
+            }
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = stub_ping.?.id,
+                .resolution = .fact,
+            }));
+        }
+
+        try tree.write("stub_pkg/__init__.py",
+            \\class Other:
+            \\    def ping(self):
+            \\        return 2
+            \\sub = Other()
+            \\
+        );
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .resolution = .fact,
+            }));
+        }
+    }
 }
 
 test "an elixir tree resolves visible .ex modules, keeps duplicate modules unresolved, and invalidates dependents" {

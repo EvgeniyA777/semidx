@@ -119,6 +119,7 @@ const LocalClass = struct {
     inherits_generic: bool = false,
     bases_closed: bool = true,
     has_dynamic_instance_attrs: bool = false,
+    has_class_mutation: bool = false,
     bases: std.ArrayList(ClassId) = .empty,
     methods: std.ArrayList(MethodEntry) = .empty,
     fields: std.ArrayList(ClassField) = .empty,
@@ -138,6 +139,13 @@ const LocalVarType = struct {
     name: []const u8,
     class_id: ClassId,
     assigned_after_byte: u32,
+    shadowed_attrs: []const []const u8 = &.{},
+    has_dynamic_attrs: bool = false,
+
+    fn deinit(self: *LocalVarType, gpa: Allocator) void {
+        if (self.shadowed_attrs.len > 0) gpa.free(self.shadowed_attrs);
+        self.shadowed_attrs = &.{};
+    }
 };
 
 const Binding = union(enum) {
@@ -536,6 +544,21 @@ fn isTypeCheckingIf(source: []const u8, node: ts.Node) bool {
     return std.mem.eql(u8, text, "TYPE_CHECKING") or std.mem.eql(u8, text, "typing.TYPE_CHECKING");
 }
 
+fn appendModuleAndAncestors(
+    allocator: Allocator,
+    out: *std.ArrayList([]const u8),
+    dotted_name: []const u8,
+) Allocator.Error!void {
+    if (dotted_name.len == 0) return;
+    var i: usize = 0;
+    while (i < dotted_name.len) : (i += 1) {
+        if (dotted_name[i] == '.' and i > 0) {
+            try appendUniqueString(allocator, out, dotted_name[0..i]);
+        }
+    }
+    try appendUniqueString(allocator, out, dotted_name);
+}
+
 fn collectImportsForRef(
     allocator: Allocator,
     node: ts.Node,
@@ -549,14 +572,10 @@ fn collectImportsForRef(
         while (children.next()) |child| {
             const ckind = child.kind();
             if (std.mem.eql(u8, ckind, "dotted_name")) {
-                const mod_name = child.text(source);
-                try appendUniqueString(allocator, out, mod_name);
-                if (child.namedChild(0)) |first| {
-                    try appendUniqueString(allocator, out, first.text(source));
-                }
+                try appendModuleAndAncestors(allocator, out, child.text(source));
             } else if (std.mem.eql(u8, ckind, "aliased_import")) {
                 if (child.childByFieldName("name")) |name_node| {
-                    try appendUniqueString(allocator, out, name_node.text(source));
+                    try appendModuleAndAncestors(allocator, out, name_node.text(source));
                 }
             }
         }
@@ -573,7 +592,7 @@ fn collectImportsForRef(
             resolved_base = try resolveRelativeModule(allocator, current_mod, rel.dots, rel.tail);
         }
         const base = resolved_base orelse return;
-        try appendUniqueString(allocator, out, base);
+        try appendModuleAndAncestors(allocator, out, base);
 
         var children = node.namedChildren();
         while (children.next()) |child| {
@@ -887,6 +906,7 @@ pub fn analyze(
         var inst_assigned_list: std.ArrayList([]const u8) = .empty;
         errdefer inst_assigned_list.deinit(gpa);
         var has_dynamic_inst = false;
+        var has_class_mut = false;
         if (statement.is_class) {
             try collectClassShadowedAndInstanceAttrs(
                 gpa,
@@ -896,6 +916,7 @@ pub fn analyze(
                 &shadowed_list,
                 &inst_assigned_list,
                 &has_dynamic_inst,
+                &has_class_mut,
             );
         }
         const shadowed_csv = if (shadowed_list.items.len > 0) try joinComma(builder, shadowed_list.items) else "";
@@ -919,6 +940,7 @@ pub fn analyze(
             shadowed_csv,
             inst_csv,
             has_dynamic_inst,
+            has_class_mut,
         );
         try builder.addRelationship(.{
             .kind = .defines,
@@ -955,6 +977,7 @@ pub fn analyze(
             .inherits_generic = inherits_generic,
             .bases_closed = decs_allowed,
             .has_dynamic_instance_attrs = has_dynamic_inst,
+            .has_class_mutation = has_class_mut,
             .shadowed_members = shadowed_list,
             .instance_assigned_members = inst_assigned_list,
         };
@@ -999,6 +1022,7 @@ pub fn analyze(
                     false,
                     "",
                     "",
+                    false,
                     false,
                 );
                 try builder.addRelationship(.{
@@ -1065,6 +1089,7 @@ pub fn analyze(
             .bases_closed = cls.bases_closed,
             .inherits_generic = cls.inherits_generic,
             .has_dynamic_instance_attrs = cls.has_dynamic_instance_attrs,
+            .has_class_mutation = cls.has_class_mutation,
             .bases = cls.bases.items,
             .methods = cls.methods.items,
             .shadowed_members = cls.shadowed_members.items,
@@ -1102,9 +1127,13 @@ pub fn analyze(
     var locals: std.ArrayList([]const u8) = .empty;
     defer locals.deinit(gpa);
     var local_types: std.ArrayList(LocalVarType) = .empty;
-    defer local_types.deinit(gpa);
+    defer {
+        for (local_types.items) |*lt| lt.deinit(gpa);
+        local_types.deinit(gpa);
+    }
     for (bodies.items) |body| {
         locals.clearRetainingCapacity();
+        for (local_types.items) |*lt| lt.deinit(gpa);
         local_types.clearRetainingCapacity();
         try collectBindings(gpa, source, body.definition, .definition, &locals);
         try emitFunctionTypeRefsAndCollectLocalTypes(builder, module, body, locals.items, &local_types);
@@ -1382,6 +1411,7 @@ fn collectClassShadowedAndInstanceAttrs(
     out_shadowed: *std.ArrayList([]const u8),
     out_inst_assigned: *std.ArrayList([]const u8),
     out_dynamic_inst: *bool,
+    out_mutates_class: *bool,
 ) !void {
     const body = class_def.childByFieldName("body") orelse return;
     var direct_def_names: std.ArrayList([]const u8) = .empty;
@@ -1400,7 +1430,7 @@ fn collectClassShadowedAndInstanceAttrs(
                 // Walk direct method body for `self.<attr> = ...` / `alias.<attr> = ...` / dynamic writes.
                 if (stmt.definition.childByFieldName("body")) |mbody| {
                     const first_param = firstParameterName(source, stmt.definition);
-                    try collectInstanceAttrWrites(gpa, source, mbody, first_param, out_inst_assigned, out_dynamic_inst);
+                    try collectInstanceAttrWrites(gpa, source, mbody, first_param, out_inst_assigned, out_dynamic_inst, out_mutates_class);
                 }
                 continue;
             }
@@ -1437,11 +1467,16 @@ fn collectClassShadowedAndInstanceAttrs(
     }
 }
 
-fn exprMayYieldAlias(source: []const u8, node: ts.Node, aliases: []const []const u8) bool {
+fn unwrapParens(node: ts.Node) ts.Node {
     var cur = node;
     while (std.mem.eql(u8, cur.kind(), "parenthesized_expression") and cur.namedChildCount() == 1) {
         cur = cur.namedChild(0).?;
     }
+    return cur;
+}
+
+fn exprMayYieldAlias(source: []const u8, node: ts.Node, aliases: []const []const u8) bool {
+    const cur = unwrapParens(node);
     const kind = cur.kind();
     if (std.mem.eql(u8, kind, "identifier")) {
         return sliceContainsName(aliases, cur.text(source));
@@ -1474,11 +1509,62 @@ fn exprMayYieldAlias(source: []const u8, node: ts.Node, aliases: []const []const
     }
     if (std.mem.eql(u8, kind, "expression_list") or
         std.mem.eql(u8, kind, "tuple") or
-        std.mem.eql(u8, kind, "list"))
+        std.mem.eql(u8, kind, "list") or
+        std.mem.eql(u8, kind, "set"))
     {
         var ch = cur.namedChildren();
         while (ch.next()) |item| {
             if (exprMayYieldAlias(source, item, aliases)) return true;
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, kind, "dictionary")) {
+        var ch = cur.namedChildren();
+        while (ch.next()) |item| {
+            if (std.mem.eql(u8, item.kind(), "pair")) {
+                if (item.childByFieldName("value")) |v| {
+                    if (exprMayYieldAlias(source, v, aliases)) return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, kind, "subscript")) {
+        if (cur.childByFieldName("value")) |val| {
+            return exprMayYieldAlias(source, val, aliases);
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, kind, "call")) {
+        if (cur.childByFieldName("function")) |fn_node| {
+            const fk = fn_node.kind();
+            if (std.mem.eql(u8, fk, "identifier")) {
+                const fname = fn_node.text(source);
+                if (std.mem.eql(u8, fname, "list") or
+                    std.mem.eql(u8, fname, "tuple") or
+                    std.mem.eql(u8, fname, "set") or
+                    std.mem.eql(u8, fname, "iter") or
+                    std.mem.eql(u8, fname, "reversed") or
+                    std.mem.eql(u8, fname, "enumerate") or
+                    std.mem.eql(u8, fname, "zip"))
+                {
+                    if (cur.childByFieldName("arguments")) |args| {
+                        var ach = args.namedChildren();
+                        while (ach.next()) |a| {
+                            if (exprMayYieldAlias(source, a, aliases)) return true;
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, fk, "attribute")) {
+                if (fn_node.childByFieldName("attribute")) |attr| {
+                    const aname = attr.text(source);
+                    if (std.mem.eql(u8, aname, "values") or std.mem.eql(u8, aname, "items")) {
+                        if (fn_node.childByFieldName("object")) |obj| {
+                            return exprMayYieldAlias(source, obj, aliases);
+                        }
+                    }
+                }
+            }
         }
     }
     return false;
@@ -1499,7 +1585,60 @@ fn collectAliasLhsIdentifiers(
         if (std.mem.eql(u8, kind, "attribute") or std.mem.eql(u8, kind, "subscript")) continue;
         if (std.mem.eql(u8, kind, "identifier")) {
             const name = cur.text(source);
-            if (!sliceContainsName(aliases.items, name)) {
+            if (!std.mem.eql(u8, name, "_") and !sliceContainsName(aliases.items, name)) {
+                try aliases.append(gpa, name);
+                changed.* = true;
+            }
+            continue;
+        }
+        try pushChildren(gpa, &stack, cur);
+    }
+}
+
+fn collectMatchPatternAliases(
+    gpa: Allocator,
+    source: []const u8,
+    pattern: ts.Node,
+    aliases: *std.ArrayList([]const u8),
+    changed: *bool,
+) Allocator.Error!void {
+    var stack: std.ArrayList(ts.Node) = .empty;
+    defer stack.deinit(gpa);
+    try stack.append(gpa, pattern);
+    while (stack.pop()) |cur| {
+        const kind = cur.kind();
+        if (std.mem.eql(u8, kind, "dotted_name")) {
+            // Single-segment `dotted_name` inside a `case_pattern` is a capture variable
+            // (`case alias:`), while multi-segment (`case Mod.VAL:`) is a value pattern.
+            if (cur.namedChildCount() == 1) {
+                const ident = cur.namedChild(0).?;
+                if (std.mem.eql(u8, ident.kind(), "identifier")) {
+                    const name = ident.text(source);
+                    if (!std.mem.eql(u8, name, "_") and !sliceContainsName(aliases.items, name)) {
+                        try aliases.append(gpa, name);
+                        changed.* = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "class_pattern")) {
+            // Child 0 is the class `dotted_name` (not a capture); subsequent children are subpatterns.
+            var idx = cur.namedChildCount();
+            while (idx > 1) {
+                idx -= 1;
+                if (cur.namedChild(idx)) |ch| try stack.append(gpa, ch);
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "keyword_pattern")) {
+            // Child 0 is the keyword attribute name (not a capture); child 1 is the subpattern.
+            if (cur.namedChild(1)) |sub| try stack.append(gpa, sub);
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "identifier")) {
+            const name = cur.text(source);
+            if (!std.mem.eql(u8, name, "_") and !sliceContainsName(aliases.items, name)) {
                 try aliases.append(gpa, name);
                 changed.* = true;
             }
@@ -1510,12 +1649,144 @@ fn collectAliasLhsIdentifiers(
 }
 
 fn isAliasDictAttr(source: []const u8, node: ts.Node, aliases: []const []const u8) bool {
-    if (!std.mem.eql(u8, node.kind(), "attribute")) return false;
-    const obj = node.childByFieldName("object") orelse return false;
-    const attr = node.childByFieldName("attribute") orelse return false;
+    const cur = unwrapParens(node);
+    if (!std.mem.eql(u8, cur.kind(), "attribute")) return false;
+    const obj = cur.childByFieldName("object") orelse return false;
+    const attr = cur.childByFieldName("attribute") orelse return false;
     return std.mem.eql(u8, obj.kind(), "identifier") and
         sliceContainsName(aliases, obj.text(source)) and
         std.mem.eql(u8, attr.text(source), "__dict__");
+}
+
+fn isAliasVarsCall(source: []const u8, node: ts.Node, aliases: []const []const u8) bool {
+    const cur = unwrapParens(node);
+    if (!std.mem.eql(u8, cur.kind(), "call")) return false;
+    const callee = cur.childByFieldName("function") orelse return false;
+    if (!std.mem.eql(u8, callee.kind(), "identifier") or !std.mem.eql(u8, callee.text(source), "vars")) return false;
+    const args = cur.childByFieldName("arguments") orelse return false;
+    if (args.namedChildCount() != 1) return false;
+    const arg0 = args.namedChild(0).?;
+    return exprMayYieldAlias(source, arg0, aliases);
+}
+
+fn isAliasDictExpr(source: []const u8, node: ts.Node, aliases: []const []const u8) bool {
+    return isAliasDictAttr(source, node, aliases) or isAliasVarsCall(source, node, aliases);
+}
+
+fn isSuperCallExpr(source: []const u8, node: ts.Node) bool {
+    const cur = unwrapParens(node);
+    if (!std.mem.eql(u8, cur.kind(), "call")) return false;
+    const callee = cur.childByFieldName("function") orelse return false;
+    return std.mem.eql(u8, callee.kind(), "identifier") and std.mem.eql(u8, callee.text(source), "super");
+}
+
+fn extractPlainStringLiteral(source: []const u8, node: ts.Node) ?[]const u8 {
+    const cur = unwrapParens(node);
+    if (!std.mem.eql(u8, cur.kind(), "string")) return null;
+    var ch = cur.namedChildren();
+    while (ch.next()) |child| {
+        if (std.mem.eql(u8, child.kind(), "interpolation")) return null;
+    }
+    const raw = cur.text(source);
+    if (raw.len < 2) return null;
+    const quote = raw[0];
+    if ((quote != '"' and quote != '\'') or raw[raw.len - 1] != quote) return null;
+    const inner = raw[1 .. raw.len - 1];
+    if (inner.len >= 2 and inner[0] == quote and inner[1] == quote) return null;
+    if (std.mem.indexOfScalar(u8, inner, '\\') != null) return null;
+    return inner;
+}
+
+fn recordDynamicAttrWrite(
+    gpa: Allocator,
+    source: []const u8,
+    maybe_attr_arg: ?ts.Node,
+    out: *std.ArrayList([]const u8),
+    out_dynamic: *bool,
+    out_mutates_class: *bool,
+) Allocator.Error!void {
+    if (maybe_attr_arg) |arg| {
+        if (extractPlainStringLiteral(source, arg)) |lit| {
+            if (std.mem.eql(u8, lit, "__class__")) {
+                out_mutates_class.* = true;
+                out_dynamic.* = true;
+                return;
+            }
+            if (std.mem.eql(u8, lit, "__dict__")) {
+                out_dynamic.* = true;
+                return;
+            }
+            try appendUniqueSlice(gpa, out, lit);
+            return;
+        }
+    }
+    out_mutates_class.* = true;
+    out_dynamic.* = true;
+}
+
+fn isSameNode(a: ts.Node, b: ts.Node) bool {
+    return a.startByte() == b.startByte() and a.endByte() == b.endByte();
+}
+
+/// Returns true iff `dict_node` (`vars(self)` or `self.__dict__`) is used in a
+/// strictly read-only position (e.g. `vars(self).get("k")`, `self.__dict__["k"]`
+/// read, `"k" in vars(self)`, `len(vars(self))`). Any mutation or escape
+/// (`d = vars(self)`, `.update(...)`, `vars(self)["k"] = ...`, passing to an
+/// unknown function) returns false so the caller fails closed.
+fn isReadOnlyDictUse(
+    source: []const u8,
+    dict_node: ts.Node,
+    parent: ?ts.Node,
+    grandparent: ?ts.Node,
+    in_write_target: bool,
+) bool {
+    if (in_write_target) return false;
+    const p = parent orelse return true;
+    const pkind = p.kind();
+    if (std.mem.eql(u8, pkind, "expression_statement")) return true;
+    if (std.mem.eql(u8, pkind, "attribute")) {
+        const obj = p.childByFieldName("object") orelse return false;
+        if (!isSameNode(unwrapParens(obj), dict_node)) return false;
+        const attr = p.childByFieldName("attribute") orelse return false;
+        const aname = attr.text(source);
+        return std.mem.eql(u8, aname, "get") or
+            std.mem.eql(u8, aname, "keys") or
+            std.mem.eql(u8, aname, "values") or
+            std.mem.eql(u8, aname, "items") or
+            std.mem.eql(u8, aname, "copy") or
+            std.mem.eql(u8, aname, "__contains__") or
+            std.mem.eql(u8, aname, "__len__") or
+            std.mem.eql(u8, aname, "__getitem__");
+    }
+    if (std.mem.eql(u8, pkind, "subscript")) {
+        const val = p.childByFieldName("value") orelse return false;
+        return isSameNode(unwrapParens(val), dict_node);
+    }
+    if (std.mem.eql(u8, pkind, "comparison_operator") or
+        std.mem.eql(u8, pkind, "not_operator"))
+    {
+        return true;
+    }
+    if (std.mem.eql(u8, pkind, "if_statement") or std.mem.eql(u8, pkind, "elif_clause")) {
+        if (p.childByFieldName("condition")) |cond| {
+            return isSameNode(unwrapParens(cond), dict_node);
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, pkind, "argument_list")) {
+        const gp = grandparent orelse return false;
+        if (!std.mem.eql(u8, gp.kind(), "call")) return false;
+        const fn_node = gp.childByFieldName("function") orelse return false;
+        if (!std.mem.eql(u8, fn_node.kind(), "identifier")) return false;
+        const fname = fn_node.text(source);
+        return std.mem.eql(u8, fname, "len") or
+            std.mem.eql(u8, fname, "bool") or
+            std.mem.eql(u8, fname, "list") or
+            std.mem.eql(u8, fname, "tuple") or
+            std.mem.eql(u8, fname, "set") or
+            std.mem.eql(u8, fname, "dict");
+    }
+    return false;
 }
 
 fn collectInstanceAttrWrites(
@@ -1525,74 +1796,128 @@ fn collectInstanceAttrWrites(
     first_param: ?[]const u8,
     out: *std.ArrayList([]const u8),
     out_dynamic: *bool,
+    out_mutates_class: *bool,
 ) !void {
     var self_aliases: std.ArrayList([]const u8) = .empty;
     defer self_aliases.deinit(gpa);
     if (first_param) |fp| try self_aliases.append(gpa, fp);
+    if (self_aliases.items.len == 0) return;
 
-    // Pass 1: fixed-point collection of local aliases of `self` (e.g. `alias = self`,
-    // `a = b = self`, `a, _ = self, 1`, `(alias := self)`).
-    if (self_aliases.items.len > 0) {
-        var iter: usize = 0;
-        var changed = true;
-        while (changed and iter < 16) : (iter += 1) {
-            changed = false;
-            var stack: std.ArrayList(ts.Node) = .empty;
-            defer stack.deinit(gpa);
-            try stack.append(gpa, body_block);
-            while (stack.pop()) |current| {
-                const kind = current.kind();
-                if (std.mem.eql(u8, kind, "class_definition")) continue;
-                if (std.mem.eql(u8, kind, "assignment")) {
-                    if (current.childByFieldName("left")) |left| {
-                        if (current.childByFieldName("right")) |right| {
-                            if (exprMayYieldAlias(source, right, self_aliases.items)) {
-                                try collectAliasLhsIdentifiers(gpa, source, left, &self_aliases, &changed);
-                            }
+    // Pass 1: fixed-point collection of local aliases of `self` across
+    // assignments, walrus (`:=`), `for` loops/comprehensions, `match`/`case`
+    // patterns, and `with ... as` clauses.
+    var iter: usize = 0;
+    var changed = true;
+    while (changed and iter < 16) : (iter += 1) {
+        changed = false;
+        var stack: std.ArrayList(ts.Node) = .empty;
+        defer stack.deinit(gpa);
+        try stack.append(gpa, body_block);
+        while (stack.pop()) |current| {
+            const kind = current.kind();
+            if (std.mem.eql(u8, kind, "class_definition")) continue;
+            if (std.mem.eql(u8, kind, "assignment")) {
+                if (current.childByFieldName("left")) |left| {
+                    if (current.childByFieldName("right")) |right| {
+                        if (exprMayYieldAlias(source, right, self_aliases.items)) {
+                            try collectAliasLhsIdentifiers(gpa, source, left, &self_aliases, &changed);
                         }
                     }
-                } else if (std.mem.eql(u8, kind, "named_expression")) {
-                    if (current.childByFieldName("name")) |name_node| {
-                        if (current.childByFieldName("value")) |val| {
-                            if (exprMayYieldAlias(source, val, self_aliases.items)) {
-                                try collectAliasLhsIdentifiers(gpa, source, name_node, &self_aliases, &changed);
+                }
+            } else if (std.mem.eql(u8, kind, "named_expression")) {
+                if (current.childByFieldName("name")) |name_node| {
+                    if (current.childByFieldName("value")) |val| {
+                        if (exprMayYieldAlias(source, val, self_aliases.items)) {
+                            try collectAliasLhsIdentifiers(gpa, source, name_node, &self_aliases, &changed);
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, kind, "for_statement") or std.mem.eql(u8, kind, "for_in_clause")) {
+                if (current.childByFieldName("left")) |left| {
+                    if (current.childByFieldName("right")) |right| {
+                        if (exprMayYieldAlias(source, right, self_aliases.items)) {
+                            try collectAliasLhsIdentifiers(gpa, source, left, &self_aliases, &changed);
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, kind, "match_statement")) {
+                const mbody = current.childByFieldName("body");
+                var subject_has_alias = false;
+                var mch = current.namedChildren();
+                while (mch.next()) |ch| {
+                    if (mbody != null and isSameNode(ch, mbody.?)) continue;
+                    if (exprMayYieldAlias(source, ch, self_aliases.items)) {
+                        subject_has_alias = true;
+                        break;
+                    }
+                }
+                if (subject_has_alias) {
+                    if (mbody) |blk| {
+                        var bch = blk.namedChildren();
+                        while (bch.next()) |clause| {
+                            if (!std.mem.eql(u8, clause.kind(), "case_clause")) continue;
+                            var cch = clause.namedChildren();
+                            while (cch.next()) |pat| {
+                                if (!std.mem.eql(u8, pat.kind(), "case_pattern")) continue;
+                                try collectMatchPatternAliases(gpa, source, pat, &self_aliases, &changed);
                             }
                         }
                     }
                 }
-                try pushChildren(gpa, &stack, current);
+            } else if (std.mem.eql(u8, kind, "as_pattern")) {
+                if (current.childByFieldName("alias")) |alias_target| {
+                    if (current.namedChild(0)) |val_expr| {
+                        if (exprMayYieldAlias(source, val_expr, self_aliases.items)) {
+                            try collectAliasLhsIdentifiers(gpa, source, alias_target, &self_aliases, &changed);
+                        }
+                    }
+                }
             }
+            try pushChildren(gpa, &stack, current);
         }
     }
 
-    // Pass 2: record attribute writes through any `self` alias and flag dynamic
-    // instance-attribute mutations (`setattr`, `delattr`, `object.__setattr__`,
-    // `<alias>.__dict__`, `<alias>.__class__`).
-    var stack: std.ArrayList(ts.Node) = .empty;
+    // Pass 2: parent-aware walk to record attribute writes through any `self`
+    // alias, target-checked `setattr`/`delattr`/`__setattr__`/`__delattr__`,
+    // and mutating/escaping uses of `vars(alias)` / `<alias>.__dict__`.
+    const WalkItem = struct {
+        node: ts.Node,
+        parent: ?ts.Node,
+        grandparent: ?ts.Node,
+        in_write_target: bool,
+    };
+    var stack: std.ArrayList(WalkItem) = .empty;
     defer stack.deinit(gpa);
-    try stack.append(gpa, body_block);
+    try stack.append(gpa, .{ .node = body_block, .parent = null, .grandparent = null, .in_write_target = false });
 
-    while (stack.pop()) |current| {
+    while (stack.pop()) |item| {
+        const current = item.node;
         const kind = current.kind();
         if (std.mem.eql(u8, kind, "class_definition")) continue;
+
+        if (isAliasDictExpr(source, current, self_aliases.items)) {
+            if (!isReadOnlyDictUse(source, current, item.parent, item.grandparent, item.in_write_target)) {
+                out_dynamic.* = true;
+            }
+        }
+
         if (std.mem.eql(u8, kind, "assignment") or std.mem.eql(u8, kind, "augmented_assignment")) {
             if (current.childByFieldName("left")) |left| {
-                try recordSelfAttrTargets(gpa, source, left, self_aliases.items, out, out_dynamic);
+                try recordSelfAttrTargets(gpa, source, left, self_aliases.items, out, out_dynamic, out_mutates_class);
             }
         } else if (std.mem.eql(u8, kind, "delete_statement")) {
-            try recordSelfAttrTargets(gpa, source, current, self_aliases.items, out, out_dynamic);
+            try recordSelfAttrTargets(gpa, source, current, self_aliases.items, out, out_dynamic, out_mutates_class);
         } else if (std.mem.eql(u8, kind, "call")) {
             if (current.childByFieldName("function")) |callee| {
                 const ckind = callee.kind();
+                const args = current.childByFieldName("arguments");
                 if (std.mem.eql(u8, ckind, "identifier")) {
                     const cname = callee.text(source);
                     if (std.mem.eql(u8, cname, "setattr") or std.mem.eql(u8, cname, "delattr")) {
-                        out_dynamic.* = true;
-                    } else if (std.mem.eql(u8, cname, "vars")) {
-                        if (current.childByFieldName("arguments")) |args| {
-                            if (args.namedChild(0)) |arg0| {
-                                if (exprMayYieldAlias(source, arg0, self_aliases.items)) {
-                                    out_dynamic.* = true;
+                        if (args) |a| {
+                            if (a.namedChild(0)) |target_arg| {
+                                if (exprMayYieldAlias(source, target_arg, self_aliases.items)) {
+                                    try recordDynamicAttrWrite(gpa, source, a.namedChild(1), out, out_dynamic, out_mutates_class);
                                 }
                             }
                         }
@@ -1601,18 +1926,50 @@ fn collectInstanceAttrWrites(
                     if (callee.childByFieldName("attribute")) |attr| {
                         const aname = attr.text(source);
                         if (std.mem.eql(u8, aname, "__setattr__") or std.mem.eql(u8, aname, "__delattr__")) {
-                            out_dynamic.* = true;
-                        }
-                    }
-                    if (callee.childByFieldName("object")) |obj| {
-                        if (isAliasDictAttr(source, obj, self_aliases.items)) {
-                            out_dynamic.* = true;
+                            const obj = callee.childByFieldName("object");
+                            if (obj != null and (exprMayYieldAlias(source, obj.?, self_aliases.items) or isSuperCallExpr(source, obj.?))) {
+                                const attr_arg = if (args) |a| a.namedChild(0) else null;
+                                try recordDynamicAttrWrite(gpa, source, attr_arg, out, out_dynamic, out_mutates_class);
+                            } else if (args) |a| {
+                                if (a.namedChild(0)) |target_arg| {
+                                    if (exprMayYieldAlias(source, target_arg, self_aliases.items)) {
+                                        try recordDynamicAttrWrite(gpa, source, a.namedChild(1), out, out_dynamic, out_mutates_class);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        try pushChildren(gpa, &stack, current);
+
+        const is_assign = std.mem.eql(u8, kind, "assignment") or std.mem.eql(u8, kind, "augmented_assignment");
+        const is_del = std.mem.eql(u8, kind, "delete_statement");
+        const is_sub = std.mem.eql(u8, kind, "subscript");
+        const assign_left = if (is_assign) current.childByFieldName("left") else null;
+        const sub_val = if (is_sub) current.childByFieldName("value") else null;
+        const next_parent = if (std.mem.eql(u8, kind, "parenthesized_expression")) item.parent else current;
+        const next_gp = if (std.mem.eql(u8, kind, "parenthesized_expression")) item.grandparent else item.parent;
+
+        var idx = current.namedChildCount();
+        while (idx > 0) {
+            idx -= 1;
+            const child = current.namedChild(idx) orelse continue;
+            const child_write = if (is_del)
+                true
+            else if (is_assign and assign_left != null and isSameNode(child, assign_left.?))
+                true
+            else if (is_sub)
+                item.in_write_target and sub_val != null and isSameNode(child, sub_val.?)
+            else
+                item.in_write_target;
+            try stack.append(gpa, .{
+                .node = child,
+                .parent = next_parent,
+                .grandparent = next_gp,
+                .in_write_target = child_write,
+            });
+        }
     }
 }
 
@@ -1623,6 +1980,7 @@ fn recordSelfAttrTargets(
     self_aliases: []const []const u8,
     out: *std.ArrayList([]const u8),
     out_dynamic: *bool,
+    out_mutates_class: *bool,
 ) !void {
     if (self_aliases.len == 0) return;
     var stack: std.ArrayList(ts.Node) = .empty;
@@ -1636,7 +1994,10 @@ fn recordSelfAttrTargets(
             const attr = cur.childByFieldName("attribute") orelse continue;
             if (std.mem.eql(u8, obj.kind(), "identifier") and sliceContainsName(self_aliases, obj.text(source))) {
                 const attr_name = attr.text(source);
-                if (std.mem.eql(u8, attr_name, "__dict__") or std.mem.eql(u8, attr_name, "__class__")) {
+                if (std.mem.eql(u8, attr_name, "__class__")) {
+                    out_mutates_class.* = true;
+                    out_dynamic.* = true;
+                } else if (std.mem.eql(u8, attr_name, "__dict__")) {
                     out_dynamic.* = true;
                 } else {
                     try appendUniqueSlice(gpa, out, attr_name);
@@ -1646,7 +2007,7 @@ fn recordSelfAttrTargets(
         }
         if (std.mem.eql(u8, kind, "subscript")) {
             if (cur.childByFieldName("value")) |val| {
-                if (isAliasDictAttr(source, val, self_aliases)) {
+                if (isAliasDictExpr(source, val, self_aliases)) {
                     out_dynamic.* = true;
                 }
             }
@@ -2343,8 +2704,8 @@ fn unwrapSingleType(node: ts.Node) ts.Node {
 }
 
 /// Returns true iff `cid` has a closed MRO where NO class defines or shadows
-/// `__new__` (so `Cls(...)` invokes `object.__new__(Cls)`, guaranteeing in
-/// CPython that the returned object's exact runtime class is `Cls`).
+/// `__new__` and NO class mutates `self.__class__` (so `Cls(...)` guarantees
+/// in CPython that the returned object's exact runtime class stays `Cls`).
 fn isExactConstructorClass(module: ModuleScope, cid: ClassId) Allocator.Error!bool {
     const mro_res = try python_hierarchy.computeMro(
         module.gpa,
@@ -2360,6 +2721,7 @@ fn isExactConstructorClass(module: ModuleScope, cid: ClassId) Allocator.Error!bo
 
     for (mro) |ancestor_id| {
         const node = python_hierarchy.findClassNode(ancestor_id, module.local_nodes, module.context.external_classes) orelse return false;
+        if (node.has_class_mutation) return false;
         for (node.methods) |m| {
             if (std.mem.eql(u8, m.name, "__new__")) return false;
         }
@@ -2447,11 +2809,30 @@ fn emitFunctionTypeRefsAndCollectLocalTypes(
                         if ((try countBodyBindings(module.gpa, module.source, block, var_name)) == 1 and
                             try isExactConstructorClass(module, cid))
                         {
-                            try out.append(module.gpa, .{
-                                .name = var_name,
-                                .class_id = cid,
-                                .assigned_after_byte = stmt.endByte(),
-                            });
+                            var local_assigned: std.ArrayList([]const u8) = .empty;
+                            defer local_assigned.deinit(module.gpa);
+                            var local_dynamic = false;
+                            var local_mutates_class = false;
+                            try collectInstanceAttrWrites(
+                                module.gpa,
+                                module.source,
+                                block,
+                                var_name,
+                                &local_assigned,
+                                &local_dynamic,
+                                &local_mutates_class,
+                            );
+                            if (!local_mutates_class) {
+                                const shadowed_slice = try local_assigned.toOwnedSlice(module.gpa);
+                                errdefer if (shadowed_slice.len > 0) module.gpa.free(shadowed_slice);
+                                try out.append(module.gpa, .{
+                                    .name = var_name,
+                                    .class_id = cid,
+                                    .assigned_after_byte = stmt.endByte(),
+                                    .shadowed_attrs = shadowed_slice,
+                                    .has_dynamic_attrs = local_dynamic,
+                                });
+                            }
                         }
                     }
                 }
@@ -2685,13 +3066,48 @@ const CallDecision = union(enum) {
     unresolved: []const u8,
 };
 
+fn checkAncestorPackages(
+    builder: *contract.BatchBuilder,
+    module: ModuleScope,
+    dotted_mod_name: []const u8,
+) !?[]const u8 {
+    var i: usize = 0;
+    while (i < dotted_mod_name.len) : (i += 1) {
+        if (dotted_mod_name[i] != '.' or i == 0) continue;
+        const anc = dotted_mod_name[0..i];
+        const anc_res = module.context.lookup(anc) orelse continue;
+        switch (anc_res) {
+            .missing => {},
+            .ambiguous => |count| return try builder.print(
+                "{d} indexed Python modules establish ancestor `{s}`, so importing `{s}` is ambiguous",
+                .{ count, anc, dotted_mod_name },
+            ),
+            .unique => |au| {
+                try module.ensureProviderDependency(builder, au.unit);
+                if (au.runtime_unit) |aru| try module.ensureProviderDependency(builder, aru);
+                if (!au.is_package) {
+                    return try builder.print(
+                        "ancestor `{s}` is a module (not a package), blocking import of `{s}`",
+                        .{ anc, dotted_mod_name },
+                    );
+                }
+            },
+        }
+    }
+    return null;
+}
+
 fn resolveExternalSymbol(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
     mod_name: []const u8,
     sym_name: []const u8,
     require_class: bool,
+    allow_type_only: bool,
 ) !CallDecision {
+    if (try checkAncestorPackages(builder, module, mod_name)) |reason| {
+        return .{ .unresolved = reason };
+    }
     const res = module.context.lookup(mod_name) orelse {
         return .{ .unresolved = try builder.print(
             "imported Python module `{s}` is not indexed in scope",
@@ -2721,6 +3137,12 @@ fn resolveExternalSymbol(
                 try module.ensureProviderDependency(builder, exp.provider_unit);
                 for (exp.chain_units) |cu| {
                     try module.ensureProviderDependency(builder, cu);
+                }
+                if (!allow_type_only and !exp.runtime_confirmed) {
+                    break :blk .{ .unresolved = try builder.print(
+                        "stub `{s}.{s}` is not confirmed as a matching runtime `{s}` in the companion `.py` module",
+                        .{ mod_name, sym_name, exp.role },
+                    ) };
                 }
                 if (require_class and !std.mem.eql(u8, exp.role, "class")) {
                     break :blk .{ .unresolved = try builder.print(
@@ -2777,8 +3199,8 @@ fn decideBareName(
                 break :blk .{ .local = index };
             },
             .decorated => .{ .unresolved = "the one module-level binding of this name is a decorated definition, whose decorators decide what the name is bound to" },
-            .imported_symbol => |imp| try resolveExternalSymbol(builder, module, imp.module_name, imp.symbol_name, require_class),
-            .imported_from_package => |imp| try resolveExternalSymbol(builder, module, imp.package_name, imp.member_name, require_class),
+            .imported_symbol => |imp| try resolveExternalSymbol(builder, module, imp.module_name, imp.symbol_name, require_class, allow_type_only),
+            .imported_from_package => |imp| try resolveExternalSymbol(builder, module, imp.package_name, imp.member_name, require_class, allow_type_only),
             .imported_module => .{ .unresolved = "this name is bound to an imported module, which is not directly callable" },
             .invalid_relative_import => .{ .unresolved = "relative import escapes above the import root" },
             .other => .{ .unresolved = "the one module-level binding of this name is not a covered definition" },
@@ -3044,11 +3466,17 @@ fn decideAttribute(
     }
 
     // 3. Exact-constructed local variable receiver (`x = Cls(); x.m(...)` with no
-    //    custom `__new__`, assigned strictly before this attribute access):
+    //    custom `__new__` or `__class__` mutation, assigned strictly before this attribute access):
     if (!require_class and std.mem.eql(u8, obj.kind(), "identifier")) {
         const obj_name = obj.text(module.source);
         for (local_types) |lt| {
             if (std.mem.eql(u8, lt.name, obj_name) and attr_node.startByte() > lt.assigned_after_byte) {
+                if (lt.has_dynamic_attrs) {
+                    return .{ .unresolved = "local instance has dynamic attribute mutations (`setattr`/`__dict__`), which can shadow methods at runtime" };
+                }
+                if (sliceContainsName(lt.shadowed_attrs, attr_name)) {
+                    return .{ .unresolved = "local instance assigns this attribute directly, shadowing class method lookup at runtime" };
+                }
                 return try resolveMethodViaMro(builder, module, lt.class_id, null, attr_name, false, true);
             }
         }
@@ -3098,19 +3526,22 @@ fn decideAttribute(
         },
         .imported_module => |imp| {
             if (std.mem.eql(u8, obj.kind(), "identifier")) {
-                return try resolveExternalSymbol(builder, module, imp.module_name, attr_name, require_class);
+                return try resolveExternalSymbol(builder, module, imp.module_name, attr_name, require_class, allow_type_only);
             }
             if (imp.dotted_target) |target| {
                 if (std.mem.eql(u8, obj_text, target)) {
-                    return try resolveExternalSymbol(builder, module, target, attr_name, require_class);
+                    return try resolveExternalSymbol(builder, module, target, attr_name, require_class, allow_type_only);
                 }
             }
             return .{ .unresolved = "chained attribute access does not match an imported module path" };
         },
         .imported_from_package => |imp| {
             if (std.mem.eql(u8, obj.kind(), "identifier")) {
+                if (try checkAncestorPackages(builder, module, imp.package_name)) |reason| {
+                    return .{ .unresolved = reason };
+                }
                 if (!require_class) {
-                    const as_cls = try resolveExternalSymbol(builder, module, imp.package_name, imp.member_name, true);
+                    const as_cls = try resolveExternalSymbol(builder, module, imp.package_name, imp.member_name, true, allow_type_only);
                     switch (as_cls) {
                         .external => |ext| {
                             return try resolveMethodViaMro(builder, module, .{ .external = ext.entity }, null, attr_name, false, false);
@@ -3119,8 +3550,9 @@ fn decideAttribute(
                     }
                 }
                 // Before falling back to submodule `pkg.sub`, verify that:
-                // 1. `pkg` is a package (or an implicit PEP 420 namespace directory, `.missing`),
-                //    never a plain non-package `pkg.py` module;
+                // 1. every ancestor of `pkg` (checked above) and `pkg` itself is a package
+                //    (or an implicit PEP 420 namespace directory, `.missing`), never a plain
+                //    non-package `pkg.py` module;
                 // 2. `pkg/__init__.py` (and any companion `__init__.pyi`) does NOT define
                 //    `__getattr__`, dynamic `__all__`, or `import *`;
                 // 3. `pkg` does NOT bind `sub` directly to a non-submodule attribute
@@ -3164,7 +3596,7 @@ fn decideAttribute(
                         .missing => {},
                     }
                 }
-                return try resolveExternalSymbol(builder, module, imp.submodule_name, attr_name, require_class);
+                return try resolveExternalSymbol(builder, module, imp.submodule_name, attr_name, require_class, allow_type_only);
             }
             return .{ .unresolved = "chained attribute access on an imported member is not resolved" };
         },
@@ -3202,8 +3634,9 @@ fn addDefinition(
     shadowed_csv: []const u8,
     inst_assigned_csv: []const u8,
     has_dynamic_inst: bool,
+    has_class_mut: bool,
 ) !u32 {
-    var labels: [10]model.ExtensionLabel = undefined;
+    var labels: [11]model.ExtensionLabel = undefined;
     var count: usize = 0;
     labels[count] = .{ .key = "python.construct", .value = if (statement.is_class) "class" else "function" };
     count += 1;
@@ -3241,6 +3674,10 @@ fn addDefinition(
     }
     if (has_dynamic_inst) {
         labels[count] = .{ .key = python_hierarchy.dynamic_instance_attrs_key, .value = "true" };
+        count += 1;
+    }
+    if (has_class_mut) {
+        labels[count] = .{ .key = python_hierarchy.mutates_class_key, .value = "true" };
         count += 1;
     }
 

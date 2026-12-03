@@ -2750,9 +2750,17 @@ test "python P2-1: allocation failure during class member indexing has no double
         \\class Widget:
         \\    flag = True
         \\    def __init__(self):
-        \\        self.item = 1
+        \\        for alias in (self,):
+        \\            alias.item = 1
+        \\        match self:
+        \\            case cur:
+        \\                _ = vars(cur).get("item")
         \\    def work(self):
         \\        return self.item
+        \\
+        \\def run():
+        \\    w = Widget()
+        \\    w.work()
         \\
     ;
     const input: contract.FrontendInput = .{ .unit = .{
@@ -2858,8 +2866,8 @@ test "python round-3 regressions: ctor assignment ordering, submodule fallback, 
         \\        return 2
         \\
         \\class DynamicSetattr:
-        \\    def __init__(self):
-        \\        setattr(self, "pick", lambda: 99)
+        \\    def __init__(self, name):
+        \\        setattr(self, name, lambda: 99)
         \\    def keep(self):
         \\        return 2
         \\
@@ -2876,7 +2884,7 @@ test "python round-3 regressions: ctor assignment ordering, submodule fallback, 
         \\    a.keep()
         \\
         \\def call_dynamic_setattr():
-        \\    d = DynamicSetattr()
+        \\    d = DynamicSetattr("pick")
         \\    d.keep()
         \\
         \\def call_dynamic_dict():
@@ -2948,7 +2956,7 @@ test "python round-3 regressions: ctor assignment ordering, submodule fallback, 
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_aliased, aliased_pick.?));
     try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_aliased, aliased_keep.?));
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_dyn_setattr, dyn_setattr_keep.?));
-    try expectPythonCallUnresolved(&snapshot, "call_dynamic_setattr", "keep", "mutates instance attributes dynamically");
+    try expectPythonCallUnresolved(&snapshot, "call_dynamic_setattr", "keep", "bound locally");
     try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_dyn_dict, dyn_dict_keep.?));
     try expectPythonCallUnresolved(&snapshot, "call_dynamic_dict", "keep", "mutates instance attributes dynamically");
 
@@ -3014,6 +3022,324 @@ test "python round-3 P2-1: allocation failure in python_modules.aspectsOf has no
         pythonAspectsOomProbe,
         .{ &graph, &analyzer.python_modules, unit },
     );
+}
+
+test "python round-4 regressions: __class__ super, stub class vs runtime, ancestor module, for/match aliases, and unrelated setattr/read-only vars" {
+    var analyzer = Analyzer.init(testing.allocator, null);
+    defer analyzer.deinit();
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    // P1-2: stub exports `class sub`, while companion runtime binds `sub = Other()`.
+    _ = try indexPythonAt(&analyzer, &graph, "stub_cls_pkg/__init__.pyi",
+        \\class sub:
+        \\    @staticmethod
+        \\    def ping() -> int: ...
+        \\
+    );
+    _ = try indexPythonAt(&analyzer, &graph, "stub_cls_pkg/__init__.py",
+        \\class Other:
+        \\    def ping(self):
+        \\        return 2
+        \\sub = Other()
+        \\
+    );
+    // P1-2 positive control: companion runtime confirms matching `class sub`.
+    _ = try indexPythonAt(&analyzer, &graph, "stub_ok_pkg/__init__.pyi",
+        \\class sub:
+        \\    @staticmethod
+        \\    def ping() -> int: ...
+        \\
+    );
+    _ = try indexPythonAt(&analyzer, &graph, "stub_ok_pkg/__init__.py",
+        \\class sub:
+        \\    @staticmethod
+        \\    def ping():
+        \\        return 1
+        \\
+    );
+
+    // P1-3: ordinary `anc.py` blocks nested package `anc.nested.sub`.
+    _ = try indexPythonAt(&analyzer, &graph, "anc.py", "X = 1\n");
+    _ = try indexPythonAt(&analyzer, &graph, "anc/nested/__init__.py", "");
+    _ = try indexPythonAt(&analyzer, &graph, "anc/nested/sub.py", "def ping():\n    return 1\n");
+
+    // P1-3 positive control: real package hierarchy `ok_pkg.nested.sub`.
+    _ = try indexPythonAt(&analyzer, &graph, "ok_pkg/__init__.py", "");
+    _ = try indexPythonAt(&analyzer, &graph, "ok_pkg/nested/__init__.py", "");
+    _ = try indexPythonAt(&analyzer, &graph, "ok_pkg/nested/sub.py", "def ping():\n    return 1\n");
+
+    _ = try indexPythonAt(&analyzer, &graph, "round4.py",
+        \\from stub_cls_pkg import sub as bad_stub_sub
+        \\from stub_ok_pkg import sub as ok_stub_sub
+        \\from anc.nested import sub as anc_sub
+        \\from anc.nested.sub import ping as anc_ping
+        \\import anc.nested.sub
+        \\from ok_pkg.nested import sub as ok_sub
+        \\
+        \\def other():
+        \\    return 99
+        \\
+        \\class Anchor:
+        \\    pass
+        \\class Left:
+        \\    def pick(self):
+        \\        return 1
+        \\class Right:
+        \\    def pick(self):
+        \\        return 2
+        \\class Second(Anchor, Right):
+        \\    pass
+        \\class MutatingFirst(Anchor, Left):
+        \\    def __init__(self):
+        \\        self.__class__ = Second
+        \\    def pick(self):
+        \\        return 3
+        \\class CleanFirst(Anchor, Left):
+        \\    def pick(self):
+        \\        return 4
+        \\
+        \\def probe_mutating_super():
+        \\    x = MutatingFirst()
+        \\    a = x.pick()
+        \\    b = super(Anchor, x).pick()
+        \\    return (a, b)
+        \\
+        \\def probe_caller_mutates_class():
+        \\    x = CleanFirst()
+        \\    x.__class__ = Second
+        \\    return super(Anchor, x).pick()
+        \\
+        \\def probe_clean_super():
+        \\    x = CleanFirst()
+        \\    a = x.pick()
+        \\    b = super(Anchor, x).pick()
+        \\    return (a, b)
+        \\
+        \\def probe_stub_mismatch(v: bad_stub_sub):
+        \\    bad_stub_sub.ping()
+        \\
+        \\def probe_stub_match():
+        \\    ok_stub_sub.ping()
+        \\
+        \\def probe_blocked_ancestors():
+        \\    anc_sub.ping()
+        \\    anc_ping()
+        \\    anc.nested.sub.ping()
+        \\
+        \\def probe_ok_nested():
+        \\    ok_sub.ping()
+        \\
+        \\class ForAliased:
+        \\    def __init__(self):
+        \\        for alias in (self,):
+        \\            alias.pick = other
+        \\    def pick(self):
+        \\        return 1
+        \\    def keep(self):
+        \\        return 2
+        \\
+        \\class MatchAliased:
+        \\    def __init__(self):
+        \\        match self:
+        \\            case alias:
+        \\                alias.pick = other
+        \\    def pick(self):
+        \\        return 1
+        \\    def keep(self):
+        \\        return 2
+        \\
+        \\class MatchClassAliased:
+        \\    def __init__(self):
+        \\        match self:
+        \\            case MatchClassAliased() as alias:
+        \\                alias.pick = other
+        \\    def pick(self):
+        \\        return 1
+        \\    def keep(self):
+        \\        return 2
+        \\
+        \\class Target:
+        \\    pass
+        \\
+        \\class UnrelatedSetattr:
+        \\    def __init__(self):
+        \\        target = Target()
+        \\        setattr(target, "seen", True)
+        \\    def pick(self):
+        \\        return 1
+        \\
+        \\class ReadOnlyVars:
+        \\    def __init__(self):
+        \\        _ = vars(self).get("seen")
+        \\        _ = self.__dict__.get("seen")
+        \\    def pick(self):
+        \\        return 1
+        \\
+        \\class EscapedVars:
+        \\    def __init__(self):
+        \\        d = vars(self)
+        \\        d["pick"] = other
+        \\    def pick(self):
+        \\        return 1
+        \\
+        \\class MutatedVars:
+        \\    def __init__(self):
+        \\        vars(self).update({"pick": other})
+        \\    def pick(self):
+        \\        return 1
+        \\
+        \\class StaticSetattrSelf:
+        \\    def __init__(self):
+        \\        setattr(self, "pick", other)
+        \\    def pick(self):
+        \\        return 1
+        \\    def keep(self):
+        \\        return 2
+        \\
+        \\def call_for_alias():
+        \\    a = ForAliased()
+        \\    a.pick()
+        \\    a.keep()
+        \\
+        \\def call_match_alias():
+        \\    a = MatchAliased()
+        \\    a.pick()
+        \\    a.keep()
+        \\
+        \\def call_match_class_alias():
+        \\    a = MatchClassAliased()
+        \\    a.pick()
+        \\    a.keep()
+        \\
+        \\def call_unrelated_setattr():
+        \\    u = UnrelatedSetattr()
+        \\    u.pick()
+        \\
+        \\def call_readonly_vars():
+        \\    r = ReadOnlyVars()
+        \\    r.pick()
+        \\
+        \\def call_escaped_vars():
+        \\    e = EscapedVars()
+        \\    e.pick()
+        \\
+        \\def call_mutated_vars():
+        \\    m = MutatedVars()
+        \\    m.pick()
+        \\
+        \\def call_static_setattr_self():
+        \\    s = StaticSetattrSelf()
+        \\    s.pick()
+        \\    s.keep()
+        \\
+    );
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    var left_pick: ?model.Entity = null;
+    var mut_pick: ?model.Entity = null;
+    var clean_pick: ?model.Entity = null;
+    var for_pick: ?model.Entity = null;
+    var for_keep: ?model.Entity = null;
+    var match_pick: ?model.Entity = null;
+    var match_keep: ?model.Entity = null;
+    var match_cls_pick: ?model.Entity = null;
+    var match_cls_keep: ?model.Entity = null;
+    var unrel_pick: ?model.Entity = null;
+    var ro_vars_pick: ?model.Entity = null;
+    var esc_vars_pick: ?model.Entity = null;
+    var mut_vars_pick: ?model.Entity = null;
+    var stat_self_pick: ?model.Entity = null;
+    var stat_self_keep: ?model.Entity = null;
+    var bad_stub_ping: ?model.Entity = null;
+    var ok_stub_ping: ?model.Entity = null;
+
+    for (snapshot.entities) |e| {
+        if (e.kind != .definition or e.identity.container_path.len != 1) continue;
+        const cls = e.identity.container_path[0];
+        const ename = e.identity.name orelse continue;
+        const path = switch (e.identity.scope) {
+            .unit => |uid| if (snapshot.unit(uid)) |u| u.path else "",
+            else => "",
+        };
+        if (std.mem.eql(u8, cls, "Left") and std.mem.eql(u8, ename, "pick")) left_pick = e;
+        if (std.mem.eql(u8, cls, "MutatingFirst") and std.mem.eql(u8, ename, "pick")) mut_pick = e;
+        if (std.mem.eql(u8, cls, "CleanFirst") and std.mem.eql(u8, ename, "pick")) clean_pick = e;
+        if (std.mem.eql(u8, cls, "ForAliased") and std.mem.eql(u8, ename, "pick")) for_pick = e;
+        if (std.mem.eql(u8, cls, "ForAliased") and std.mem.eql(u8, ename, "keep")) for_keep = e;
+        if (std.mem.eql(u8, cls, "MatchAliased") and std.mem.eql(u8, ename, "pick")) match_pick = e;
+        if (std.mem.eql(u8, cls, "MatchAliased") and std.mem.eql(u8, ename, "keep")) match_keep = e;
+        if (std.mem.eql(u8, cls, "MatchClassAliased") and std.mem.eql(u8, ename, "pick")) match_cls_pick = e;
+        if (std.mem.eql(u8, cls, "MatchClassAliased") and std.mem.eql(u8, ename, "keep")) match_cls_keep = e;
+        if (std.mem.eql(u8, cls, "UnrelatedSetattr") and std.mem.eql(u8, ename, "pick")) unrel_pick = e;
+        if (std.mem.eql(u8, cls, "ReadOnlyVars") and std.mem.eql(u8, ename, "pick")) ro_vars_pick = e;
+        if (std.mem.eql(u8, cls, "EscapedVars") and std.mem.eql(u8, ename, "pick")) esc_vars_pick = e;
+        if (std.mem.eql(u8, cls, "MutatedVars") and std.mem.eql(u8, ename, "pick")) mut_vars_pick = e;
+        if (std.mem.eql(u8, cls, "StaticSetattrSelf") and std.mem.eql(u8, ename, "pick")) stat_self_pick = e;
+        if (std.mem.eql(u8, cls, "StaticSetattrSelf") and std.mem.eql(u8, ename, "keep")) stat_self_keep = e;
+        if (std.mem.eql(u8, path, "stub_cls_pkg/__init__.pyi") and std.mem.eql(u8, cls, "sub") and std.mem.eql(u8, ename, "ping")) bad_stub_ping = e;
+        if (std.mem.eql(u8, path, "stub_ok_pkg/__init__.pyi") and std.mem.eql(u8, cls, "sub") and std.mem.eql(u8, ename, "ping")) ok_stub_ping = e;
+    }
+
+    // P1-1: `__class__` mutation in `__init__` or in caller blocks both `x.pick()` and `super(Anchor, x).pick()`.
+    const probe_mut_super = pythonDefinition(&snapshot, "probe_mutating_super", "function").?;
+    const probe_caller_mut = pythonDefinition(&snapshot, "probe_caller_mutates_class", "function").?;
+    const probe_clean_super = pythonDefinition(&snapshot, "probe_clean_super", "function").?;
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_mut_super, mut_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_mut_super, left_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_caller_mut, left_pick.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_clean_super, clean_pick.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_clean_super, left_pick.?));
+
+    // P1-2: stub-exported `class sub` with competing `sub = Other()` in `.py` blocks runtime `CALLS`
+    // while keeping type-annotation `REFERENCES`; confirmed companion `.py` class still resolves.
+    const bad_stub_cls = snapshot.findDefinition("stub_cls_pkg/__init__.pyi", "sub").?;
+    const probe_stub_mismatch = pythonDefinition(&snapshot, "probe_stub_mismatch", "function").?;
+    const probe_stub_match = pythonDefinition(&snapshot, "probe_stub_match", "function").?;
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_stub_mismatch, bad_stub_ping.?));
+    try testing.expectEqual(@as(usize, 1), snapshot.countRelationships(.{
+        .kind = .references,
+        .source = probe_stub_mismatch.id,
+        .target = bad_stub_cls.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_stub_match, ok_stub_ping.?));
+
+    // P1-3: ordinary `anc.py` blocks `from anc.nested import sub`, `from anc.nested.sub import ping`,
+    // and `import anc.nested.sub`, while real package hierarchy `ok_pkg.nested.sub` resolves.
+    const anc_sub_ping = snapshot.findDefinition("anc/nested/sub.py", "ping").?;
+    const ok_sub_ping = snapshot.findDefinition("ok_pkg/nested/sub.py", "ping").?;
+    const probe_blocked_anc = pythonDefinition(&snapshot, "probe_blocked_ancestors", "function").?;
+    const probe_ok_nested = pythonDefinition(&snapshot, "probe_ok_nested", "function").?;
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, probe_blocked_anc, anc_sub_ping));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, probe_ok_nested, ok_sub_ping));
+
+    // P1-4: `for` and `match` aliases of `self` block overridden `pick()` while keeping `keep()`.
+    const call_for = pythonDefinition(&snapshot, "call_for_alias", "function").?;
+    const call_match = pythonDefinition(&snapshot, "call_match_alias", "function").?;
+    const call_match_cls = pythonDefinition(&snapshot, "call_match_class_alias", "function").?;
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_for, for_pick.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_for, for_keep.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_match, match_pick.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_match, match_keep.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_match_cls, match_cls_pick.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_match_cls, match_cls_keep.?));
+
+    // P2-5: unrelated `setattr(target, ...)` and read-only `vars(self).get(...)` keep exact calls,
+    // while escaped/mutated `vars(self)` stays blocked and static `setattr(self, "pick", ...)` blocks only `pick`.
+    const call_unrel = pythonDefinition(&snapshot, "call_unrelated_setattr", "function").?;
+    const call_ro_vars = pythonDefinition(&snapshot, "call_readonly_vars", "function").?;
+    const call_esc_vars = pythonDefinition(&snapshot, "call_escaped_vars", "function").?;
+    const call_mut_vars = pythonDefinition(&snapshot, "call_mutated_vars", "function").?;
+    const call_stat_self = pythonDefinition(&snapshot, "call_static_setattr_self", "function").?;
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_unrel, unrel_pick.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_ro_vars, ro_vars_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_esc_vars, esc_vars_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_mut_vars, mut_vars_pick.?));
+    try testing.expectEqual(@as(usize, 0), countPythonCallFacts(&snapshot, call_stat_self, stat_self_pick.?));
+    try testing.expectEqual(@as(usize, 1), countPythonCallFacts(&snapshot, call_stat_self, stat_self_keep.?));
 }
 
 fn indexElixir(analyzer: *Analyzer, graph: *core.Graph, path: []const u8, source: []const u8) !core.reconcile.Outcome {
