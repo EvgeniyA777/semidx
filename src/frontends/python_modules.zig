@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const core = @import("semidx_core");
 const python = @import("python.zig");
 const python_hierarchy = @import("python_hierarchy.zig");
+const python_identifiers = @import("python_identifiers.zig");
 
 const model = core.model;
 const Graph = core.Graph;
@@ -27,16 +28,29 @@ pub const ModulePath = struct {
     name: []u8,
     is_package: bool,
     is_stub: bool = false,
+
+    /// Whether importing the dotted module `path` finds a `.py` file or a directory
+    /// because this unit exists. `pkg/sub.pyi` gives no runtime `pkg.sub`, while
+    /// `pkg/sub/x.pyi` shows that the directory is there.
+    fn establishes(self: ModulePath, path: []const u8) bool {
+        if (!isAtOrBelow(self.name, path)) return false;
+        return !self.isStubFile() or self.name.len > path.len;
+    }
+
+    fn isStubFile(self: ModulePath) bool {
+        return self.is_stub and !self.is_package;
+    }
 };
 
+/// Whether an import can name this path segment. CPython looks for a file whose
+/// name is the normalized identifier, so a segment that normalization changes is
+/// never found.
 fn isPythonIdentifier(segment: []const u8) bool {
-    if (segment.len == 0) return false;
-    const first = segment[0];
-    if (!std.ascii.isAlphabetic(first) and first != '_') return false;
-    for (segment[1..]) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
+    if (segment.len == 0 or std.ascii.isDigit(segment[0])) return false;
+    for (segment) |ch| {
+        if (ch < 0x80 and !std.ascii.isAlphanumeric(ch) and ch != '_') return false;
     }
-    return true;
+    return python_identifiers.keepsSpelling(segment);
 }
 
 pub fn moduleNameForPath(allocator: Allocator, path: []const u8) Allocator.Error!?ModulePath {
@@ -98,11 +112,14 @@ pub const ModuleSurface = struct {
     /// Package-level single-binding explicit imports of same-named submodules
     /// (e.g. `from . import sub` in `pkg/__init__.py`).
     explicit_submodules: []const []const u8 = &.{},
-    /// The unit contains `from ... import *` or does not parse, so it may bind
-    /// names that `bound_names` lacks.
+    /// The unit has `from ... import *`, an identifier that NFKC may change, or a
+    /// syntax error, so it may bind names that `bound_names` lacks.
     open_names: bool = false,
-    /// Names this package's `.py` initializer binds although an indexed submodule
-    /// has the same name. Importing that submodule rebinds the attribute, so the
+    /// The unit does not parse, so importing it raises unless this parser is behind
+    /// the language.
+    unparsed: bool = false,
+    /// Names this package's `.py` initializer binds although the package has an
+    /// indexed submodule or subdirectory with the same name. Importing that submodule rebinds the attribute, so the
     /// name has no single runtime object. Set by `Modules.noteSurface`.
     contested: []const []const u8 = &.{},
 
@@ -143,15 +160,15 @@ pub const ModuleSurface = struct {
         return false;
     }
 
-    /// Whether the initializer of `package` binds `name` by importing from that
-    /// submodule, which loads it first and leaves the binding in place.
-    fn loadsSubmodule(self: *const ModuleSurface, package: []const u8, name: []const u8) bool {
+    /// Whether the package initializer binds `name` by importing from the submodule
+    /// `path` of that name, which loads it first and leaves the binding in place.
+    fn loadsSubmodule(self: *const ModuleSurface, path: []const u8, name: []const u8) bool {
         for (self.explicit_submodules) |explicit| {
             if (std.mem.eql(u8, explicit, name)) return true;
         }
         for (self.reexports) |r| {
             if (!std.mem.eql(u8, r.local_name, name)) continue;
-            return reachesMember(r.target_module, package, name);
+            return isAtOrBelow(r.target_module, path);
         }
         return false;
     }
@@ -181,20 +198,18 @@ pub const ExportedSymbol = struct {
     role: []const u8,
 };
 
-/// Whether `module_name` is `package.member` or lies below it.
-fn reachesMember(module_name: []const u8, package: []const u8, member: []const u8) bool {
-    if (!std.mem.startsWith(u8, module_name, package)) return false;
-    var segments = std.mem.splitScalar(u8, module_name[package.len..], '.');
-    // The text before the first dot is empty unless `package` ends mid-segment.
-    if (segments.first().len != 0) return false;
-    return std.mem.eql(u8, segments.next() orelse return false, member);
+/// Whether `module_name` is the dotted `path` or lies below it.
+fn isAtOrBelow(module_name: []const u8, path: []const u8) bool {
+    if (!std.mem.startsWith(u8, module_name, path)) return false;
+    return module_name.len == path.len or module_name[path.len] == '.';
 }
 
 /// The reader key of one package member, `pkg.member/`. No module name ends in a
-/// slash, so it never meets a module key. A unit below the member carries it, and
-/// an initializer that binds the name reads it.
-pub fn memberKey(allocator: Allocator, package: []const u8, member: []const u8) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}.{s}/", .{ package, member });
+/// slash, so it never meets a module key. The units that establish the member
+/// carry it. An initializer that binds the name reads it, and so does a unit
+/// whose `import pkg.member` needs the member to exist.
+pub fn memberKey(allocator: Allocator, path: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/", .{path});
 }
 
 /// Calls `visit(key)` with the member key of each package member on the path of
@@ -208,7 +223,7 @@ pub fn eachMemberKey(
     var dot = std.mem.indexOfScalar(u8, module_name, '.');
     while (dot) |i| {
         dot = std.mem.indexOfScalarPos(u8, module_name, i + 1, '.');
-        const key = try memberKey(allocator, module_name[0..i], module_name[i + 1 .. dot orelse module_name.len]);
+        const key = try memberKey(allocator, module_name[0 .. dot orelse module_name.len]);
         defer allocator.free(key);
         try visit(context, key);
     }
@@ -230,6 +245,7 @@ pub const ModuleResolution = union(enum) {
         is_package: bool,
         all_dynamic: bool,
         open_names: bool,
+        unparsed: bool,
         bound_names: []const []const u8,
         explicit_submodules: []const []const u8,
         exports: []const ExportedSymbol,
@@ -244,8 +260,10 @@ pub const ContextEntry = struct {
 
 pub const Context = struct {
     entries: []const ContextEntry = &.{},
+    /// The requested member keys that an indexed unit establishes.
+    members: []const []const u8 = &.{},
     external_classes: []const python_hierarchy.ClassNode = &.{},
-    /// Every dotted module name inspected (including intermediate and leaf
+    /// Every module name and member key inspected (including intermediate and leaf
     /// re-export targets) so `Analyzer` registers reader hints for all of them.
     traversed_modules: []const []const u8 = &.{},
     /// `ModuleSurface.contested` of the analyzed unit.
@@ -260,6 +278,15 @@ pub const Context = struct {
             };
         }
         return null;
+    }
+
+    /// Whether a `.py` file or a directory stands at the dotted `path`, for a path
+    /// that `referencedModules` asked about.
+    pub fn hasMember(self: *const Context, path: []const u8) bool {
+        for (self.members) |key| {
+            if (std.mem.eql(u8, key[0 .. key.len - 1], path)) return true;
+        }
+        return false;
     }
 };
 
@@ -327,16 +354,15 @@ pub fn aspectsOf(
         true,
     );
 
-    if (!mod.is_stub) {
-        const Sink = struct {
-            gpa: Allocator,
-            out: *std.ArrayList(Aspect),
-            fn add(self: @This(), key: []const u8) Allocator.Error!void {
-                try appendAspect(self.gpa, self.out, key, "", "member", "", false);
-            }
-        };
-        try eachMemberKey(gpa, mod.name, Sink{ .gpa = gpa, .out = out }, Sink.add);
-    }
+    const Sink = struct {
+        gpa: Allocator,
+        out: *std.ArrayList(Aspect),
+        mod: ModulePath,
+        fn add(self: @This(), key: []const u8) Allocator.Error!void {
+            if (self.mod.establishes(key[0 .. key.len - 1])) try appendAspect(self.gpa, self.out, key, "", "member", "", false);
+        }
+    };
+    try eachMemberKey(gpa, mod.name, Sink{ .gpa = gpa, .out = out, .mod = mod }, Sink.add);
 
     // Include `ModuleSurface` (`__all__`, re-exports, wildcard, bound names, and
     // explicit submodule imports) so edits invalidate transitive readers in `Upkeep`.
@@ -356,7 +382,7 @@ pub fn aspectsOf(
             try appendAspect(gpa, out, mod.name, r.local_name, "reexport", target, true);
         }
         if (surf.open_names) {
-            try appendAspect(gpa, out, mod.name, "*", "open", "", false);
+            try appendAspect(gpa, out, mod.name, "*", "open", if (surf.unparsed) "unparsed" else "", false);
         }
         for (surf.bound_names) |bn| {
             try appendAspect(gpa, out, mod.name, bn, "bound", "", false);
@@ -423,7 +449,7 @@ pub const Modules = struct {
     providers: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
     readers: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
     surfaces: std.AutoHashMapUnmanaged(model.SourceUnitId, ModuleSurface) = .empty,
-    /// `.py` units at or below each package member, by `memberKey`.
+    /// The units that may establish each package member, by `memberKey`.
     members: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
 
     pub fn init(gpa: Allocator) Modules {
@@ -483,7 +509,6 @@ pub const Modules = struct {
         const mod = (try moduleNameForPath(self.gpa, record.path)) orelse return;
         defer self.gpa.free(mod.name);
         try self.addUnit(&self.providers, mod.name, unit);
-        if (mod.is_stub) return;
         const Sink = struct {
             modules: *Modules,
             unit: model.SourceUnitId,
@@ -528,11 +553,11 @@ pub const Modules = struct {
             out.deinit(self.gpa);
         }
         for (surface.bound_names) |name| {
-            const key = try memberKey(self.gpa, mod.name, name);
+            const key = try std.fmt.allocPrint(self.gpa, "{s}.{s}/", .{ mod.name, name });
             defer self.gpa.free(key);
             try self.noteReader(unit, key);
-            if (surface.loadsSubmodule(mod.name, name)) continue;
-            if (!try self.hasMember(graph, key, mod.name, name)) continue;
+            if (surface.loadsSubmodule(key[0 .. key.len - 1], name)) continue;
+            if (!try self.hasMember(graph, key)) continue;
             const owned = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(owned);
             try out.append(self.gpa, owned);
@@ -540,21 +565,15 @@ pub const Modules = struct {
         return try out.toOwnedSlice(self.gpa);
     }
 
-    /// Whether a live `.py` unit is the submodule `package.member` or lies below it.
-    fn hasMember(
-        self: *const Modules,
-        graph: *Graph,
-        key: []const u8,
-        package: []const u8,
-        member: []const u8,
-    ) Allocator.Error!bool {
+    /// Whether a live unit establishes the member of `key`.
+    fn hasMember(self: *const Modules, graph: *Graph, key: []const u8) Allocator.Error!bool {
         const units = self.members.get(key) orelse return false;
         for (units.items) |unit| {
             const record = graph.unit(unit) orelse continue;
             if (!record.isLive() or record.language != .python) continue;
             const actual = (try moduleNameForPath(self.gpa, record.path)) orelse continue;
             defer self.gpa.free(actual.name);
-            if (!actual.is_stub and reachesMember(actual.name, package, member)) return true;
+            if (actual.establishes(key[0 .. key.len - 1])) return true;
         }
         return false;
     }
@@ -886,6 +905,7 @@ pub const Modules = struct {
             .is_package = provider.is_package,
             .all_dynamic = surface.all_filter == .dynamic,
             .open_names = surface.open_names,
+            .unparsed = surface.unparsed,
             .bound_names = try dupeNames(allocator, surface.bound_names),
             .explicit_submodules = try dupeNames(allocator, surface.explicit_submodules),
             .exports = try self.exportsOf(graph, mode, provider.unit, mod_name, seed_classes, traversed_modules, allocator),
@@ -898,6 +918,7 @@ pub const Modules = struct {
         return out;
     }
 
+    /// Answers each requested module name and member key.
     pub fn contextFor(
         self: *const Modules,
         graph: *Graph,
@@ -906,11 +927,16 @@ pub const Modules = struct {
     ) Allocator.Error!Context {
         if (requested_modules.len == 0) return .{};
         var entries: std.ArrayList(ContextEntry) = .empty;
+        var members: std.ArrayList([]const u8) = .empty;
         var seed_classes: std.ArrayList(model.EntityId) = .empty;
         var traversed_modules: std.ArrayList([]const u8) = .empty;
 
         for (requested_modules) |mod_name| {
             try appendUniqueMod(allocator, &traversed_modules, mod_name);
+            if (std.mem.endsWith(u8, mod_name, "/")) {
+                if (try self.hasMember(graph, mod_name)) try members.append(allocator, try allocator.dupe(u8, mod_name));
+                continue;
+            }
             try entries.append(allocator, .{
                 .module_name = try allocator.dupe(u8, mod_name),
                 .type = try self.resolveModule(graph, .type, mod_name, &seed_classes, &traversed_modules, allocator),
@@ -921,6 +947,7 @@ pub const Modules = struct {
         const ext_classes = try python_hierarchy.loadExternalClasses(graph, seed_classes.items, allocator);
         return .{
             .entries = try entries.toOwnedSlice(allocator),
+            .members = try members.toOwnedSlice(allocator),
             .external_classes = ext_classes,
             .traversed_modules = try traversed_modules.toOwnedSlice(allocator),
         };

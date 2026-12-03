@@ -20,6 +20,7 @@ pub const zig = @import("zig.zig");
 pub const python = @import("python.zig");
 pub const python_modules = @import("python_modules.zig");
 pub const python_hierarchy = @import("python_hierarchy.zig");
+pub const python_identifiers = @import("python_identifiers.zig");
 pub const elixir = @import("elixir.zig");
 pub const elixir_modules = @import("elixir_modules.zig");
 pub const kotlin = @import("kotlin.zig");
@@ -2334,8 +2335,8 @@ test "python Level 4 supports .pyi stub precedence, PEP 420 namespaces, TYPE_CHE
         \\if TYPE_CHECKING:
         \\    from .a import Store, Box
         \\
-        \\type MyBox = Box
-        \\StoreAlias: TypeAlias = Store
+        \\MyBox: TypeAlias = Box
+        \\type StoreAlias = Store
         \\
         \\def wrap(fn):
         \\    return fn
@@ -2727,6 +2728,18 @@ test "python round-2 regressions: staticmethod/final super, dynamic dispatch, __
     }));
 }
 
+test "python identifiers that NFKC may change are recognized" {
+    for ([_][]const u8{ "", "ping", "_C__f", "caf\u{e9}", "\u{434}\u{435}\u{43b}\u{43e}", "\u{8bf4}\u{660e}", "\u{ac00}", "\u{3b1}_1" }) |name| {
+        try testing.expect(python_identifiers.keepsSpelling(name));
+    }
+    const changeable = [_][]const u8{
+        "\u{212a}", "\u{b5}", "\u{fb01}le", "\u{ff21}", "\u{1d431}", "\u{17f}elf", "\u{2c7c}", // compatibility forms
+        "e\u{301}", "x\u{302}\u{323}", "\u{1100}\u{1161}", // sequences that compose or reorder
+        "\xe2\x84", "\xff", // not UTF-8
+    };
+    for (changeable) |name| try testing.expect(!python_identifiers.keepsSpelling(name));
+}
+
 fn pythonOomProbe(allocator: std.mem.Allocator, input: contract.FrontendInput, tree: ts.Tree) !void {
     var surf = try python.extractModuleSurface(allocator, tree.root(), input.unit.bytes, input.unit.path);
     defer surf.deinit(allocator);
@@ -2744,6 +2757,9 @@ test "python P2-1: allocation failure during class member indexing has no double
     const src =
         \\from dataclasses import dataclass
         \\from pkg import helper
+        \\import deep.sub
+        \\from typing import Optional, TypeAlias
+        \\Maybe: TypeAlias = Optional[Widget]
         \\__all__ = ["Widget"]
         \\@dataclass
         \\class Widget:
@@ -2762,6 +2778,9 @@ test "python P2-1: allocation failure during class member indexing has no double
         \\        self.v = self.w
         \\    def pick(self):
         \\        return self.v
+        \\
+        \\def wrapped(x: Widget | None, y: Maybe):
+        \\    deep.f()
         \\
         \\def run():
         \\    w = Widget()

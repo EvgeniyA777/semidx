@@ -54,12 +54,19 @@ fail-closed guarantees:
      `import a.b.c` and `import a.b.c as x` read `b` from `a` and `c` from `a.b`, so
      they resolve only when each package initializer on the path leaves that
      attribute to the submodule. An initializer that binds the name another way than
-     `from . import b`, has `import *`, or does not parse leaves the call unresolved.
+     `from . import b`, or whose names are open (item 7), leaves the call unresolved.
      `from a.b import f` takes the module itself and needs no such check.
-     A name that a `.py` initializer binds while an indexed `.py` submodule has the
-     same name has no single runtime object, because importing the submodule rebinds
-     it. It is neither exported nor called as a fact, unless the initializer binds it
-     by importing from that submodule.
+     A name that a `.py` initializer binds while the package has an indexed `.py`
+     submodule or a subdirectory of the same name has no single runtime object,
+     because importing the submodule rebinds it. It is neither exported nor called
+     as a fact, unless the initializer binds it by importing from that submodule.
+   - **Dotted imports bind their root last** (added 2026-12-03,
+     [fix cycle 9](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#fix-cycle-9-2026-12-03)).
+     `import a.b` binds `a` only after it has loaded `a.b`, so `a.f()` resolves only
+     when every indexed module on the path parses and `a.b` is an indexed `.py`
+     module or a directory that holds an indexed `.py` or `.pyi` unit. `a/b.pyi`
+     alone is not enough for a runtime lookup. A module that reaches `sys.modules`
+     another way, such as `collections.abc`, stays unresolved here.
 2. **PEP 420 implicit namespace packages**:
    - Submodules under directories without `__init__.py` resolve via their
      dotted paths (`import ns.sub`, `from ns.sub import f`, and relative
@@ -78,7 +85,15 @@ fail-closed guarantees:
    - Unwrap parameterized generic types (`Box[int]` -> `Box`) in type
      annotations and base lists when the outer name resolves to a covered class.
    - Resolve PEP 695 `type Alias = Target` and `Alias: TypeAlias = Target`
-     in type annotations with a cycle guard.
+     in type annotations with a cycle guard. A wrapper around an alias is checked
+     against the class behind it, and `X[int]` on `type X = Target` is withheld
+     because CPython raises.
+   - `T | None` asks the metaclass of `T` for `__or__`, so it names `T` only when
+     the class hierarchy is closed. `Optional[T]` asks nothing of `T`.
+   - A stdlib or builtin name has its own meaning (`Optional`, `Generic`,
+     `TYPE_CHECKING`, `@dataclass`, `@cache`, `@staticmethod`) only when the scope
+     that reads it reaches the module's import or the builtin, and no indexed module
+     has the stdlib module's name.
 5. **Decorator `REFERENCES`**:
    - Emit `REFERENCES` from decorated `function`, `class`, and `method`
      definitions to resolved local or imported decorator callables (`@dec`,
@@ -91,6 +106,20 @@ fail-closed guarantees:
    - Provide a snapshot-level coverage classifier categorizing Python `CALLS`
      and `REFERENCES` into `fact`, `ambiguous`, `open_hierarchy`,
      `external_or_builtin`, `dynamic_or_shadowed`, and `other_unresolved`.
+7. **Open names and Unicode** (added 2026-12-03, fix cycle 9):
+   - CPython compares identifiers after NFKC normalization, and this frontend
+     compares bytes. The two agree for ASCII and for the characters listed in
+     `src/frontends/python_identifiers.zig`, which normalization never changes,
+     reorders, or composes.
+   - A unit with any other identifier has open names, as with `import *` or a
+     syntax error. None of its module names is resolved or exported.
+   - The whole unit is withheld because one such identifier can be another spelling
+     of any name. A full NFKC table would keep those units. It was not added because
+     in about 37,000 local Python files (installed packages, a package cache, and
+     the standard library) only two of CPython's own tests have an identifier that
+     NFKC changes.
+   - Module paths follow the same rule. A path segment that NFKC changes is not a
+     module name, because CPython looks for the normalized spelling on disk.
 
 ## Consequences
 

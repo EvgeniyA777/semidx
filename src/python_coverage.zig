@@ -64,6 +64,7 @@ pub fn classifyExplanation(explanation: []const u8) Bucket {
     }
     if (std.mem.indexOf(u8, explanation, "dynamic dispatch") != null or
         std.mem.indexOf(u8, explanation, "import *") != null or
+        std.mem.indexOf(u8, explanation, "Unicode normalization") != null or
         std.mem.indexOf(u8, explanation, "__all__") != null or
         std.mem.indexOf(u8, explanation, "TYPE_CHECKING") != null or
         std.mem.indexOf(u8, explanation, "rebound") != null or

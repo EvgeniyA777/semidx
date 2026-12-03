@@ -6913,6 +6913,158 @@ test "python local binding edits hide and reveal a private module name" {
     });
 }
 
+test "python names that Unicode normalization may change are never facts" {
+    // U+212A KELVIN SIGN and `K` are one name to CPython.
+    const def = "def K():\n    pass\n";
+    const ping = "def ping():\n    pass\n";
+    const rebound = [_][2][]const u8{ .{ "pkg/K.py", ping }, .{ "pkg/other.py", ping }, .{ "pkg/__init__.py", "from . import K\nfrom . import other as \u{212a}\n" } };
+    const accent = "def \u{e9}():\n    pass\n";
+    const cases = [_]PythonCase{
+        .{ .name = "parameter", .source = "run", .call = "K", .target = null, .files = &.{.{ "reader.py", def ++ "def run(\u{212a}):\n    return K()\n" }} },
+        .{ .name = "second definition", .call = "K", .target = null, .files = &.{.{ "reader.py", def ++ "def \u{212a}():\n    pass\ndef go():\n    return K()\n" }} },
+        .{ .name = "global of another function", .call = "K", .target = null, .files = &.{.{ "reader.py", def ++ "def s():\n    global \u{212a}\n    \u{212a} = s\ndef go():\n    return K()\n" }} },
+        .{ .name = "second definition in the provider", .call = "K", .target = null, .files = &.{
+            .{ "p.py", def ++ "def \u{212a}():\n    pass\n" }, .{ "reader.py", "from p import K\ndef go():\n    return K()\n" },
+        } },
+        .{ .name = "package member under an alias", .call = "ping", .target = null, .files = &(rebound ++ .{.{ "reader.py", "import pkg.K as m\ndef go():\n    return m.ping()\n" }}) },
+        .{ .name = "package member", .call = "ping", .target = null, .files = &(rebound ++ .{.{ "reader.py", "import pkg.K\ndef go():\n    return pkg.K.ping()\n" }}) },
+        .{ .name = "package member through from", .call = "ping", .target = null, .files = &(rebound ++ .{.{ "reader.py", "from pkg import K\ndef go():\n    return K.ping()\n" }}) },
+        .{ .name = "decomposed accent", .source = "run", .call = "\u{e9}", .target = null, .files = &.{.{ "reader.py", accent ++ "def run(e\u{301}):\n    return \u{e9}()\n" }} },
+        .{ .name = "conjoining jamo", .source = "run", .call = "\u{ac00}", .target = null, .files = &.{.{ "reader.py", "def \u{ac00}():\n    pass\ndef run(\u{1100}\u{1161}):\n    return \u{ac00}()\n" }} },
+        // Names that normalization keeps, and text that is not a name.
+        .{ .name = "accent", .call = "\u{e9}", .target = "reader.py:\u{e9}", .files = &.{.{ "reader.py", accent ++ "def go():\n    return \u{e9}()\n" }} },
+        .{ .name = "cyrillic name of another unit", .call = "\u{434}\u{430}", .target = "p.py:\u{434}\u{430}", .files = &.{
+            .{ "p.py", "def \u{434}\u{430}():\n    pass\n" }, .{ "reader.py", "from p import \u{434}\u{430}\ndef go():\n    return \u{434}\u{430}()\n" },
+        } },
+        .{ .name = "comment and string", .call = "K", .target = "reader.py:K", .files = &.{.{ "reader.py", "# \u{212a}\nUNIT = '\u{212a}'\n" ++ def ++ "def go():\n    return K()\n" }} },
+        // A module path is compared as it is written on disk.
+        .{ .name = "module with an accent", .call = "ping", .target = "\u{e9}.py:ping", .files = &.{ .{ "\u{e9}.py", ping }, .{ "reader.py", "import \u{e9}\ndef go():\n    return \u{e9}.ping()\n" } } },
+        .{ .name = "package name beside a submodule with an accent", .call = "\u{e9}", .target = null, .files = &.{
+            .{ "pkg/__init__.py", accent }, .{ "pkg/\u{e9}.py", "" }, .{ "reader.py", "from pkg import \u{e9}\ndef go():\n    return \u{e9}()\n" },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+    try expectPythonEdits("reader.py", "run", &.{
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def run(\u{212a}):\n    K()\n" } }, .target = null },
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def run(k):\n    K()\n" } }, .target = "reader.py" },
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def run(\u{212a}):\n    K()\n" } }, .target = null },
+    });
+}
+
+test "python type wrappers mean the stdlib name only where the annotation reads it" {
+    const head = "from typing import Optional, TypeAlias, Generic, TypeVar\nimport typing\nT = TypeVar('T')\nclass A: pass\nclass B: pass\nclass Hook:\n    def __class_getitem__(cls, i): return B\n";
+    const meta = "class M(type):\n    def __or__(cls, o): return B\nclass Own(metaclass=M): pass\n";
+    // In every null `target` CPython 3.12 and 3.14 annotate with another class, or raise.
+    const cases = [_]struct { name: []const u8, body: []const u8, target: ?[]const u8, typing: ?[]const u8 = null }{
+        .{ .name = "module Optional", .body = "class C:\n    def run(self) -> Optional[A]: pass\n", .target = "A" },
+        .{ .name = "typing.Optional", .body = "class C:\n    def run(self) -> typing.Optional[A]: pass\n", .target = "A" },
+        .{ .name = "class binding", .body = "class C:\n    Optional = Hook\n    def run(self) -> Optional[A]: pass\n", .target = null },
+        .{ .name = "class binding of the module", .body = "class C:\n    typing = Hook\n    def run(self) -> typing.Optional[A]: pass\n", .target = null },
+        .{ .name = "function type parameter", .body = "def run[Optional](x: Optional[A]): pass\n", .target = null },
+        .{ .name = "class type parameter", .body = "class C[Optional]:\n    def run(self) -> Optional[A]: pass\n", .target = null },
+        .{ .name = "private name of the module", .body = "from typing import Optional as __O\nclass C:\n    def run(self) -> __O[A]: pass\n", .target = null },
+        .{ .name = "private class binding", .body = "from typing import Optional as _C__O\nclass C:\n    __O = Hook\n    def run(self) -> _C__O[A]: pass\n", .target = null },
+        .{ .name = "alias reads the module", .body = "X: TypeAlias = Optional[A]\nclass C:\n    Optional = Hook\n    def run(self) -> X: pass\n", .target = "A" },
+        .{ .name = "local module named typing", .body = "class C:\n    def run(self) -> Optional[A]: pass\n", .target = null, .typing = "class Optional:\n    def __class_getitem__(cls, i): return i\n" },
+        // `A | None` asks the metaclass of `A`.
+        .{ .name = "plain union", .body = "def run(x: A | None): pass\n", .target = "A" },
+        .{ .name = "metaclass", .body = meta ++ "def run(x: Own | None): pass\n", .target = null },
+        .{ .name = "inherited metaclass", .body = meta ++ "class Sub(Own): pass\ndef run(x: None | Sub): pass\n", .target = null },
+        .{ .name = "metaclass under Optional", .body = meta ++ "def run(x: Optional[Own]): pass\n", .target = "Own" },
+        .{ .name = "unknown base", .body = "from elsewhere import Base\nclass Sub(Base): pass\ndef run(x: Sub | None): pass\n", .target = null },
+        .{ .name = "alias with a metaclass", .body = meta ++ "X: TypeAlias = Own\ndef run(x: X | None): pass\n", .target = null },
+        // A subscript on an alias asks the class behind it.
+        .{ .name = "subscripted alias", .body = "X: TypeAlias = Hook\ndef run(x: X[int]): pass\n", .target = null },
+        .{ .name = "subscripted generic alias", .body = "class Box(Generic[T]): pass\nX: TypeAlias = Box[T]\ndef run(x: X[int]): pass\n", .target = "Box" },
+        .{ .name = "subscripted alias statement", .body = "class Box(Generic[T]): pass\ntype X = Box\ndef run(x: X[int]): pass\n", .target = null },
+        .{ .name = "subscripted optional alias", .body = "class Box(Generic[T]): pass\nX: TypeAlias = Optional[Box]\ndef run(x: X[int]): pass\n", .target = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("python case: {s}\n", .{case.name});
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        const source = try std.mem.concat(testing.allocator, u8, &.{ head, case.body });
+        defer testing.allocator.free(source);
+        try tree.write("reader.py", source);
+        if (case.typing) |typing| try tree.write("typing.py", typing);
+        _ = try tree.rescan();
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const run = snap.findDefinition("reader.py", "run").?;
+        var facts = snap.relationships(.{ .kind = .references, .source = run.id, .resolution = .fact });
+        const fact = facts.next();
+        if (case.target) |target| {
+            try testing.expectEqualStrings(target, snap.entityById(fact.?.claim.relationship.target.entity).?.identity.name.?);
+            try testing.expect(facts.next() == null);
+        } else try testing.expect(fact == null);
+    }
+}
+
+test "python stdlib decorators come from the stdlib and the scope that reads them" {
+    const cached = "from functools import cache\n@cache\ndef a():\n    pass\ndef go():\n    a()\n";
+    try expectPythonEdits("reader.py", "go", &.{
+        .{ .edit = .{ .write = .{ "reader.py", cached } }, .target = "reader.py" },
+        .{ .edit = .{ .write = .{ "functools.py", "def cache(f):\n    return print\n" } }, .target = null },
+        .{ .edit = .{ .move = .{ "functools.py", "other.py" } }, .target = "reader.py" },
+    });
+
+    // More classes than the binding list starts with, so it grows between them.
+    const gpa = testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    try source.appendSlice(gpa, "import abc\ndef keep(f):\n    return f\n");
+    for (0..40) |i| try source.print(gpa, "class C{d}:\n    @abc.abstractmethod\n    def kept{d}(self): pass\n    @staticmethod\n    def plain{d}(): pass\n", .{ i, i, i });
+    try source.appendSlice(gpa, "class S:\n    staticmethod = keep\n    @staticmethod\n    def shadowed(self): pass\n");
+    var tree = try Tree.init(gpa);
+    defer tree.deinit();
+    try tree.write("reader.py", source.items);
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const key = semidx.frontends.python_hierarchy.method_kind_key;
+    for (0..40) |i| {
+        var buffer: [16]u8 = undefined;
+        try testing.expectEqualStrings("instance", snap.findDefinition("reader.py", try std.fmt.bufPrint(&buffer, "kept{d}", .{i})).?.extension.get(key).?);
+        try testing.expectEqualStrings("staticmethod", snap.findDefinition("reader.py", try std.fmt.bufPrint(&buffer, "plain{d}", .{i})).?.extension.get(key).?);
+    }
+    try testing.expectEqualStrings("decorated_other", snap.findDefinition("reader.py", "shadowed").?.extension.get(key).?);
+}
+
+test "python import of a dotted module binds its root only when the module is there" {
+    const ping = "def ping():\n    pass\n";
+    const root = [2][]const u8{ "pkg/__init__.py", ping };
+    const reader = [2][]const u8{ "reader.py", "import pkg.sub\ndef go():\n    return pkg.ping()\n" };
+    const deep = [2][]const u8{ "reader.py", "import pkg.a.b\ndef go():\n    return pkg.ping()\n" };
+    const cases = [_]PythonCase{
+        .{ .name = "runtime submodule", .call = "ping", .target = "pkg/__init__.py:ping", .files = &.{ root, .{ "pkg/sub.py", "" }, reader } },
+        .{ .name = "namespace package", .call = "ping", .target = "pkg/__init__.py:ping", .files = &.{ root, .{ "pkg/sub/x.py", "" }, reader } },
+        .{ .name = "directory of stubs", .call = "ping", .target = "pkg/__init__.py:ping", .files = &.{ root, .{ "pkg/sub/__init__.pyi", "" }, reader } },
+        .{ .name = "stub only", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub.pyi", "" }, reader } },
+        .{ .name = "nothing indexed", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub2.py", "" }, reader } },
+        .{ .name = "unparsable submodule", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub.py", "x = = 1\n" }, reader } },
+        .{ .name = "stub-only leaf of a deeper path", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/a/__init__.py", "" }, .{ "pkg/a/b.pyi", "" }, deep } },
+        .{ .name = "unparsable middle package", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/a/__init__.py", "x = = 1\n" }, .{ "pkg/a/b.py", "" }, deep } },
+        .{ .name = "middle name is a module", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/a.py", "" }, .{ "pkg/a/b.py", "" }, deep } },
+        .{ .name = "package name beside a directory of stubs", .call = "sub", .target = null, .files = &.{
+            .{ "pkg/__init__.py", "def sub():\n    pass\n" }, .{ "pkg/sub/x.pyi", "" }, .{ "reader.py", "import pkg.sub\ndef go():\n    return pkg.sub()\n" },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+    try expectPythonEdits("reader.py", "go", &.{
+        .{ .edit = .{ .write = root }, .target = null },
+        .{ .edit = .{ .write = reader }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub.pyi", "" } }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub.py", "" } }, .target = "pkg/__init__.py" },
+        .{ .edit = .{ .write = .{ "pkg/sub.py", "x = = 1\n" } }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub.py", "x = 1\n" } }, .target = "pkg/__init__.py" },
+        .{ .edit = .{ .remove = "pkg/sub.py" }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub/deep/x.py", "x = 2\n" } }, .target = "pkg/__init__.py" },
+        .{ .edit = .{ .move = .{ "pkg/sub/deep/x.py", "x.py" } }, .target = null },
+        .{ .edit = .{ .move = .{ "pkg/sub.pyi", "pkg/sub/__init__.pyi" } }, .target = "pkg/__init__.py" },
+        .{ .edit = .{ .move = .{ "pkg/sub/__init__.pyi", "pkg/sub.pyi" } }, .target = null },
+    });
+}
+
 test "python stub-only modules keep type references and stub base classes" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();
