@@ -627,3 +627,122 @@ review.
 - **Verification.** `zig fmt --check build.zig src tests` passed.
   `zig build test test-mcp preview-gate --summary all` exited 0 with 37/37
   steps, 430 tests passed and 2 skipped. Zig 0.16.0.
+
+### Step 2: proposed fact conditions
+
+Status: **awaiting review. No code has changed for this step.** It covers
+[round 5 findings 2–5](#round-5-open-findings), which stay open.
+
+**Shared cause.** Both rules start from a fact and subtract known
+counterexamples: equal name and role for stubs, and listed ways to write
+through `self` for instances. Anything unlisted passes. The proposal reverses
+the burden: emit a fact only when every condition holds, and treat any form the
+rule does not recognize as unresolved.
+
+#### Rule A: target of an imported call
+
+Runtime lookups are calls, constructors, base classes, decorators, and `super`
+arguments. Type lookups are annotations and `TYPE_CHECKING` imports. They
+resolve separately and never authorize each other. A runtime lookup gives a
+fact only when:
+
+1. every module on the path has exactly one live `.py` provider, and the
+   ancestor-package check passes;
+2. each hop is read from that `.py` surface and binds the name once, as an
+   explicit re-export or an exportable `def` or `class`, with no `import *`,
+   dynamic `__all__`, or cycle on the path;
+3. the path ends in that `.py` definition, which is the target. Class evidence
+   (MRO, methods, overrides) comes from `.py` classes too.
+
+Stubs keep type `REFERENCES`. The name-and-role comparison in
+`runtimeConfirmsExport` is removed, and with it the mutual recursion of step 1.
+
+#### Rule B: target of `x.m()` on a constructed instance
+
+1. **Exact class.** `x = C(...)` is the only binding of `x` and precedes the
+   call. `C` satisfies rule A or is local, its MRO is closed, and the existing
+   `__new__`, `__getattribute__`, and override checks hold.
+2. **Confined in the class.** In every method of every class in the MRO, each
+   occurrence of the receiver parameter, nested functions, lambdas, and
+   comprehensions included, is one of:
+   - `self.a` read, written, or deleted, where `a` is not a dunder name. A
+     written or deleted `a` counts as overridden;
+   - `self.h(...)`, where `h` is a plain method in the MRO. Reading `self.h`
+     without calling it is an escape, as is calling a decorated `h` outside the
+     stdlib allowlist;
+   - `vars(self)` or `self.__dict__` used only for `.get`, a subscript read, or
+     `in`, or as the sole argument of `len`, with `vars` and `len` confirmed
+     unshadowed;
+   - a literal `setattr(self, "a", v)` or `delattr(self, "a")`, with no star or
+     keyword arguments, the builtin confirmed unshadowed, and `a` not a dunder
+     name. `a` counts as overridden;
+   - `self` as the second argument of an unshadowed two-argument `super`.
+     `super(...)` in either form is allowed only as the receiver of a direct
+     call whose name is not `__setattr__`, `__delattr__`, or
+     `__getattribute__`.
+
+   Accessing a class attribute bound outside `def` is an escape unless its value
+   is a literal, because a descriptor receives the instance. `locals()`, `eval`,
+   `exec`, and zero-argument `vars()` in a method are escapes.
+3. **Confined in the caller.** The same list applies to `x` in the calling
+   body. An escape counts when it precedes the call, shares a loop with it, or
+   sits in a nested function. A later `return x` does not count.
+4. **Selected member.** `m` is not overridden, and the first MRO class that
+   binds it has one plain `def`.
+
+An escape opens the instance for every method and for `super(Anchor, x)`.
+
+**Boundary.** Changes made through other modules, frame or garbage-collector
+introspection, and rebinding of the `builtins` module stay outside, as in
+[ADR 015](../adr/015_add_minimal_python_frontend.md#the-boundary-of-exactness).
+
+#### Evidence
+
+CPython 3.12.2 and 3.14.3 agreed on every probe. `6cb4418` and the step 1 build
+gave the same graph results, so none of these is a step 1 regression. Besides
+the round 5 reproductions, the probes found false facts of the same two kinds.
+Their disposition is open, priority P1.
+
+| Probe | CPython calls | Graph today | Expected under the rules |
+| --- | --- | --- | --- |
+| Round 5: mismatched re-export, runtime `__class__` change behind a stub | `actual.ping`, `D.pick` | fact to `expected.ping`, stub `C.pick` | fact to `actual.ping`; unresolved |
+| Stub `def`, companion re-exports from `b` | `b.ping` | fact to `a.pyi::ping` | fact to `b.py::ping` |
+| New: stub declares `C.pick`, runtime `C` inherits it from `B` | `B.pick` | fact to stub `C.pick` | fact to `B.pick` |
+| New: runtime metaclass intercepts `C.pick` behind a stub | the metaclass result | fact to stub `C.pick` | unresolved |
+| Round 5: star `setattr`, rebound `len`, `_ = self`, `for _` | `other` | fact to `C.pick` | unresolved |
+| New: in `__init__`, `patch(self)`, `patch(o=self)`, `box.append(self)`, a local function taking `self`, or `self.h(self)` | `other` | fact to `C.pick` | unresolved |
+| New: `s = setattr` or `f = object.__setattr__`, then a call with `self` | `other` | fact to `C.pick` | unresolved |
+| New: `patch(self.h)` through `__self__`, `self == E()`, `locals()['self']`, a decorated `self.h()`, or a descriptor read | `other` | fact to `C.pick` | unresolved |
+| New: `type(self).pick = ...` or `self.__class__.pick = ...` | the new function | fact to `C.pick` | unresolved |
+| New: `patch(x)` in the caller before `x.pick()`, or in the same loop | `other` | fact to `C.pick` | unresolved |
+| Controls: matching stub and companion, for a function and a class | the `.py` definition | fact to the stub definition | fact to the `.py` definition |
+| Controls: no `__init__`, `self.v = 1`, `self.h()`, `print(self.v)`, `super().__init__()`, unrelated `__getattr__`, `patch(x)` after the call | `C.pick` | fact | same fact |
+
+The conditions on two-argument `super` in a method, `eval`, `exec`, and
+zero-argument `vars()` were not probed.
+
+#### Decisions for the reviewer
+
+1. **Call target behind a stub.** Rule A moves `CALLS` facts from the stub to
+   the `.py` definition. That changes decision 1 of
+   [ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md),
+   existing test expectations, and the capability matrix. Recommended.
+2. **Stub without a `.py` companion.** The graph reports a fact to the stub,
+   while CPython raised `ModuleNotFoundError` in the probe. A native module
+   could provide it, but nothing indexed establishes that. Recommended:
+   unresolved, with its own reason.
+3. **Class changed by its own unit.** `setattr(C, "pick", ...)` and `patch(C)`
+   at module level also give a false fact today. The source states the change,
+   so the ADR 015 boundary does not clearly cover it. Recommended: apply the
+   confinement idea to local class objects as a separate change.
+4. **Coverage cost.** Any bare `self`, such as `return self` or
+   `registry.add(self)`, in any MRO method opens the class even if that method
+   never runs. Recommended for this step. Limiting the check to methods
+   reachable from construction and the caller can follow with its own evidence.
+
+#### Review stop
+
+Review asks whether the conditions are sufficient on the original scenario, a
+neighboring counterexample, and a working positive case for each rule. Code for
+step 2 starts after the reviewer accepts or amends them. The probe table becomes
+the regression tests.
