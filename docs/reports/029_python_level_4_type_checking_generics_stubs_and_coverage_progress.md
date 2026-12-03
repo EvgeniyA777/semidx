@@ -1137,14 +1137,50 @@ checking their callers. Revise the method-call decisions in
 and [ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md#decision),
 and update the Python capability matrix with the new boundary.
 
-In the two measured corpora, method calls account for 52 emitted facts
-out of 96,416. The decision preserves the guarantee that a graph fact has
-an established target. PyCG provides an example of modeling possible
-callees for Python. A future proposal for `approximate` method targets should
-identify the evidence for each candidate and measure precision and recall
-on Python method call sites.
+#### Rationale
+
+A call occurrence and its runtime target are separate claims. A false `fact`
+makes impact analysis report a caller of the wrong definition and can lead a
+consumer to edit the wrong code. An `unresolved` call retains the occurrence
+and gives a reader a place to inspect. `semidx_references` can surface it as an
+exact written-name match in the same language. Consumers use those mentions
+as lookup leads and use established edges for verified incoming calls.
 [Constitution §3](../../ARCHITECTURE_CONSTITUTION.md#3-exact-unresolved-and-approximate-knowledge-stay-distinct) ·
+[MCP preview behavior](../mcp/local_preview.md#unresolved-mentions)
+
+The confinement checks took roughly 740 lines on the reviewed revision.
+Even after earlier regression tests passed, round 7 and self-review found
+ten more cases that produced false method-call facts. Some follow directly
+from code the index can see. Reading `C.expose` makes `C` accessible through
+the bound classmethod's `__self__`. Excluding runtime mutation would still
+leave the false target for an external `x.__pick()`, which raises
+`AttributeError` because Python mangles the declared name. Continuing to add
+checks means modeling more of Python's binding and dispatch semantics to
+maintain the `fact` guarantee.
+[Round 7 findings](#round-7-findings) · [Self-review](#self-review-of-method-calls)
+
+Withholding method targets removes exact caller navigation for the methods
+the graph previously resolved. The two local corpora yielded 52 emitted
+method facts out of 96,416 total. That share describes the sampled graphs.
+The value of these calls in a method-specific workflow and the fraction of
+method call sites resolved correctly require separate measurements.
+[Corpus counts](#what-the-method-call-facts-are-worth)
+
+Other call-graph tools explicitly represent uncertainty about dispatch.
+LLVM's basic call graph uses an external node for indirect calls without a
+known callee. CodeQL's Java API distinguishes the statically selected
+callee from possible runtime targets. PyCG computes sets of possible Python
+callees and evaluates their precision and recall.
+[LLVM call graph](https://llvm.org/doxygen/CallGraph_8cpp_source.html) ·
+[CodeQL call graph](https://codeql.github.com/docs/codeql-language-guides/navigating-the-call-graph/) ·
 [PyCG](https://arxiv.org/abs/2103.00587)
+
+If a method navigation or impact-analysis workflow needs more coverage,
+evaluate a separate `approximate` result for possible callees. Each candidate
+needs evidence tied to the call site, such as a receiver type and lookup
+through its MRO. Measure precision and recall on representative Python
+method call sites and check whether candidates help users complete that
+workflow. Any future `fact` still requires an established runtime target.
 
 **Acceptance checks**
 
