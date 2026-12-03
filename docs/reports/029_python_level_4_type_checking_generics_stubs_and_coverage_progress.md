@@ -1074,7 +1074,7 @@ The work has completed seven reviews and six fix cycles. Plan acceptance is
 
 ## Fix cycle 7, 2026-12-02
 
-In progress.
+Status: fixed, pending review. The cycle counts once reviewed.
 
 **Fixed, pending review.** Round 7 finding 5: type and runtime lookups now
 choose providers independently, so a stub can neither provide nor block a
@@ -1198,3 +1198,39 @@ workflow. Any future `fact` still requires an established runtime target.
   `__getattr__` controls and the bare private-name mangling regression test.
 - Compare incremental and fresh results on a changed method-call fixture,
   then run the Plan 029 test, MCP, and preview-gate checks.
+
+### Implementation of the decision
+
+[ADR 025](../adr/025_python_mro_super_typed_receivers_and_reexports.md#method-calls-stay-unresolved)
+owns the rule. ADR 024, ADR 026, the capability matrix, and `MEMORY.md` follow it.
+
+| Finding | Disposition | Commit |
+| --- | --- | --- |
+| [Round 7](#round-7-findings) 1–4 and the six method probes above | Fixed by withdrawal: the call has no target | `471c939`, `95bbd52` |
+| Round 7 finding 5, stub hook blocks a real submodule | Fixed separately, as a rule A defect | `2509357` |
+| Private global inside a class body | Fixed | `2509357` |
+
+- **Removed.** `python_confinement.zig`, constructor and `super` receiver
+  inference, method lookup, and the labels `python.instance_assigned`,
+  `python.receiver_reads`, and `python.receiver_open`. `471c939` removes 1,806
+  lines and adds 217. The C3 order remains for type references such as `Box[int]`.
+- **Also changed.** A decorator written as `@C.m` no longer records a reference,
+  because it used the same lookup.
+
+| Acceptance check | Evidence |
+| --- | --- |
+| Open probes and each dispatch form stay unresolved with a reason | The method-call table tests, and "python method dispatch forms keep a call, a name, and a reason across edits". Every table case also checks that no call fact targets a method. All 79 probe programs from cycles 5–7, replayed on the tree committed as `471c939`, gave no method fact |
+| Matching names appear in `unresolved_mentions` | Replayed over MCP: 76 of 78 unresolved table cases. The two module-revisit cases have no definition named `ping` to match |
+| Functions, re-exports, declarations, and type references still resolve | Ten positive table cases. CPython 3.12 and 3.14 called the nine function targets. `C()` has no Python frame to observe. The controls from `2509357` pass |
+| Incremental and fresh results agree | The dispatch-form test removes and restores the provider's method and checks both indexes. The step 1 cycle scenarios match too |
+| Plan lanes | `zig fmt --check build.zig src tests` passed. `zig build test test-mcp preview-gate --summary all`: 37/37 steps, 436 tests passed and 2 skipped. Zig 0.16.0 |
+
+On the two corpora, facts went from 53,444 to 53,410 and from 42,972 to 42,913,
+with the same number of assertions. The 93 lost facts are occurrences, while the
+52 above are distinct names per unit. The difference was not itemized. Timings
+varied too much between runs to compare.
+
+**For review.** Rule A now carries every cross-unit Python call fact. Useful
+targets are the independent type and runtime provider lookup, package fallback to
+submodules, and private-name mangling. Module attributes changed at run time
+(`mod.f = other`) stay outside, as in ADR 015.
