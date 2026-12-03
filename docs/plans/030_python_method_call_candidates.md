@@ -1,13 +1,19 @@
 ---
 title: "Plan 030: Python method call candidates"
 doc_type: "plan"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "execute_when_authorized"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
 updated: "2026-12-03"
 ---
 
 # Plan 030 — Python Method Call Candidates
+
+**Outcome, 2026-12-03:** closed after Stage 0 by the operator. A perfect shortlist
+reaches a 0% median reduction on the frozen queries, against the 30% threshold.
+Stages 1 and 2 were not started, so no candidate producer or MCP option exists and
+the precision and coverage of a producer were not measured. See the
+[closure](../reports/030_python_method_call_candidates_progress.md#closure-2026-12-03).
 
 ## Goal
 

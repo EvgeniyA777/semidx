@@ -1,9 +1,9 @@
 ---
 title: "Python method call candidates progress"
 doc_type: "progress_log"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
 updated: "2026-12-03"
 ---
 
@@ -53,8 +53,8 @@ were there before this plan and are recorded here as existing drift.
 
 ## Stage 0: baseline, 2026-12-03
 
-Status: complete. Its result blocks Stage 1 until the operator decides, see
-[Stop before Stage 1](#stop-before-stage-1).
+Status: complete. The operator closed the plan on its result, see
+[Closure](#closure-2026-12-03).
 
 ### Frozen query sets
 
@@ -154,3 +154,48 @@ Changing the threshold, the anchors, or the metric after seeing the baseline is 
 operator's decision. The frequent stratum alone leaves room for improvement, with a
 75% ceiling over 12 anchors, and a gate limited to it would answer a narrower
 question than the plan asks.
+
+## Closure, 2026-12-03
+
+The operator closed Plan 030 after Stage 0.
+
+**Failed gate.** Even a perfect ranking gives a 0% improvement on the selected
+metric, the median reduction in sites opened before the first verified caller. In
+13 of the 24 positive queries the first result is already correct. The threshold
+was 30%.
+
+**Not measured.** The precision and coverage of a candidate producer remain
+unknown, because Stage 1 was not reached. No producer, ADR, core contract change,
+or MCP option was written, and indexing behaves as it did at `95bbd52`.
+
+By reading the labels, the plan's initial receiver rule (`x: C`, or `x = C()` right
+before the call) covers a confirmed caller for one of the ten frequent anchors
+that had room to improve, `Layout.split`. This is an estimate from source, not a
+producer result.
+
+**Kept.** The evaluation command `semidx-method-eval`, the query sets with their
+labels, the baseline output, and the dispatch scenarios stay in the repository, see
+the [evidence directory](030_python_method_call_candidates_evidence/README.md).
+
+**Next hypothesis.** [Idea 008](../ideas/008_rank_same_module_python_calls_first.md)
+records a future experiment on long lists with a new query set. It does not
+authorize work.
+
+### Residual limits
+
+- The labels were not checked independently. The ceiling sensitivity is under
+  [Limits](#limits).
+- Plan 029 fix cycle 7 still waits for independent review. If that review changes
+  Python frontend behavior, take the baseline again before reusing these results.
+
+### Drift check at closure
+
+`MEMORY.md` names the closed pilot. ADR 025, the capability matrix, and the MCP
+reference stay as they are, because no behavior changed. `GLOSSARY.md` needs no
+entry. The ADR register rows and the status of Plans 027 and 028, noted at the
+start, remain open and belong to other plans.
+
+### Verification
+
+Documentation only since the recorded Stage 0 lanes. `scripts/check-plan-status.sh`
+lists no drift for Plan 030.
