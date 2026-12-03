@@ -4,7 +4,7 @@ doc_type: "adr"
 lifecycle: "active"
 status: "accepted"
 agent_action: "reference_for_context"
-updated: "2026-12-02"
+updated: "2026-12-03"
 ---
 
 # ADR 026: Python Level 4 — `.pyi` Stubs, PEP 420, `TYPE_CHECKING`, Generics/`Protocol`/`TypeAlias`, Decorator Refs, and Coverage
@@ -49,6 +49,17 @@ fail-closed guarantees:
      A stub without an indexed `.py` gives type evidence and no
      call target. A path that returns to a module already on it stays unresolved,
      because module initialization order is not proved.
+   - **Package attributes** (added 2026-12-03,
+     [fix cycle 8](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#fix-cycle-8-2026-12-03)).
+     `import a.b.c` and `import a.b.c as x` read `b` from `a` and `c` from `a.b`, so
+     they resolve only when each package initializer on the path leaves that
+     attribute to the submodule. An initializer that binds the name another way than
+     `from . import b`, has `import *`, or does not parse leaves the call unresolved.
+     `from a.b import f` takes the module itself and needs no such check.
+     A name that a `.py` initializer binds while an indexed `.py` submodule has the
+     same name has no single runtime object, because importing the submodule rebinds
+     it. It is neither exported nor called as a fact, unless the initializer binds it
+     by importing from that submodule.
 2. **PEP 420 implicit namespace packages**:
    - Submodules under directories without `__init__.py` resolve via their
      dotted paths (`import ns.sub`, `from ns.sub import f`, and relative
@@ -72,6 +83,10 @@ fail-closed guarantees:
    - Emit `REFERENCES` from decorated `function`, `class`, and `method`
      definitions to resolved local or imported decorator callables (`@dec`,
      `@mod.dec`, `@dec(...)`).
+   - Decorators and annotations read the names their class body binds and the type
+     parameters of the class and function before the module's names. Names are
+     compared in runtime spelling, so `__f` in class `C` is `_C__f` wherever it is
+     bound or read.
 6. **Coverage diagnostics (`src/python_coverage.zig`)**:
    - Provide a snapshot-level coverage classifier categorizing Python `CALLS`
      and `REFERENCES` into `fact`, `ambiguous`, `open_hierarchy`,

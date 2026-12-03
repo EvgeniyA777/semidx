@@ -633,7 +633,7 @@ const Upkeep = struct {
     fn recordRenames(self: *Upkeep, units: []const model.SourceUnitId, old_py_mods: []const []const u8) !void {
         self.step += 1;
         for (old_py_mods) |old_mod| {
-            try self.noteChangedPythonModule(old_mod);
+            try self.noteMovedPythonModule(old_mod);
         }
         var elixir_names: std.ArrayList([]const u8) = .empty;
         defer elixir_names.deinit(self.gpa);
@@ -661,12 +661,19 @@ const Upkeep = struct {
 
             if (try frontends.python_modules.anyModuleNameOf(&self.index.graph, unit, self.gpa)) |py_mod| {
                 defer self.gpa.free(py_mod);
-                try self.noteChangedPythonModule(py_mod);
+                try self.noteMovedPythonModule(py_mod);
             }
         }
     }
 
-    fn noteChangedPythonModule(self: *Upkeep, module_name: []const u8) !void {
+    /// A module appeared or went away at this name, and with it a member of every
+    /// package above it.
+    fn noteMovedPythonModule(self: *Upkeep, module_name: []const u8) !void {
+        try self.noteChangedPythonModule(module_name);
+        try frontends.python_modules.eachMemberKey(self.gpa, module_name, self, noteChangedPythonModule);
+    }
+
+    fn noteChangedPythonModule(self: *Upkeep, module_name: []const u8) Allocator.Error!void {
         const gop = try self.changed_python_modules.getOrPut(self.gpa, module_name);
         if (!gop.found_existing) {
             errdefer _ = self.changed_python_modules.remove(module_name);

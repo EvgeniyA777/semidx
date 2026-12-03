@@ -98,8 +98,13 @@ pub const ModuleSurface = struct {
     /// Package-level single-binding explicit imports of same-named submodules
     /// (e.g. `from . import sub` in `pkg/__init__.py`).
     explicit_submodules: []const []const u8 = &.{},
-    /// True if the unit contains `from ... import *`.
-    has_wildcard: bool = false,
+    /// The unit contains `from ... import *` or does not parse, so it may bind
+    /// names that `bound_names` lacks.
+    open_names: bool = false,
+    /// Names this package's `.py` initializer binds although an indexed submodule
+    /// has the same name. Importing that submodule rebinds the attribute, so the
+    /// name has no single runtime object. Set by `Modules.noteSurface`.
+    contested: []const []const u8 = &.{},
 
     pub fn deinit(self: *ModuleSurface, gpa: Allocator) void {
         switch (self.all_filter) {
@@ -119,12 +124,34 @@ pub const ModuleSurface = struct {
         if (self.bound_names.len > 0) gpa.free(self.bound_names);
         for (self.explicit_submodules) |es| gpa.free(es);
         if (self.explicit_submodules.len > 0) gpa.free(self.explicit_submodules);
+        for (self.contested) |name| gpa.free(name);
+        if (self.contested.len > 0) gpa.free(self.contested);
         self.* = .{};
     }
 
     pub fn bindsName(self: *const ModuleSurface, name: []const u8) bool {
         for (self.bound_names) |bn| {
             if (std.mem.eql(u8, bn, name)) return true;
+        }
+        return false;
+    }
+
+    fn isContested(self: *const ModuleSurface, name: []const u8) bool {
+        for (self.contested) |contested| {
+            if (std.mem.eql(u8, contested, name)) return true;
+        }
+        return false;
+    }
+
+    /// Whether the initializer of `package` binds `name` by importing from that
+    /// submodule, which loads it first and leaves the binding in place.
+    fn loadsSubmodule(self: *const ModuleSurface, package: []const u8, name: []const u8) bool {
+        for (self.explicit_submodules) |explicit| {
+            if (std.mem.eql(u8, explicit, name)) return true;
+        }
+        for (self.reexports) |r| {
+            if (!std.mem.eql(u8, r.local_name, name)) continue;
+            return reachesMember(r.target_module, package, name);
         }
         return false;
     }
@@ -154,6 +181,39 @@ pub const ExportedSymbol = struct {
     role: []const u8,
 };
 
+/// Whether `module_name` is `package.member` or lies below it.
+fn reachesMember(module_name: []const u8, package: []const u8, member: []const u8) bool {
+    if (!std.mem.startsWith(u8, module_name, package)) return false;
+    var segments = std.mem.splitScalar(u8, module_name[package.len..], '.');
+    // The text before the first dot is empty unless `package` ends mid-segment.
+    if (segments.first().len != 0) return false;
+    return std.mem.eql(u8, segments.next() orelse return false, member);
+}
+
+/// The reader key of one package member, `pkg.member/`. No module name ends in a
+/// slash, so it never meets a module key. A unit below the member carries it, and
+/// an initializer that binds the name reads it.
+pub fn memberKey(allocator: Allocator, package: []const u8, member: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}.{s}/", .{ package, member });
+}
+
+/// Calls `visit(key)` with the member key of each package member on the path of
+/// `module_name`.
+pub fn eachMemberKey(
+    allocator: Allocator,
+    module_name: []const u8,
+    context: anytype,
+    comptime visit: fn (@TypeOf(context), []const u8) Allocator.Error!void,
+) Allocator.Error!void {
+    var dot = std.mem.indexOfScalar(u8, module_name, '.');
+    while (dot) |i| {
+        dot = std.mem.indexOfScalarPos(u8, module_name, i + 1, '.');
+        const key = try memberKey(allocator, module_name[0..i], module_name[i + 1 .. dot orelse module_name.len]);
+        defer allocator.free(key);
+        try visit(context, key);
+    }
+}
+
 /// Which evidence an import lookup may use. The two never authorize each other:
 /// an annotation reads `.pyi` stubs first (PEP 484), while a call, constructor,
 /// base class, or decorator reads only the `.py` bindings CPython executes.
@@ -169,7 +229,7 @@ pub const ModuleResolution = union(enum) {
         unit: model.SourceUnitId,
         is_package: bool,
         all_dynamic: bool,
-        has_wildcard: bool,
+        open_names: bool,
         bound_names: []const []const u8,
         explicit_submodules: []const []const u8,
         exports: []const ExportedSymbol,
@@ -188,6 +248,8 @@ pub const Context = struct {
     /// Every dotted module name inspected (including intermediate and leaf
     /// re-export targets) so `Analyzer` registers reader hints for all of them.
     traversed_modules: []const []const u8 = &.{},
+    /// `ModuleSurface.contested` of the analyzed unit.
+    contested: []const []const u8 = &.{},
 
     pub fn lookup(self: *const Context, mode: LookupMode, module_name: []const u8) ?ModuleResolution {
         for (self.entries) |entry| {
@@ -265,6 +327,17 @@ pub fn aspectsOf(
         true,
     );
 
+    if (!mod.is_stub) {
+        const Sink = struct {
+            gpa: Allocator,
+            out: *std.ArrayList(Aspect),
+            fn add(self: @This(), key: []const u8) Allocator.Error!void {
+                try appendAspect(self.gpa, self.out, key, "", "member", "", false);
+            }
+        };
+        try eachMemberKey(gpa, mod.name, Sink{ .gpa = gpa, .out = out }, Sink.add);
+    }
+
     // Include `ModuleSurface` (`__all__`, re-exports, wildcard, bound names, and
     // explicit submodule imports) so edits invalidate transitive readers in `Upkeep`.
     if (modules.surfaces.getPtr(unit)) |surf| {
@@ -282,11 +355,14 @@ pub fn aspectsOf(
             defer gpa.free(target);
             try appendAspect(gpa, out, mod.name, r.local_name, "reexport", target, true);
         }
-        if (surf.has_wildcard) {
-            try appendAspect(gpa, out, mod.name, "*", "wildcard", "", false);
+        if (surf.open_names) {
+            try appendAspect(gpa, out, mod.name, "*", "open", "", false);
         }
         for (surf.bound_names) |bn| {
             try appendAspect(gpa, out, mod.name, bn, "bound", "", false);
+        }
+        for (surf.contested) |name| {
+            try appendAspect(gpa, out, mod.name, name, "contested", "", false);
         }
         for (surf.explicit_submodules) |es| {
             try appendAspect(gpa, out, mod.name, es, "explicit_submodule", "", true);
@@ -347,6 +423,8 @@ pub const Modules = struct {
     providers: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
     readers: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
     surfaces: std.AutoHashMapUnmanaged(model.SourceUnitId, ModuleSurface) = .empty,
+    /// `.py` units at or below each package member, by `memberKey`.
+    members: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
 
     pub fn init(gpa: Allocator) Modules {
         return .{ .gpa = gpa };
@@ -366,6 +444,13 @@ pub const Modules = struct {
             entry.value_ptr.deinit(self.gpa);
         }
         self.readers.deinit(self.gpa);
+
+        var mit = self.members.iterator();
+        while (mit.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(self.gpa);
+        }
+        self.members.deinit(self.gpa);
 
         var sit = self.surfaces.valueIterator();
         while (sit.next()) |surf| {
@@ -398,18 +483,80 @@ pub const Modules = struct {
         const mod = (try moduleNameForPath(self.gpa, record.path)) orelse return;
         defer self.gpa.free(mod.name);
         try self.addUnit(&self.providers, mod.name, unit);
+        if (mod.is_stub) return;
+        const Sink = struct {
+            modules: *Modules,
+            unit: model.SourceUnitId,
+            fn add(sink: @This(), key: []const u8) Allocator.Error!void {
+                try sink.modules.addUnit(&sink.modules.members, key, sink.unit);
+            }
+        };
+        try eachMemberKey(self.gpa, mod.name, Sink{ .modules = self, .unit = unit }, Sink.add);
     }
 
+    /// Takes ownership of `surface`, completes its `contested` names, and records
+    /// the unit as a reader of every member name a package initializer binds.
     pub fn noteSurface(
         self: *Modules,
+        graph: *Graph,
         unit: model.SourceUnitId,
         surface: ModuleSurface,
     ) Allocator.Error!void {
+        var owned = surface;
+        errdefer owned.deinit(self.gpa);
+        owned.contested = try self.contestedNames(graph, unit, &owned);
         const gop = try self.surfaces.getOrPut(self.gpa, unit);
         if (gop.found_existing) {
             gop.value_ptr.deinit(self.gpa);
         }
-        gop.value_ptr.* = surface;
+        gop.value_ptr.* = owned;
+    }
+
+    fn contestedNames(
+        self: *Modules,
+        graph: *Graph,
+        unit: model.SourceUnitId,
+        surface: *const ModuleSurface,
+    ) Allocator.Error![]const []const u8 {
+        const record = graph.unit(unit) orelse return &.{};
+        const mod = (try moduleNameForPath(self.gpa, record.path)) orelse return &.{};
+        defer self.gpa.free(mod.name);
+        if (!mod.is_package or mod.is_stub) return &.{};
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |name| self.gpa.free(name);
+            out.deinit(self.gpa);
+        }
+        for (surface.bound_names) |name| {
+            const key = try memberKey(self.gpa, mod.name, name);
+            defer self.gpa.free(key);
+            try self.noteReader(unit, key);
+            if (surface.loadsSubmodule(mod.name, name)) continue;
+            if (!try self.hasMember(graph, key, mod.name, name)) continue;
+            const owned = try self.gpa.dupe(u8, name);
+            errdefer self.gpa.free(owned);
+            try out.append(self.gpa, owned);
+        }
+        return try out.toOwnedSlice(self.gpa);
+    }
+
+    /// Whether a live `.py` unit is the submodule `package.member` or lies below it.
+    fn hasMember(
+        self: *const Modules,
+        graph: *Graph,
+        key: []const u8,
+        package: []const u8,
+        member: []const u8,
+    ) Allocator.Error!bool {
+        const units = self.members.get(key) orelse return false;
+        for (units.items) |unit| {
+            const record = graph.unit(unit) orelse continue;
+            if (!record.isLive() or record.language != .python) continue;
+            const actual = (try moduleNameForPath(self.gpa, record.path)) orelse continue;
+            defer self.gpa.free(actual.name);
+            if (!actual.is_stub and reachesMember(actual.name, package, member)) return true;
+        }
+        return false;
     }
 
     pub fn noteReader(self: *Modules, reader: model.SourceUnitId, module_name: []const u8) Allocator.Error!void {
@@ -621,7 +768,7 @@ pub const Modules = struct {
 
         // Explicit re-export (fail-closed if bound more than once).
         const s = surf orelse return null;
-        if (countReexportsNamed(s.reexports, sym_name) != 1) return null;
+        if (s.isContested(sym_name) or countReexportsNamed(s.reexports, sym_name) != 1) return null;
         for (s.reexports) |r| {
             if (!std.mem.eql(u8, r.local_name, sym_name)) continue;
             const resolved = (try self.resolveExportedSymbol(
@@ -684,7 +831,7 @@ pub const Modules = struct {
         try visited.append(allocator, mod_name);
         for (s.reexports) |r| {
             if (!s.allowsName(r.local_name)) continue;
-            if (countReexportsNamed(s.reexports, r.local_name) != 1) continue;
+            if (s.isContested(r.local_name) or countReexportsNamed(s.reexports, r.local_name) != 1) continue;
             var dup = false;
             for (exports.items) |ex| {
                 if (std.mem.eql(u8, ex.name, r.local_name)) {
@@ -738,7 +885,7 @@ pub const Modules = struct {
             .unit = provider.unit,
             .is_package = provider.is_package,
             .all_dynamic = surface.all_filter == .dynamic,
-            .has_wildcard = surface.has_wildcard,
+            .open_names = surface.open_names,
             .bound_names = try dupeNames(allocator, surface.bound_names),
             .explicit_submodules = try dupeNames(allocator, surface.explicit_submodules),
             .exports = try self.exportsOf(graph, mode, provider.unit, mod_name, seed_classes, traversed_modules, allocator),

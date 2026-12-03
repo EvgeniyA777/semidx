@@ -180,7 +180,7 @@ pub const Analyzer = struct {
                 defer scratch.deinit();
                 if (graph != null) {
                     const surf = try python.extractModuleSurface(self.gpa, tree.root(), input.unit.bytes, input.unit.path);
-                    try self.python_modules.noteSurface(input.unit.id, surf);
+                    try self.python_modules.noteSurface(graph.?, input.unit.id, surf);
                 }
                 const context = if (graph) |repository|
                     try self.pythonContext(repository, input.unit, tree.root(), scratch.allocator())
@@ -339,7 +339,8 @@ pub const Analyzer = struct {
     ) !python.Context {
         if (root.hasError()) return .{};
         const mods = try python.referencedModules(allocator, root, unit.bytes, unit.path);
-        const ctx = try self.python_modules.contextFor(graph, mods, allocator);
+        var ctx = try self.python_modules.contextFor(graph, mods, allocator);
+        if (self.python_modules.surfaces.getPtr(unit.id)) |surface| ctx.contested = surface.contested;
         for (mods) |mod_name| {
             try self.python_modules.noteReader(unit.id, mod_name);
         }
@@ -3034,6 +3035,29 @@ test "python round-3 P2-1: allocation failure in python_modules.aspectsOf has no
         pythonAspectsOomProbe,
         .{ &graph, &analyzer.python_modules, unit },
     );
+}
+
+fn pythonSurfaceOomProbe(allocator: std.mem.Allocator, graph: *core.Graph, unit: model.SourceUnitId, member: model.SourceUnitId) !void {
+    var modules = python_modules.Modules.init(allocator);
+    defer modules.deinit();
+    try modules.note(graph, member);
+    const names = try allocator.alloc([]const u8, 1);
+    names[0] = allocator.dupe(u8, "sub") catch |err| {
+        allocator.free(names);
+        return err;
+    };
+    try modules.noteSurface(graph, unit, .{ .bound_names = names });
+    const contested = modules.surfaces.getPtr(unit).?.contested;
+    try testing.expectEqual(@as(usize, 1), contested.len);
+    try testing.expectEqualStrings("sub", contested[0]);
+}
+
+test "python allocation failure while noting a contested package name has no leaks" {
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+    const unit = try graph.addSourceUnit("pkg/__init__.py", .python, "def sub():\n    pass\n");
+    const member = try graph.addSourceUnit("pkg/sub/deep.py", .python, "x = 1\n");
+    try testing.checkAllAllocationFailures(testing.allocator, pythonSurfaceOomProbe, .{ &graph, unit, member });
 }
 
 test "python round-4 regressions: __class__ super, stub class vs runtime, ancestor module, for/match aliases, and unrelated setattr/read-only vars" {

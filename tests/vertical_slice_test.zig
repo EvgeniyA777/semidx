@@ -6306,13 +6306,15 @@ test "python paired-stub re-export cycles terminate on cold index and sync, and 
 const PythonCase = struct {
     name: []const u8,
     files: []const [2][]const u8,
-    /// Last name of the one checked call in `reader.py`'s `go`.
+    /// The definition in `reader.py` that holds the checked call.
+    source: []const u8 = "go",
+    /// Last name of the one checked call.
     call: []const u8,
     /// `path:name` of its target, or null when it must stay unresolved.
     target: ?[]const u8,
 };
 
-/// Indexes `case.files` and checks which definition `go` calls. CPython 3.12 and
+/// Indexes `case.files` and checks which definition `case.source` calls. CPython 3.12 and
 /// 3.14 called every non-null `target`. A null `target` is a method call, or a
 /// call where CPython runs something else, raises, or depends on import order.
 fn expectPythonCase(case: PythonCase) !void {
@@ -6324,7 +6326,7 @@ fn expectPythonCase(case: PythonCase) !void {
     defer snap.deinit();
     errdefer std.debug.print("python case: {s}\n", .{case.name});
 
-    const go = snap.findDefinition("reader.py", "go").?;
+    const go = snap.findDefinition("reader.py", case.source).?;
     var facts: usize = 0;
     var matches: usize = 0;
     var calls = snap.relationships(.{ .kind = .calls, .source = go.id, .resolution = .fact });
@@ -6678,6 +6680,237 @@ test "python private names inside a class body resolve under their mangled spell
         try testing.expectEqual(@as(usize, if (target == null) 0 else 1), snap.countRelationships(.{ .kind = .calls, .source = source.id, .resolution = .fact }));
         if (target) |id| try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = source.id, .target = id, .resolution = .fact }));
     }
+}
+
+test "python names bound in an enclosing scope hide module bindings under their runtime spelling" {
+    const f = "def other():\n    pass\ndef _C__f():\n    pass\n";
+    const ping = "def ping():\n    pass\n";
+    const cases = [_]PythonCase{
+        .{ .name = "no local binding", .source = "run", .call = "_C__f", .target = "reader.py:_C__f", .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self):\n        return __f()\n" },
+        } },
+        .{ .name = "mangled parameter, private call", .source = "run", .call = "__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self, _C__f):\n        return __f()\n" },
+        } },
+        .{ .name = "private parameter, mangled call", .source = "run", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self, __f):\n        return _C__f()\n" },
+        } },
+        .{ .name = "class name with a leading underscore", .source = "run", .call = "__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class _C:\n    def run(self, _C__f):\n        return __f()\n" },
+        } },
+        .{ .name = "private walrus, mangled call", .source = "run", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self):\n        (__f := other)\n        return _C__f()\n" },
+        } },
+        .{ .name = "private local function, mangled call", .source = "run", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self):\n        def __f(): pass\n        return _C__f()\n" },
+        } },
+        .{ .name = "private global rebinds the module name", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def set(self):\n        global __f\n        __f = other\ndef go():\n    return _C__f()\n" },
+        } },
+        .{ .name = "private global in a nested class", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "def setup():\n    class C:\n        def set(self):\n            global __f\n            __f = other\ndef go():\n    return _C__f()\n" },
+        } },
+        .{ .name = "private global of another class", .call = "_C__f", .target = "reader.py:_C__f", .files = &.{
+            .{ "reader.py", f ++ "class D:\n    def set(self):\n        global __f\n        __f = other\ndef go():\n    return _C__f()\n" },
+        } },
+        .{ .name = "private global in the provider", .call = "_C__f", .target = null, .files = &.{
+            .{ "p.py", f ++ "class C:\n    def set(self):\n        global __f\n        __f = other\n" },
+            .{ "reader.py", "from p import _C__f\ndef go():\n    return _C__f()\n" },
+        } },
+        .{ .name = "mangled parameter hides a module", .source = "run", .call = "ping", .target = null, .files = &.{
+            .{ "p.py", ping }, .{ "reader.py", "import p as _C__m\nclass C:\n    def run(self, _C__m):\n        return __m.ping()\n" },
+        } },
+        .{ .name = "module under its mangled name", .source = "run", .call = "ping", .target = "p.py:ping", .files = &.{
+            .{ "p.py", ping }, .{ "reader.py", "import p as _C__m\nclass C:\n    def run(self):\n        return __m.ping()\n" },
+        } },
+        .{ .name = "private segment of a dotted module", .source = "run", .call = "ping", .target = null, .files = &.{
+            .{ "pkg/__sub.py", ping }, .{ "reader.py", "import pkg.__sub\nclass C:\n    def run(self):\n        return pkg.__sub.ping()\n" },
+        } },
+        .{ .name = "mangled segment of a dotted module", .source = "run", .call = "ping", .target = "pkg/_C__sub.py:ping", .files = &.{
+            .{ "pkg/_C__sub.py", ping }, .{ "reader.py", "import pkg._C__sub\nclass C:\n    def run(self):\n        return pkg.__sub.ping()\n" },
+        } },
+        .{ .name = "class type parameter", .source = "run", .call = "ping", .target = null, .files = &.{
+            .{ "reader.py", ping ++ "class C[ping]:\n    def run(self):\n        return ping()\n" },
+        } },
+        .{ .name = "class member is not visible in a method", .source = "run", .call = "ping", .target = "reader.py:ping", .files = &.{
+            .{ "reader.py", ping ++ "class C:\n    def ping(self): pass\n    def run(self):\n        return ping()\n" },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+}
+
+test "python annotations and decorators read the class scope and type parameters before the module" {
+    const head = "class Box:\n    pass\ndef dec(f):\n    return f\n";
+    const cases = [_]struct { name: []const u8, body: []const u8, references: usize }{
+        .{ .name = "module names", .body = "class C:\n    x: Box\n    @dec\n    def m(self, v: Box) -> Box:\n        y: Box = v\n        return y\n", .references = 5 },
+        .{ .name = "class decorator function", .body = "class C:\n    def dec(f):\n        return f\n    @dec\n    def m(self):\n        pass\n", .references = 0 },
+        .{ .name = "class attribute", .body = "class C:\n    Box = int\n    x: Box\n    def m(self, v: Box) -> Box:\n        pass\n", .references = 0 },
+        // A method body does not read the class scope.
+        .{ .name = "class attribute and a local annotation", .body = "class C:\n    Box = int\n    def m(self):\n        y: Box = None\n", .references = 1 },
+        // An annotation without a value binds nothing.
+        .{ .name = "field named like its type", .body = "class C:\n    Box: Box\n    x: Box\n", .references = 2 },
+        .{ .name = "class type parameter", .body = "class C[Box]:\n    x: Box\n    def m(self, v: Box):\n        y: Box = v\n", .references = 0 },
+        .{ .name = "function type parameter", .body = "def m[Box](v: Box) -> Box:\n    y: Box = v\n", .references = 0 },
+        .{ .name = "local class", .body = "def m():\n    class Box: pass\n    y: Box = None\n", .references = 0 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("python case: {s}\n", .{case.name});
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        const source = try std.mem.concat(testing.allocator, u8, &.{ head, case.body });
+        defer testing.allocator.free(source);
+        try tree.write("reader.py", source);
+        _ = try tree.rescan();
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        try testing.expectEqual(case.references, snap.countRelationships(.{ .kind = .references, .resolution = .fact }));
+    }
+}
+
+test "python dotted imports follow the attributes package initializers leave" {
+    const ping = "def ping():\n    pass\n";
+    const alias = [2][]const u8{ "reader.py", "import pkg.sub as s\ndef go():\n    return s.ping()\n" };
+    const dotted = [2][]const u8{ "reader.py", "import pkg.sub\ndef go():\n    return pkg.sub.ping()\n" };
+    const sub = [2][]const u8{ "pkg/sub.py", ping };
+    const other = [2][]const u8{ "pkg/other.py", ping };
+    const inits = [_]struct { name: []const u8, source: []const u8, resolves: bool }{
+        .{ .name = "empty", .source = "", .resolves = true },
+        .{ .name = "explicit submodule", .source = "from . import sub\n", .resolves = true },
+        .{ .name = "symbol of the submodule", .source = "from .sub import ping\n", .resolves = true },
+        .{ .name = "hook, which a loaded submodule never reaches", .source = "def __getattr__(name):\n    raise AttributeError(name)\n", .resolves = true },
+        .{ .name = "rebound to another module", .source = "from . import sub\nfrom . import other as sub\n", .resolves = false },
+        .{ .name = "two names in one import", .source = "from . import sub as keep, other as sub\n", .resolves = false },
+        .{ .name = "import as", .source = "import pkg.sub\nimport pkg.other as sub\n", .resolves = false },
+        .{ .name = "function of the same name", .source = "from .sub import sub\n", .resolves = false },
+        .{ .name = "star import", .source = "from . import sub\nfrom .star import *\n", .resolves = false },
+        .{ .name = "unparsable", .source = "from . import sub\nx = = 1\n", .resolves = false },
+    };
+    for (inits) |init| for ([_][2][]const u8{ alias, dotted }) |reader| {
+        const target: ?[]const u8 = if (init.resolves) "pkg/sub.py:ping" else null;
+        try expectPythonCase(.{ .name = init.name, .call = "ping", .target = target, .files = &.{ .{ "pkg/__init__.py", init.source }, sub, other, reader } });
+    };
+    const rebound = [2][]const u8{ "a/__init__.py", "from . import b\nfrom . import x as b\n" };
+    const deep = [_][2][]const u8{ .{ "a/b/__init__.py", "" }, .{ "a/b/c.py", ping }, .{ "a/x/__init__.py", "from . import c\n" }, .{ "a/x/c.py", ping }, rebound };
+    const cases = [_]PythonCase{
+        .{ .name = "rebound middle segment", .call = "ping", .target = null, .files = &(deep ++ .{.{ "reader.py", "import a.b.c\ndef go():\n    return a.b.c.ping()\n" }}) },
+        .{ .name = "rebound middle segment under an alias", .call = "ping", .target = null, .files = &(deep ++ .{.{ "reader.py", "import a.b.c as z\ndef go():\n    return z.ping()\n" }}) },
+        // `from` takes the module itself, not the package attribute.
+        .{ .name = "from a rebound submodule", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg/__init__.py", "from . import sub\nfrom . import other as sub\n" },    sub, other,
+            .{ "reader.py", "from pkg.sub import ping\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "from a package below a rebound name", .call = "ping", .target = "a/b/c.py:ping", .files = &(deep ++ .{.{ "reader.py", "from a.b import c\ndef go():\n    return c.ping()\n" }}) },
+    };
+    for (cases) |case| try expectPythonCase(case);
+}
+
+test "python package names that an indexed submodule also has stay unresolved" {
+    const def = "def sub():\n    pass\n";
+    const from = [2][]const u8{ "reader.py", "from pkg import sub\ndef go():\n    return sub()\n" };
+    const cases = [_]PythonCase{
+        .{ .name = "function beside a submodule", .call = "sub", .target = null, .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub.py", "" }, from } },
+        .{ .name = "through the package", .call = "sub", .target = null, .files = &.{
+            .{ "pkg/__init__.py", def }, .{ "pkg/sub.py", "" }, .{ "reader.py", "import pkg.sub\ndef go():\n    return pkg.sub()\n" },
+        } },
+        .{ .name = "function beside a namespace submodule", .call = "sub", .target = null, .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub/x.py", "" }, from } },
+        .{ .name = "re-export from elsewhere", .call = "sub", .target = null, .files = &.{
+            .{ "pkg/__init__.py", "from .impl import sub\n" }, .{ "pkg/impl.py", def }, .{ "pkg/sub.py", "" }, from,
+        } },
+        .{ .name = "chained re-export", .call = "sub", .target = null, .files = &.{
+            .{ "top.py", "from pkg import sub\n" },                                 .{ "pkg/__init__.py", def }, .{ "pkg/sub.py", "" },
+            .{ "reader.py", "from top import sub\ndef go():\n    return sub()\n" },
+        } },
+        // These bindings load the submodule first, so they stay in place.
+        .{ .name = "re-export from the submodule", .call = "sub", .target = "pkg/sub.py:sub", .files = &.{
+            .{ "pkg/__init__.py", "from .sub import sub\n" }, .{ "pkg/sub.py", def }, from,
+        } },
+        .{ .name = "re-export from below the submodule", .call = "sub", .target = "pkg/sub/impl.py:sub", .files = &.{
+            .{ "pkg/__init__.py", "from .sub.impl import sub\n" }, .{ "pkg/sub/__init__.py", "" }, .{ "pkg/sub/impl.py", def }, from,
+        } },
+        .{ .name = "stub submodule", .call = "sub", .target = "pkg/__init__.py:sub", .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub.pyi", "" }, from } },
+        .{ .name = "longer submodule name", .call = "sub", .target = "pkg/__init__.py:sub", .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub2.py", "" }, from } },
+        .{ .name = "submodule of another package", .call = "sub", .target = "pkg/__init__.py:sub", .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg2/sub.py", "" }, from } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+}
+
+const PythonEdit = union(enum) { write: [2][]const u8, remove: []const u8, move: [2][]const u8 };
+const PythonStep = struct { edit: PythonEdit, target: ?[]const u8 };
+
+/// Applies each step to one index and to a copy of its files indexed afresh, and
+/// checks the target of the one call in `source` of `path` in both.
+fn expectPythonEdits(path: []const u8, source: []const u8, steps: []const PythonStep) !void {
+    const gpa = testing.allocator;
+    var tree = try Tree.init(gpa);
+    defer tree.deinit();
+    for (steps, 0..) |step, number| {
+        errdefer std.debug.print("python edit step: {d}\n", .{number});
+        switch (step.edit) {
+            .write => |file| try tree.write(file[0], file[1]),
+            .remove => |file| try tree.remove(file),
+            .move => |paths| try tree.move(paths[0], paths[1]),
+        }
+        _ = try tree.rescan();
+        var fresh_index = try semidx.Index.init(gpa, "tree");
+        defer fresh_index.deinit();
+        var found = try semidx.source.discovery.scanDir(gpa, testing.io, tree.tmp.dir, "tree", .{});
+        defer found.deinit();
+        _ = try fresh_index.applyScan(found);
+        for ([_]*semidx.Index{ &tree.index, &fresh_index }) |index| {
+            var snap = try index.publish();
+            defer snap.deinit();
+            const from = snap.findDefinition(path, source) orelse continue;
+            var facts = snap.relationships(.{ .kind = .calls, .source = from.id, .resolution = .fact });
+            const fact = facts.next();
+            if (step.target) |target| {
+                const entity = snap.entityById(fact.?.claim.relationship.target.entity).?;
+                try testing.expectEqualStrings(target, snap.unit(entity.identity.scope.unit).?.path);
+            } else try testing.expect(fact == null);
+        }
+    }
+}
+
+test "python package attribute edits reach their readers and match a fresh index" {
+    const ping = "def ping():\n    pass\n";
+    const conflict = "from . import sub\nfrom . import other as sub\n";
+    for ([_][]const u8{ "import pkg.sub as s\ndef go():\n    s.ping()\n", "import pkg.sub\ndef go():\n    pkg.sub.ping()\n" }) |reader| {
+        try expectPythonEdits("reader.py", "go", &.{
+            .{ .edit = .{ .write = .{ "reader.py", reader } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/other.py", ping } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/sub.py", ping } }, .target = "pkg/sub.py" },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", "" } }, .target = "pkg/sub.py" },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", conflict } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", "x = = 1\n" } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", "from . import sub\n" } }, .target = "pkg/sub.py" },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", conflict } }, .target = null },
+            .{ .edit = .{ .remove = "pkg/__init__.py" }, .target = "pkg/sub.py" },
+        });
+    }
+    // The submodule appears, goes away, moves in, and moves out under the package.
+    const def = "def sub():\n    pass\ndef go():\n    sub()\n";
+    inline for (.{ "reader.py", "pkg/__init__.py" }) |checked| {
+        try expectPythonEdits(checked, "go", &.{
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", def } }, .target = "pkg/__init__.py" },
+            .{ .edit = .{ .write = .{ "reader.py", "from pkg import sub\ndef go():\n    sub()\n" } }, .target = "pkg/__init__.py" },
+            .{ .edit = .{ .write = .{ "pkg/sub.py", "x = 1\n" } }, .target = null },
+            .{ .edit = .{ .remove = "pkg/sub.py" }, .target = "pkg/__init__.py" },
+            .{ .edit = .{ .write = .{ "pkg/sub/deep/x.py", "x = 1\n" } }, .target = null },
+            .{ .edit = .{ .move = .{ "pkg/sub/deep/x.py", "pkg/x.py" } }, .target = "pkg/__init__.py" },
+            .{ .edit = .{ .move = .{ "pkg/x.py", "pkg/sub.py" } }, .target = null },
+            .{ .edit = .{ .move = .{ "pkg/sub.py", "elsewhere.py" } }, .target = "pkg/__init__.py" },
+        });
+    }
+}
+
+test "python local binding edits hide and reveal a private module name" {
+    const f = "def _C__f():\n    pass\n";
+    const open = f ++ "class C:\n    def run(self, x):\n        __f()\n";
+    const hidden = f ++ "class C:\n    def run(self, _C__f):\n        __f()\n";
+    try expectPythonEdits("reader.py", "run", &.{
+        .{ .edit = .{ .write = .{ "reader.py", hidden } }, .target = null },
+        .{ .edit = .{ .write = .{ "reader.py", open } }, .target = "reader.py" },
+        .{ .edit = .{ .write = .{ "reader.py", hidden } }, .target = null },
+    });
 }
 
 test "python stub-only modules keep type references and stub base classes" {

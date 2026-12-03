@@ -107,6 +107,8 @@ const ClassId = python_hierarchy.ClassId;
 /// runtime class and attributes. ADR 025 records why they carry no target.
 const dynamic_dispatch = "dynamic dispatch: the target depends on the receiver's runtime class and attributes, which source evidence does not establish";
 
+const contested_member = "a submodule of this package has the same name, so the name is rebound when that submodule is imported";
+
 const LocalClass = struct {
     name: []const u8,
     index: u32,
@@ -141,6 +143,8 @@ const Binding = union(enum) {
         submodule_name: []const u8,
     },
     invalid_relative_import,
+    /// A package initializer binds the name of an indexed submodule.
+    contested,
     other,
 };
 
@@ -158,6 +162,7 @@ const TypeAliasEntry = struct {
 const DecoratedItem = struct {
     entity_index: u32,
     outer: ts.Node,
+    class: ?ts.Node = null,
     class_name: ?[]const u8 = null,
 };
 
@@ -177,19 +182,39 @@ const ModuleScope = struct {
     gpa: Allocator,
     /// The class whose body lexically contains the analyzed code.
     class_name: ?[]const u8 = null,
+    /// Names the scopes between the analyzed code and the module bind, in
+    /// runtime spelling. They hide the module-level bindings.
+    locals: []const []const u8 = &.{},
 
-    fn within(self: ModuleScope, class_name: ?[]const u8) ModuleScope {
+    /// The module seen from inside `class_name` (or no class), where `written`
+    /// names are bound closer than the module.
+    fn within(
+        self: ModuleScope,
+        builder: *contract.BatchBuilder,
+        class_name: ?[]const u8,
+        written: []const []const u8,
+    ) !ModuleScope {
         var scoped = self;
         scoped.class_name = class_name;
+        const locals = try builder.allocator().alloc([]const u8, written.len);
+        for (written, locals) |name, *slot| slot.* = try runtimeSpelling(builder.allocator(), class_name, name);
+        scoped.locals = locals;
         return scoped;
     }
 
-    /// The name CPython looks up for a written identifier or attribute: a
-    /// private name (`__f`) inside class `C` is `_C__f`.
     fn runtimeName(self: ModuleScope, builder: *contract.BatchBuilder, name: []const u8) ![]const u8 {
-        const class = std.mem.trimStart(u8, self.class_name orelse return name, "_");
-        if (class.len == 0 or !std.mem.startsWith(u8, name, "__") or std.mem.endsWith(u8, name, "__")) return name;
-        return builder.print("_{s}{s}", .{ class, name });
+        return runtimeSpelling(builder.allocator(), self.class_name, name);
+    }
+
+    /// `a.b.c` as CPython reads it, with every segment in runtime spelling.
+    fn runtimeDotted(self: ModuleScope, builder: *contract.BatchBuilder, dotted: []const u8) ![]const u8 {
+        if (self.class_name == null) return dotted;
+        var out: []const u8 = "";
+        var segments = std.mem.splitScalar(u8, dotted, '.');
+        while (segments.next()) |segment| {
+            out = try builder.print("{s}{s}{s}", .{ out, if (out.len == 0) "" else ".", try self.runtimeName(builder, segment) });
+        }
+        return out;
     }
 
     fn ensureProviderDependency(
@@ -213,9 +238,18 @@ const ModuleScope = struct {
     }
 };
 
+/// The name CPython uses for an identifier or attribute written in a class
+/// body: a private name (`__f`) inside class `C` is `_C__f`.
+fn runtimeSpelling(allocator: Allocator, class_name: ?[]const u8, name: []const u8) Allocator.Error![]const u8 {
+    const class = std.mem.trimStart(u8, class_name orelse return name, "_");
+    if (class.len == 0 or !std.mem.startsWith(u8, name, "__") or std.mem.endsWith(u8, name, "__")) return name;
+    return std.fmt.allocPrint(allocator, "_{s}{s}", .{ class, name });
+}
+
 const Body = struct {
     index: u32,
     definition: ts.Node,
+    class: ?ts.Node = null,
     class_name: ?[]const u8 = null,
 };
 
@@ -301,14 +335,16 @@ pub fn extractModuleSurface(
     source: []const u8,
     unit_path: []const u8,
 ) Allocator.Error!python_modules.ModuleSurface {
-    if (root.hasError()) return .{};
+    if (root.hasError()) return .{ .open_names = true };
     const current_mod = try python_modules.moduleNameForPath(gpa, unit_path);
     defer if (current_mod) |m| gpa.free(m.name);
 
+    var spellings = std.heap.ArenaAllocator.init(gpa);
+    defer spellings.deinit();
     var unit_wide: std.ArrayList([]const u8) = .empty;
     defer unit_wide.deinit(gpa);
-    const wildcard = try collectUnitWideBindings(gpa, source, root, &unit_wide);
-    if (wildcard) return .{ .has_wildcard = true };
+    const wildcard = try collectUnitWideBindings(gpa, spellings.allocator(), source, root, &unit_wide);
+    if (wildcard) return .{ .open_names = true };
 
     // Detect `__all__` assignments and mutations.
     var all_assign_count: u32 = 0;
@@ -505,7 +541,6 @@ pub fn extractModuleSurface(
         .reexports = reexports_slice,
         .bound_names = bound_slice,
         .explicit_submodules = explicit_slice,
-        .has_wildcard = false,
     };
 }
 
@@ -699,7 +734,7 @@ pub fn analyze(
 
     var unit_wide_names: std.ArrayList([]const u8) = .empty;
     defer unit_wide_names.deinit(gpa);
-    const wildcard = try collectUnitWideBindings(gpa, source, root, &unit_wide_names);
+    const wildcard = try collectUnitWideBindings(gpa, builder.allocator(), source, root, &unit_wide_names);
 
     // Pre-pass 1a: collect top-level imports FIRST so `isVerifiedTypeCheckingIf`
     // can verify whether `TYPE_CHECKING` / `typing` actually comes from `typing`.
@@ -891,7 +926,8 @@ pub fn analyze(
         else
             areFunctionDecoratorsAllowed(source, statement, bindings.items, &binding_counts, wildcard);
 
-        const is_exportable = decs_allowed and !wildcard and (binding_counts.get(name) orelse 0) == 1;
+        const is_exportable = decs_allowed and !wildcard and (binding_counts.get(name) orelse 0) == 1 and
+            !sliceContainsName(context.contested, name);
         // A class keyword (`metaclass=`, `__init_subclass__` arguments) leaves no
         // base claim, so other units learn about it only from this label.
         const bases_closed_label = statement.is_class and decs_allowed and !hasClassKeyword(statement.definition);
@@ -1001,12 +1037,13 @@ pub fn analyze(
                 });
                 definitions += 1;
                 if (member.decorated) {
-                    try decorated_items.append(gpa, .{ .entity_index = member_index, .outer = member.outer, .class_name = name });
+                    try decorated_items.append(gpa, .{ .entity_index = member_index, .outer = member.outer, .class = statement.definition, .class_name = name });
                 }
                 try cls.methods.append(gpa, member_name);
                 try bodies.append(gpa, .{
                     .index = member_index,
                     .definition = member.definition,
+                    .class = statement.definition,
                     .class_name = name,
                 });
             }
@@ -1015,6 +1052,9 @@ pub fn analyze(
     }
 
     for (unit_wide_names.items) |name| try bindings.append(gpa, .{ .name = name, .binding = .other });
+    for (bindings.items) |*entry| {
+        if (sliceContainsName(context.contested, entry.name)) entry.binding = .contested;
+    }
 
     // Resolve base classes for each local class before building `local_nodes`.
     {
@@ -1033,7 +1073,9 @@ pub fn analyze(
         };
         for (classes.items) |*cls| {
             if (cls.statement.definition.childByFieldName("superclasses")) |supers| {
-                const all_closed = try emitBaseReferences(builder, pre_module, cls.index, supers, &cls.bases);
+                names.clearRetainingCapacity();
+                try appendTypeParameters(gpa, source, cls.statement.definition, &names);
+                const all_closed = try emitBaseReferences(builder, try pre_module.within(builder, null, names.items), cls.index, supers, &cls.bases);
                 if (!all_closed) cls.bases_closed = false;
             }
         }
@@ -1073,24 +1115,37 @@ pub fn analyze(
     // same-file generic fields (`field: Box[int]`) can validate `Box`'s MRO!
     for (classes.items) |*cls| {
         if (cls.statement.definition.childByFieldName("body")) |class_body| {
-            try emitClassFieldRefs(builder, module.within(cls.name), cls, class_body);
+            names.clearRetainingCapacity();
+            try appendClassScopeNames(gpa, source, cls.statement.definition, &names);
+            try emitClassFieldRefs(builder, try module.within(builder, cls.name, names.items), cls, class_body);
         }
     }
 
     // Emit decorator `REFERENCES` for decorated definitions.
     for (decorated_items.items) |item| {
-        try emitDecoratorReferences(builder, module.within(item.class_name), item.entity_index, item.outer);
+        names.clearRetainingCapacity();
+        if (item.class) |class_def| try appendClassScopeNames(gpa, source, class_def, &names);
+        try emitDecoratorReferences(builder, try module.within(builder, item.class_name, names.items), item.entity_index, item.outer);
     }
 
-    // Walk calls and type annotations in covered function and method bodies.
-    var locals: std.ArrayList([]const u8) = .empty;
-    defer locals.deinit(gpa);
+    // Walk calls and type annotations in covered function and method bodies. A
+    // signature reads the class scope, and a body does not. Both read the type
+    // parameters of the class and the function.
     for (bodies.items) |body| {
-        locals.clearRetainingCapacity();
-        try collectBindings(gpa, source, body.definition, .definition, &locals);
-        const scoped = module.within(body.class_name);
-        try emitFunctionTypeRefs(builder, scoped, body);
-        try walkCalls(builder, scoped, body, locals.items, &uncovered);
+        names.clearRetainingCapacity();
+        if (body.class) |class_def| try appendClassScopeNames(gpa, source, class_def, &names);
+        try appendTypeParameters(gpa, source, body.definition, &names);
+        const signature = try module.within(builder, body.class_name, names.items);
+
+        names.clearRetainingCapacity();
+        try collectBindings(gpa, source, body.definition, .definition, &names);
+        if (body.class) |class_def| {
+            try appendTypeParameters(gpa, source, class_def, &names);
+            try names.append(gpa, "__class__");
+        }
+        const inner = try module.within(builder, body.class_name, names.items);
+        try emitFunctionTypeRefs(builder, signature, inner, body);
+        try walkCalls(builder, inner, body, &uncovered);
     }
 
     // Walk calls in module-level executable statements, attributed to `file`.
@@ -1562,9 +1617,9 @@ fn emitDecoratorReferences(
         if (written.len == 0) continue;
 
         const decision: CallDecision = if (std.mem.eql(u8, ekind, "identifier"))
-            try decideBareName(builder, module, &.{}, written, false, module.is_stub)
+            try decideBareName(builder, module, written, false, module.is_stub)
         else if (std.mem.eql(u8, ekind, "attribute"))
-            try decideAttribute(builder, module, &.{}, expr, false, module.is_stub)
+            try decideAttribute(builder, module, expr, false, module.is_stub)
         else
             continue;
 
@@ -1679,34 +1734,67 @@ fn collectBindings(
     }
 }
 
+/// Module-level names that `global` and `:=` bind from anywhere in the unit, in
+/// runtime spelling (allocated from `names`), and whether it has `import *`.
 fn collectUnitWideBindings(
     gpa: Allocator,
+    names: Allocator,
     source: []const u8,
     root: ts.Node,
     out: *std.ArrayList([]const u8),
 ) !bool {
+    const Entry = struct { node: ts.Node, class_name: ?[]const u8 };
     out.clearRetainingCapacity();
     var wildcard = false;
-    var stack: std.ArrayList(ts.Node) = .empty;
+    var stack: std.ArrayList(Entry) = .empty;
     defer stack.deinit(gpa);
-    try stack.append(gpa, root);
+    try stack.append(gpa, .{ .node = root, .class_name = null });
 
-    while (stack.pop()) |current| {
+    while (stack.pop()) |entry| {
+        const current = entry.node;
         const kind = current.kind();
         if (std.mem.eql(u8, kind, "wildcard_import")) {
             wildcard = true;
             continue;
         }
-        if (std.mem.eql(u8, kind, "global_statement")) {
+        const first = out.items.len;
+        const is_global = std.mem.eql(u8, kind, "global_statement");
+        if (is_global) {
             try collectIdentifiers(gpa, source, current, out);
-            continue;
-        }
-        if (std.mem.eql(u8, kind, "named_expression")) {
+        } else if (std.mem.eql(u8, kind, "named_expression")) {
             if (current.childByFieldName("name")) |name| try out.append(gpa, name.text(source));
         }
-        try pushChildren(gpa, &stack, current);
+        for (out.items[first..]) |*name| name.* = try runtimeSpelling(names, entry.class_name, name.*);
+        if (is_global) continue;
+
+        const class_body = if (std.mem.eql(u8, kind, "class_definition")) current.childByFieldName("body") else null;
+        var children = current.namedChildren();
+        while (children.next()) |child| {
+            const in_body = if (class_body) |body| child.startByte() == body.startByte() else false;
+            const class_name = if (in_body)
+                (if (current.childByFieldName("name")) |name| name.text(source) else null)
+            else
+                entry.class_name;
+            try stack.append(gpa, .{ .node = child, .class_name = class_name });
+        }
     }
     return wildcard;
+}
+
+/// Names a class body binds, which its decorators and annotations read before
+/// the module's. A field that has only an annotation binds nothing.
+fn appendClassScopeNames(gpa: Allocator, source: []const u8, class_def: ts.Node, out: *std.ArrayList([]const u8)) !void {
+    try appendTypeParameters(gpa, source, class_def, out);
+    const body = class_def.childByFieldName("body") orelse return;
+    var members = body.namedChildren();
+    while (members.next()) |member| {
+        if (isAnnotatedClassAttribute(member) and member.namedChild(0).?.childByFieldName("right") == null) continue;
+        try collectBindings(gpa, source, member, .module, out);
+    }
+}
+
+fn appendTypeParameters(gpa: Allocator, source: []const u8, definition: ts.Node, out: *std.ArrayList([]const u8)) !void {
+    if (definition.childByFieldName("type_parameters")) |parameters| try collectIdentifiers(gpa, source, parameters, out);
 }
 
 fn appendParameterNames(
@@ -1855,11 +1943,13 @@ fn resolveTypeAnnotationDepth(
     if (written.len == 0) return null;
 
     // Follow PEP 695 / PEP 613 `TypeAlias` when uniquely bound at module level.
-    if (std.mem.eql(u8, kind, "identifier") and !module.wildcard and std.mem.eql(u8, try module.runtimeName(builder, written), written)) {
+    if (std.mem.eql(u8, kind, "identifier") and !module.wildcard and
+        std.mem.eql(u8, try module.runtimeName(builder, written), written) and !sliceContainsName(module.locals, written))
+    {
         if ((module.binding_counts.get(written) orelse 0) == 1) {
             for (module.type_aliases) |ta| {
                 if (std.mem.eql(u8, ta.name, written)) {
-                    const alias_cid = (try resolveTypeAnnotationDepth(builder, module, ta.target, emit_ref_from, depth + 1)) orelse return null;
+                    const alias_cid = (try resolveTypeAnnotationDepth(builder, try module.within(builder, null, &.{}), ta.target, emit_ref_from, depth + 1)) orelse return null;
                     if (unwrapped.was_generic_subscript and !(try isSafeGenericSpecialization(module, alias_cid))) {
                         return null;
                     }
@@ -1870,9 +1960,9 @@ fn resolveTypeAnnotationDepth(
     }
 
     const decision: CallDecision = if (std.mem.eql(u8, kind, "identifier"))
-        try decideBareName(builder, module, &.{}, written, true, true)
+        try decideBareName(builder, module, written, true, true)
     else if (std.mem.eql(u8, kind, "attribute"))
-        try decideAttribute(builder, module, &.{}, inner, true, true)
+        try decideAttribute(builder, module, inner, true, true)
     else
         return null;
 
@@ -1983,10 +2073,10 @@ fn unwrapSingleType(node: ts.Node) ts.Node {
 
 /// Emits `REFERENCES` for the return, parameter, and direct variable annotations
 /// of a function body.
-fn emitFunctionTypeRefs(builder: *contract.BatchBuilder, module: ModuleScope, body: Body) !void {
+fn emitFunctionTypeRefs(builder: *contract.BatchBuilder, signature: ModuleScope, inner: ModuleScope, body: Body) !void {
     const block = body.definition.childByFieldName("body") orelse return;
     if (body.definition.childByFieldName("return_type")) |return_type| {
-        _ = try resolveTypeAnnotation(builder, module, return_type, body.index);
+        _ = try resolveTypeAnnotation(builder, signature, return_type, body.index);
     }
     if (body.definition.childByFieldName("parameters")) |parameters| {
         var children = parameters.namedChildren();
@@ -1994,7 +2084,7 @@ fn emitFunctionTypeRefs(builder: *contract.BatchBuilder, module: ModuleScope, bo
             const kind = parameter.kind();
             if (!std.mem.eql(u8, kind, "typed_parameter") and !std.mem.eql(u8, kind, "typed_default_parameter")) continue;
             const type_node = parameter.childByFieldName("type") orelse continue;
-            _ = try resolveTypeAnnotation(builder, module, type_node, body.index);
+            _ = try resolveTypeAnnotation(builder, signature, type_node, body.index);
         }
     }
     var stmts = block.namedChildren();
@@ -2005,7 +2095,7 @@ fn emitFunctionTypeRefs(builder: *contract.BatchBuilder, module: ModuleScope, bo
         const left = expr.childByFieldName("left") orelse continue;
         if (!std.mem.eql(u8, left.kind(), "identifier")) continue;
         const type_node = expr.childByFieldName("type") orelse continue;
-        _ = try resolveTypeAnnotation(builder, module, type_node, body.index);
+        _ = try resolveTypeAnnotation(builder, inner, type_node, body.index);
     }
 }
 
@@ -2079,12 +2169,12 @@ fn emitBaseReferences(
 
         var designator: model.Designator = .{ .name = written };
         const decision: CallDecision = if (std.mem.eql(u8, raw_kind, "identifier"))
-            try decideBareName(builder, module, &.{}, written, true, module.is_stub)
+            try decideBareName(builder, module, written, true, module.is_stub)
         else if (std.mem.eql(u8, raw_kind, "attribute")) blk: {
             if (raw_base_expr.childByFieldName("attribute")) |attr| {
                 designator = .{ .name = try builder.dupe(attr.text(module.source)) };
             }
-            break :blk try decideAttribute(builder, module, &.{}, raw_base_expr, true, module.is_stub);
+            break :blk try decideAttribute(builder, module, raw_base_expr, true, module.is_stub);
         } else .{ .unresolved = "expression is not a simple or module-qualified name" };
 
         switch (decision) {
@@ -2123,7 +2213,6 @@ fn walkCalls(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
     body: Body,
-    locals: []const []const u8,
     uncovered: *Uncovered,
 ) !void {
     const gpa = builder.gpa;
@@ -2140,7 +2229,7 @@ fn walkCalls(
         }
         if (std.mem.eql(u8, kind, "call")) {
             if (current.childByFieldName("function")) |callee| {
-                try emitCall(builder, module, body.index, locals, current, callee);
+                try emitCall(builder, module, body.index, current, callee);
             }
         }
         try pushChildren(gpa, &stack, current);
@@ -2167,7 +2256,7 @@ fn walkModuleCalls(
         }
         if (std.mem.eql(u8, kind, "call")) {
             if (current.childByFieldName("function")) |callee| {
-                try emitCall(builder, module, null, &.{}, current, callee);
+                try emitCall(builder, module, null, current, callee);
             }
         }
         try pushChildren(gpa, &stack, current);
@@ -2178,7 +2267,6 @@ fn emitCall(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
     source_entity: ?u32,
-    locals: []const []const u8,
     call: ts.Node,
     callee: ts.Node,
 ) !void {
@@ -2189,12 +2277,12 @@ fn emitCall(
     var designator: model.Designator = .{ .name = "" };
     const decision: CallDecision = if (std.mem.eql(u8, kind, "identifier")) blk: {
         designator = .{ .name = written };
-        break :blk try decideBareName(builder, module, locals, written, false, false);
+        break :blk try decideBareName(builder, module, written, false, false);
     } else if (std.mem.eql(u8, kind, "attribute")) blk: {
         if (callee.childByFieldName("attribute")) |attribute| {
             designator = .{ .name = try builder.dupe(attribute.text(module.source)) };
         }
-        break :blk try decideAttribute(builder, module, locals, callee, false, false);
+        break :blk try decideAttribute(builder, module, callee, false, false);
     } else .{ .unresolved = "the callee is not a name or an attribute access" };
 
     try builder.addRelationship(.{
@@ -2254,6 +2342,56 @@ fn checkAncestorPackages(
                 }
             },
         }
+    }
+    return null;
+}
+
+/// Why the attribute `member` of `package` may not be its submodule, or null.
+/// An initializer that binds the name any other way than `from . import member`
+/// can leave another object there.
+fn checkSubmoduleAttribute(
+    builder: *contract.BatchBuilder,
+    module: ModuleScope,
+    mode: python_modules.LookupMode,
+    package: []const u8,
+    member: []const u8,
+) !?[]const u8 {
+    const pkg = switch (module.context.lookup(mode, package) orelse return null) {
+        .missing, .stub_only => return null,
+        .ambiguous => |count| return try builder.print(
+            "{d} indexed Python modules establish `{s}`, so package attribute vs submodule lookup is ambiguous",
+            .{ count, package },
+        ),
+        .unique => |found| found,
+    };
+    try module.ensureProviderDependency(builder, pkg.unit);
+    if (!pkg.is_package) return try builder.print(
+        "`{s}` is a module (not a package), so `{s}` cannot fall back to a submodule",
+        .{ package, member },
+    );
+    if (pkg.open_names) return try builder.print(
+        "package `{s}` has `import *` or does not parse, so submodule `{s}` may be shadowed by a package attribute",
+        .{ package, member },
+    );
+    if (sliceContainsName(pkg.bound_names, member) and !sliceContainsName(pkg.explicit_submodules, member)) return try builder.print(
+        "package `{s}` binds `{s}` directly, shadowing any same-named submodule",
+        .{ package, member },
+    );
+    return null;
+}
+
+/// `import a.b.c` and `import a.b.c as x` read `b` from `a` and `c` from `a.b`,
+/// while `from a.b import f` takes the module itself.
+fn checkSubmodulePath(
+    builder: *contract.BatchBuilder,
+    module: ModuleScope,
+    mode: python_modules.LookupMode,
+    dotted: []const u8,
+) !?[]const u8 {
+    var dot = std.mem.indexOfScalar(u8, dotted, '.');
+    while (dot) |i| {
+        dot = std.mem.indexOfScalarPos(u8, dotted, i + 1, '.');
+        if (try checkSubmoduleAttribute(builder, module, mode, dotted[0..i], dotted[i + 1 .. dot orelse dotted.len])) |reason| return reason;
     }
     return null;
 }
@@ -2322,17 +2460,14 @@ fn resolveExternalSymbol(
 fn decideBareName(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
-    locals: []const []const u8,
     written: []const u8,
     require_class: bool,
     allow_type_only: bool,
 ) !CallDecision {
-    for (locals) |local| {
-        if (std.mem.eql(u8, local, written)) {
-            return .{ .unresolved = "a parameter or a binding in the enclosing definition has this name" };
-        }
-    }
     const name = try module.runtimeName(builder, written);
+    if (sliceContainsName(module.locals, name)) {
+        return .{ .unresolved = "a parameter or a binding in the enclosing definition has this name" };
+    }
     if (module.wildcard) {
         return .{ .unresolved = "the unit has a `from ... import *`, which can bind any module-level name" };
     }
@@ -2363,6 +2498,7 @@ fn decideBareName(
             .imported_from_package => |imp| try resolveExternalSymbol(builder, module, imp.package_name, imp.member_name, require_class, allow_type_only),
             .imported_module => .{ .unresolved = "this name is bound to an imported module, which is not directly callable" },
             .invalid_relative_import => .{ .unresolved = "relative import escapes above the import root" },
+            .contested => .{ .unresolved = contested_member },
             .other => .{ .unresolved = "the one module-level binding of this name is not a covered definition" },
         },
         else => .{ .unresolved = "the analyzed source unit binds this name more than once at module level, by definition, assignment, import, `global`, or `:=`" },
@@ -2379,7 +2515,6 @@ fn sliceContainsName(slice: []const []const u8, target: []const u8) bool {
 fn decideAttribute(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
-    locals: []const []const u8,
     attr_node: ts.Node,
     require_class: bool,
     allow_type_only: bool,
@@ -2390,15 +2525,11 @@ fn decideAttribute(
         return .{ .unresolved = "attribute callee has no attribute name" };
     const attr_name = try module.runtimeName(builder, attr.text(module.source));
 
-    const obj_text = obj.text(module.source);
     const root_ident = leftmostIdentifier(module.source, obj) orelse
         return .{ .unresolved = dynamic_dispatch };
 
-    for (locals) |local| {
-        if (std.mem.eql(u8, local, root_ident)) {
-            return .{ .unresolved = dynamic_dispatch };
-        }
-    }
+    const root_name = try module.runtimeName(builder, root_ident);
+    if (sliceContainsName(module.locals, root_name)) return .{ .unresolved = dynamic_dispatch };
     if (module.wildcard) {
         return .{ .unresolved = "the unit has a `from ... import *`, which can bind any module-level name" };
     }
@@ -2406,7 +2537,6 @@ fn decideAttribute(
     var matches: u32 = 0;
     var binding: Binding = .other;
     var is_type_only = false;
-    const root_name = try module.runtimeName(builder, root_ident);
     for (module.bindings) |entry| {
         if (!std.mem.eql(u8, entry.name, root_name)) continue;
         matches += 1;
@@ -2429,16 +2559,19 @@ fn decideAttribute(
             return .{ .unresolved = "attribute access on a local definition that is not a covered class" };
         },
         .imported_module => |imp| {
+            const mode: python_modules.LookupMode = if (allow_type_only) .type else .runtime;
             if (std.mem.eql(u8, obj.kind(), "identifier")) {
+                if (try checkSubmodulePath(builder, module, mode, imp.module_name)) |reason| return .{ .unresolved = reason };
                 return try resolveExternalSymbol(builder, module, imp.module_name, attr_name, require_class, allow_type_only);
             }
             if (imp.dotted_target) |target| {
-                if (std.mem.eql(u8, obj_text, target)) {
+                if (std.mem.eql(u8, try module.runtimeDotted(builder, obj.text(module.source)), target)) {
+                    if (try checkSubmodulePath(builder, module, mode, target)) |reason| return .{ .unresolved = reason };
                     return try resolveExternalSymbol(builder, module, target, attr_name, require_class, allow_type_only);
                 }
             }
             if (std.mem.eql(u8, obj.kind(), "attribute")) {
-                const as_cls = try decideAttribute(builder, module, locals, obj, true, allow_type_only);
+                const as_cls = try decideAttribute(builder, module, obj, true, allow_type_only);
                 if (as_cls == .external) return .{ .unresolved = dynamic_dispatch };
             }
             return .{ .unresolved = "chained attribute access does not match an imported module path" };
@@ -2461,49 +2594,27 @@ fn decideAttribute(
                 //    `__getattr__`, dynamic `__all__`, or `import *`;
                 // 3. `pkg` does NOT bind `sub` directly to a non-submodule attribute
                 //    (whereas explicit `from . import sub` IS allowed to fall back).
+                if (try checkSubmoduleAttribute(builder, module, mode, imp.package_name, imp.member_name)) |reason| {
+                    return .{ .unresolved = reason };
+                }
+                // Only `from pkg import sub` asks the hook: `import pkg.sub` loads
+                // the submodule first.
                 if (module.context.lookup(mode, imp.package_name)) |pkg_res| {
-                    switch (pkg_res) {
-                        .ambiguous => |count| return .{ .unresolved = try builder.print(
-                            "{d} indexed Python modules establish `{s}`, so package attribute vs submodule lookup is ambiguous",
-                            .{ count, imp.package_name },
-                        ) },
-                        .unique => |pkg| {
-                            try module.ensureProviderDependency(builder, pkg.unit);
-                            if (!pkg.is_package) {
-                                return .{ .unresolved = try builder.print(
-                                    "`{s}` is a module (not a package), so `{s}` cannot fall back to a submodule",
-                                    .{ imp.package_name, imp.member_name },
-                                ) };
-                            }
-                            if (pkg.all_dynamic or pkg.has_wildcard) {
-                                return .{ .unresolved = try builder.print(
-                                    "package `{s}` has dynamic `__all__` or `import *`, so submodule `{s}` may be shadowed by a package attribute",
-                                    .{ imp.package_name, imp.member_name },
-                                ) };
-                            }
-                            if (sliceContainsName(pkg.bound_names, "__getattr__")) {
-                                return .{ .unresolved = try builder.print(
-                                    "package `{s}` defines `__getattr__`, which intercepts `from {s} import {s}` before submodule loading",
-                                    .{ imp.package_name, imp.package_name, imp.member_name },
-                                ) };
-                            }
-                            if (sliceContainsName(pkg.bound_names, imp.member_name) and
-                                !sliceContainsName(pkg.explicit_submodules, imp.member_name))
-                            {
-                                return .{ .unresolved = try builder.print(
-                                    "package `{s}` binds `{s}` directly, shadowing any same-named submodule",
-                                    .{ imp.package_name, imp.member_name },
-                                ) };
-                            }
-                        },
-                        .missing, .stub_only => {},
-                    }
+                    if (pkg_res == .unique and pkg_res.unique.all_dynamic) return .{ .unresolved = try builder.print(
+                        "package `{s}` has dynamic `__all__`, so submodule `{s}` may be shadowed by a package attribute",
+                        .{ imp.package_name, imp.member_name },
+                    ) };
+                    if (pkg_res == .unique and sliceContainsName(pkg_res.unique.bound_names, "__getattr__")) return .{ .unresolved = try builder.print(
+                        "package `{s}` defines `__getattr__`, which intercepts `from {s} import {s}` before submodule loading",
+                        .{ imp.package_name, imp.package_name, imp.member_name },
+                    ) };
                 }
                 return try resolveExternalSymbol(builder, module, imp.submodule_name, attr_name, require_class, allow_type_only);
             }
             return .{ .unresolved = "chained attribute access on an imported member is not resolved" };
         },
         .invalid_relative_import => return .{ .unresolved = "relative import escapes above the import root" },
+        .contested => return .{ .unresolved = contested_member },
         else => return .{ .unresolved = dynamic_dispatch },
     }
 }
