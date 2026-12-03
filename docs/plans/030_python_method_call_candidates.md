@@ -2,7 +2,7 @@
 title: "Plan 030: Python method call candidates"
 doc_type: "plan"
 lifecycle: "active"
-status: "planned"
+status: "in_progress"
 agent_action: "execute_when_authorized"
 updated: "2026-12-03"
 ---
@@ -81,7 +81,10 @@ measured coverage boundary.
 ### 0 — Establish The Baseline
 
 Start after the coverage change in [Plan 029](029_python_level_4_type_checking_generics_stubs_and_coverage.md)
-passes independent review. Link the reviewed revision and create the
+passes independent review. On 2026-12-03 the operator waived this condition and
+asked to start on the unreviewed revision. If that review later changes Python
+frontend behavior, take the baseline again before using its results. Link the
+revision and create the
 [progress log](../reports/030_python_method_call_candidates_progress.md) when
 work starts. Use two locally available real Python repositories at pinned
 revisions. Use at least 24 method anchors with confirmed callers, split
