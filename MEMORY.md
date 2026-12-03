@@ -149,8 +149,8 @@ documents that own history, rationale, and evidence.
   `.pyi` as type evidence and `.py` as runtime evidence, PEP 420, `python_modules` + `python_hierarchy`
   (type evidence only; method calls stay unresolved as dynamic dispatch, ADR 025; the candidate pilot,
   [Plan 030](docs/plans/030_python_method_call_candidates.md), closed after its baseline with no producer),
-  `if TYPE_CHECKING:`, `TypeAlias`, type/base/decorator `REFERENCES`, `python_coverage`
-  ([capability matrix](docs/spec/capability_matrix.md#python)).
+  `if TYPE_CHECKING:`, `TypeAlias`, type/base/decorator `REFERENCES`, `python_coverage`, rules checked on the
+  [pinned CPython](docs/agent-policy/tooling.md#python-frontend-addendum) ([capability matrix](docs/spec/capability_matrix.md#python)).
 - Elixir covers `defmodule`, `defprotocol`, single/inline/multi-target `defimpl`,
   `def`/`defp`/`defmacro`/`defmacrop`/`defguard`/`defguardp`, `defdelegate`,
   `defstruct`/`defexception`, and `ExUnit.Case` `test`/`setup`/`setup_all`

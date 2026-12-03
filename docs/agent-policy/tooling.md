@@ -257,3 +257,30 @@ Kotlin syntax is parsed with the separate tree-sitter grammar pin in
   Keep the network check outside builds, indexing, and git hooks.
 - Rerun the relevant ADR 017 compiler probes against a proposed compiler
   release before advancing the pin.
+
+## Python Frontend Addendum
+
+The [Python frontend](../../src/frontends/python.zig) records the CPython release on
+which its resolution rules were last checked as `pinned_python_version`. CPython is
+not a build prerequisite. Python syntax is parsed with the separate tree-sitter
+grammar pin in
+[`setup-tree-sitter-grammars.sh`](../../scripts/setup-tree-sitter-grammars.sh), which
+can lag behind the language.
+
+- Run `./scripts/check-python-release.sh` offline to print the pin and the version of
+  any local `python3` and `python3.X` of the pinned minor on `PATH`.
+- When planning or modifying Python frontend coverage, run the script with `--latest`
+  or check the [stable releases](https://www.python.org/downloads/source/). Keep the
+  network check outside builds, indexing, and git hooks.
+- Advance the pin only after a rerun on that exact release, with the previous minor
+  version for comparison. Take the scenario tables in `tests/vertical_slice_test.zig`
+  (`PythonCase`, `PythonEdit` steps, and the annotation tables). For each, write the
+  files to an empty directory, run the interpreter with `-I -B` there, import the
+  module, call its source function with a recording stub for each required parameter,
+  and collect the functions it calls with `sys.setprofile`, the exception type, and the
+  annotations where the table is about them. Every recorded target must be called, and
+  both versions must agree, or the difference is a finding.
+- Compile the new syntax of the release and index it. What the grammar does not parse
+  has to end as `analysis_failed`, and the capability matrix names it. Check the ranges
+  in `src/frontends/python_identifiers.zig` against that release's `unicodedata`.
+- Record the run in the progress log of the plan that owns Python coverage.

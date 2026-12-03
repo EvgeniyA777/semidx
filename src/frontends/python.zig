@@ -22,6 +22,10 @@ const contract = core.contract;
 pub const grammar: ts.Grammar = .python;
 pub const Context = python_modules.Context;
 
+/// CPython release on which the frontend's resolution rules were last checked
+/// against what the interpreter runs (ADR 026).
+pub const pinned_python_version = "3.15.2";
+
 pub const version = std.fmt.comptimePrint("plan-029+ts-abi{d}", .{ts.runtime_abi_version});
 
 pub const capabilities: contract.Capabilities = .{

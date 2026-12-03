@@ -1618,3 +1618,64 @@ packages, 1.86 s and 1.95 s on the standard library.
 - A submodule that raises while it runs also leaves `a` unbound. Source evidence does
   not settle that in general, and it is not checked.
 - Source in an encoding other than UTF-8 was not probed.
+
+## CPython 3.15.2 check, 2026-12-03
+
+The operator asked to recheck the coverage on Python 3.15 and to pin the release.
+python.org lists 3.15.2 as the latest stable release. The schedule in PEP 790 places
+3.15.3 on 2026-12-08. 3.15.2 was built from the python.org source archive, whose SHA-256
+matched the published one, outside the repository. The locally installed 3.15.0 was not
+used.
+
+### Runs
+
+| Scenario set | Result |
+| --- | --- |
+| Tables in `tests/vertical_slice_test.zig` at `f5bdf85`: 162 cases, 54 states of the edit tests, 20 wrapper annotations, 8 scope annotations | 3.14.3 and 3.15.2 give the same calls, exceptions, and annotations in all 244. Each recorded call target that a Python frame can show was called, 61 on each version. A class without `__init__` has no frame, and one edit state has no reader yet |
+| 143 probes of cycles 8 and 9 | Same outcome. Four differ in text: import machinery frames, the `repr` of an alias, an error hint, and a fake `functools.py` that breaks other stdlib imports earlier on 3.15. The graph withholds that call |
+| Stable identifier ranges against `unicodedata` 17.0.0 | No unstable character in 27 ranges |
+| Standard library of 3.15.2 without its tests, 694 files | 27 files end as `analysis_failed`. All 27 use `lazy import` or `lazy from`. On 3.14.3 none of 656 files fails |
+
+The unit tests in `src/frontends/root.zig` were not run through an interpreter.
+
+### New syntax and the pinned grammar (tree-sitter-python v0.25.0)
+
+| Construct | Grammar |
+| --- | --- |
+| `lazy import m`, `lazy from m import n` (PEP 810) | Does not parse. The unit is `analysis_failed` and has no Python assertion |
+| `{**d for d in ds}` (PEP 798) | Does not parse, same outcome |
+| `[*x for x in xs]`, `{*x for x in xs}`, `(*x for x in xs)` (PEP 798) | Parses |
+| `lazy` as an ordinary name | Parses |
+| `__lazy_modules__ = [...]` with ordinary imports | Parses |
+
+The grammar's `master` branch has no `lazy` either, so there is no release to move to.
+Any unit that uses the keyword loses all its Python facts until the grammar covers it.
+
+### Finding
+
+**P1 — `__lazy_modules__` made a package re-export a false fact on 3.15.** With
+`__lazy_modules__ = ["pkg.sub"]` and `from .sub import sub` in `pkg/__init__.py`, and
+`import pkg.sub` before `from pkg import sub` in the reader, `sub()` raises `TypeError` on
+3.15.2. It calls the function on 3.12 and 3.14, which ignore the list. The graph gave a
+fact. Fixed in `34cc176`: an initializer with `__lazy_modules__` no longer counts as
+loading the submodule first, so the name is contested. The same re-export without
+`import pkg.sub` is correct on 3.15 and is withheld too. No file in the four corpora uses
+`__lazy_modules__`. The scenario was added to the tables after the run above and was
+checked on 3.14.3 and 3.15.2 with a separate probe.
+
+### Not established
+
+- The global modes `-X lazy_imports=all`, `PYTHON_LAZY_IMPORTS`, and
+  `sys.set_lazy_imports` are not visible in source. One re-export scenario under
+  `-X lazy_imports=all` behaved like the default mode. Nothing else was tried.
+- With a deferred `from p import f`, another module can replace `p.f` before the first
+  use. That is the run-time rebinding boundary of
+  [ADR 015](../adr/015_add_minimal_python_frontend.md).
+
+### Pin
+
+`pinned_python_version` is `3.15.2`. `scripts/check-python-release.sh` reports it, and
+[tooling.md](../agent-policy/tooling.md#python-frontend-addendum) owns the rule for
+moving it. No build lane, hook, or index step calls the script. Its exit codes were
+exercised for a match (0), a difference (2), an unreachable network (1), and a wrong
+argument (1).
