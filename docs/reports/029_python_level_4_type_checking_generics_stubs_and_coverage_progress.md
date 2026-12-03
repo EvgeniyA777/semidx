@@ -22,8 +22,8 @@ frontend and coverage tests. Closure remains pending after the review below.
 
 ## Review iteration history
 
-Historical summary through round 5. Acceptance is `blocked` after five
-review rounds and four fix cycles. A fix cycle is a set of corrections
+Historical summary through round 6. Acceptance is `blocked` after six
+review rounds and five fix cycles. A fix cycle is a set of corrections
 followed by a review. A finding can remain open when its original
 reproduction passes and a neighboring case still violates the same rule.
 
@@ -34,6 +34,7 @@ reproduction passes and a neighboring case still violates the same rule.
 | [Round 3](#review-round-3-2026-12-02), fix cycle 2 at `effb7eb` | Package runtime checks still missed `__getattr__`, a conflicting runtime initializer behind a stub, and a plain module blocking a submodule. | Two-argument `super` began trusting a constructor assignment after the call site. The fix also introduced a package-aspect allocation leak and lost the fact for an explicit submodule re-export. | Ordinary calls before a later constructor assignment and instance writes through a `self` alias already produced false facts. The class form of `super` with an explicit instance was unresolved on both revisions. [Round 3 findings](#round-3-open-findings) |
 | [Round 4](#review-round-4-2026-12-02), fix cycle 3 at `04264b5` | Runtime package checks still miss stub-exported classes and blocking ancestor modules. Instance override detection still misses aliases bound by `for` or `match`. | A write to an unrelated object and a read-only `vars(self)` lookup now suppress otherwise exact instance calls. | Instance-form `super` still uses the constructor class after the initializer changes `__class__`. This false fact reproduced on both revisions. [Round 4 findings](#round-4-open-findings) |
 | [Round 5](#review-round-5-2026-12-02), fix cycle 4 at `7b660ea` | Paired stubs still supply incorrect runtime targets when exports share a name and role. A star-expanded setter can still invalidate exact class evidence for `super`. | Paired-stub re-export cycles now abort indexing and sync. Ordinary assignment to `_`, star-expanded writes, and a rebound `len` used with `vars(self)` can now emit false call facts. | The paired-stub probes exposed mismatched re-export targets and constructor behavior that already produced false facts on the previous revision. The loop probe with `_` also reproduced on both revisions. [Round 5 findings](#round-5-open-findings) |
+| [Round 6](#review-round-6-2026-12-02), fix cycle 5 at `9ff6690` | The cycle crash is fixed. Round 5 findings 2–5 remain open while the next resolution rules are under review. | The shared module-only guard now withholds a previously correct call fact when runtime confirmation revisits a module for an already bound name. | An implicit receiver passed to a descriptor through `super` and a same-unit class mutation both reproduce false facts on both revisions. [Round 6 findings](#round-6-findings) |
 
 The [round 2 retest](#first-round-retest) cleared the false facts in all
 eight original scenarios. Its next fix cycle was driven by the regressions
@@ -590,8 +591,9 @@ executor took over after round 5. The cycle counts once its fixes are reviewed.
 
 ### Step 1: paired-stub re-export cycles
 
-Addresses [round 5 finding 1](#round-5-open-findings). Status: fixed, pending
-review.
+Addresses [round 5 finding 1](#round-5-open-findings). The
+[round 6 review](#review-round-6-2026-12-02) confirms the crash is fixed and
+records a coverage regression.
 
 - **Cause.** `runtimeConfirmsExport` started a new `visited` list each time it
   followed a companion re-export, so the cycle and depth checks in
@@ -630,7 +632,7 @@ review.
 
 ### Step 2: proposed fact conditions
 
-Status: **awaiting review. No code has changed for this step.** It covers
+Proposal reviewed in [round 6](#step-2-review-decisions). It covers
 [round 5 findings 2–5](#round-5-open-findings), which stay open.
 
 **Shared cause.** Both rules start from a fact and subtract known
@@ -746,3 +748,120 @@ Review asks whether the conditions are sufficient on the original scenario, a
 neighboring counterexample, and a working positive case for each rule. Code for
 step 2 starts after the reviewer accepts or amends them. The probe table becomes
 the regression tests.
+
+## Review round 6, 2026-12-02
+
+Reviewed the crash fix at `9ff6690` against `7b660ea` and the proposed
+resolution conditions at `324a64d`. **Plan acceptance is `blocked`.**
+The reported crash is fixed. Cold indexing and live sync return an unresolved
+call for the cycle. Reverting the edit restores the previous noncyclic fact
+and agrees with a fresh index at each state. Round 5 findings 2–5 remain open.
+
+### Round 6 findings
+
+1. **P1 — A call through `super` can deliver the receiver to a descriptor.**
+   Define `Base.hook = Descriptor()`, with `Descriptor.__get__` assigning
+   `instance.pick = replacement` and returning a callable.
+   Let `C(Base).__init__` call `super().hook()`. CPython calls
+   `replacement` for `x = C(); x.pick()`, while both revisions emit a
+   fact to `C.pick`. Rule B's allowance for a direct call on `super`
+   needs the same descriptor and callable checks as `self.h()`. Require
+   a proven safe target for the implicit receiver, including any covered
+   built-in exception such as a verified `object.__init__`.
+   [Current method resolution](../../src/frontends/python.zig#L3219) ·
+   [Proposed instance rule](#rule-b-target-of-xm-on-a-constructed-instance)
+2. **P1 — A class mutation in its own module invalidates the method table.**
+   After declaring `C.pick`, execute `setattr(C, "pick", replacement)`
+   at module level. CPython calls `replacement` for
+   `x = C(); x.pick()` and both revisions emit a fact to `C.pick`.
+   The proposal already identifies this gap. Include in-unit class writes
+   and escapes in the proof for exact class and instance calls, including
+   `patch(C)` and mutations through `type(self)`.
+   [Constructor proof](../../src/frontends/python.zig#L2709) ·
+   [Proposed class-mutation decision](#decisions-for-the-reviewer)
+3. **P2 — The shared visited path loses a valid re-export through an
+   already initialized binding.** Define `leaf.actual` in `leaf.py`.
+   In `outer.py`, first import `leaf.actual` as `helper`, then import
+   `bridge.ping`. Let `bridge.py` import `outer.helper` as `ping`,
+   and let `bridge.pyi` import `leaf.actual` as `ping`. A reader imports
+   `outer.ping`. CPython and `7b660ea` both select `leaf.actual`.
+   `9ff6690` returns unresolved because the path revisits `outer` for
+   `helper`. Reversing the two imports in `outer.py` raises
+   `ImportError` in CPython. Keep the shared path guard for the crash fix.
+   The runtime resolver can recover coverage when it proves the export
+   and its binding is available at module initialization.
+   [Module-only visit check](../../src/frontends/python_modules.zig#L610)
+
+### Step 2 review decisions
+
+1. **Use the implementation for runtime call targets.** Accept the
+   direction of Rule A. Revise or supersede ADR 026 decision 1 and update
+   the capability matrix and affected tests with the new behavior. Preserve
+   stub definitions and type references. Follow runtime bindings to their
+   definition and use runtime classes for MRO and constructor evidence.
+   Distinguish an implicit PEP 420 namespace ancestor from a missing
+   implementation for the actual target. Retain a single active path and
+   a depth bound. If tracking individual bindings permits a repeated
+   module, prove initialization order or keep the result unresolved.
+   Include both import orders from finding 3 in the acceptance fixtures.
+   [ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md#decision)
+2. **Keep a stub-only call unresolved when runtime evidence is unavailable.**
+   Record a reason for that gap and retain the stub's type reference.
+   The local stub-only fixture raises `ModuleNotFoundError`, while
+   both graphs currently publish the call to a stub class.
+3. **Include same-unit class mutation in the acceptance boundary.**
+   It can be implemented as a separate change. A path that cannot
+   establish the class binding or exclude a mutation must leave the
+   call unresolved during the transition. Test direct reassignment,
+   `setattr(C, ...)`, and passing the class to another callable.
+4. **Accept whole-MRO confinement as the initial coverage boundary.**
+   An unused method containing `return self` currently permits exact
+   `C.pick` in the fixture. Record its proposed loss as a deliberate
+   limitation and keep a matching unaffected class as a positive control.
+   Tighten Rule B's call allowance before implementation. Validate the
+   selected callable and its receiver behavior for both `self` and
+   `super`, including descriptors, custom hooks, and overridden members.
+   Persistent exactness gaps still block Plan 029 acceptance.
+
+### Implementation quality
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 0 | Round 5 findings 2–5 remain open. The descriptor and class mutation probes still publish false facts. |
+| Supported coverage | 0 | The valid re-export in round 6 finding 3 loses its exact target. |
+| Incremental equivalence | 2 | A noncyclic export, the edit into a cycle, and the recovery edit all match a fresh index. |
+| Failure handling | 2 | The two-, three-, and twenty-module cycle probes complete on the reviewed revision. The baseline aborts on the reported two-module case. |
+
+### Round 5 fix assessment
+
+| Round 5 finding | Root cause | Before and after | Neighboring counterexample | Positive control | Disposition and evidence |
+| --- | --- | --- | --- | --- | --- |
+| 1. Paired-stub cycle crash | 2 | 2 | 0 | 2 | Fixed for startup and sync. One bounded path prevents the recursive restart. A normal paired re-export still resolves. A legitimate revisit for a different binding loses coverage in round 6 finding 3. |
+
+### Round 6 scores
+
+Using the weighting and rounding recorded in [round 3](#round-3-scores).
+
+| Assessment | Rubric points | Score |
+| --- | --- | --- |
+| Reviewed implementation | 4 / 8 | 6 / 10 |
+| Implemented crash fix | 6 / 8 | 8 / 10 |
+
+The fix score covers the implemented change. The Rule A and Rule B
+proposal has review decisions above and awaits revised acceptance fixtures.
+The [iteration history](#review-iteration-history) records six reviews and
+five completed fix cycles, with acceptance blocked.
+
+### Round 6 verification
+
+- `./scripts/check-zig-version.sh` confirmed Zig 0.16.0.
+  `zig fmt --check build.zig src tests` and
+  `zig build test test-mcp preview-gate --summary all` exited 0, with
+  37/37 build steps, 430 tests passed and 2 skipped.
+- Ran isolated MCP probes on `7b660ea` and `9ff6690`, and compared
+  runtime cases with local CPython 3.12.12 and 3.14.3. The outcomes used
+  in this review agreed across these interpreter versions.
+- The baseline process aborted during the reported cold cycle. On the
+  reviewed revision, live sync entered and recovered from the cycle,
+  matching fresh indexing. CPython confirmed both import orders in
+  finding 3. The namespace package control still resolved its submodule.
