@@ -1322,3 +1322,98 @@ defect. The implementation score describes the reviewed scope only.
 - The corpus counts and timings in cycle 7 were outside this verification.
   The approved dynamic-dispatch boundary and the module-initialization
   revisit boundary remain the acceptance criteria for those cases.
+
+## Fix cycle 8, 2026-12-03
+
+Status: fixed, pending review, commit `e60acd8`. The cycle counts once reviewed.
+
+Both findings were first reproduced with CPython 3.12.2 and 3.14.3 beside the graph.
+Neighboring probes on the same build then showed more false facts with the same
+causes, so the fixes are rules and not cases.
+
+### Findings and rules
+
+| Finding | Cause | Rule now | Disposition |
+| --- | --- | --- | --- |
+| [Round 8](#round-8-findings) 1, private names | Locals were compared in written spelling and module names in runtime spelling | Every binding and every use is compared in runtime spelling, in the scope it is written in | Fixed |
+| [Round 8](#round-8-findings) 2, dotted imports | The dotted spelling was used as a provider key | Each package initializer on the path must leave the attribute to its submodule | Fixed |
+| Self-review, P1: references ignored enclosing scopes | Decorators and annotations looked only at module names | They read the class scope and type parameters first | Found and fixed |
+| Self-review, P1: package name and submodule share a name | `def sub()` in `pkg/__init__.py` was exported although importing `pkg.sub` rebinds it | Such a name is withheld, unless the initializer binds it by importing from that submodule | Found and fixed |
+
+[ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md#decision)
+owns the rules.
+
+False facts the neighboring probes found on `b1dc596`, all covered by a test that
+fails there:
+
+- **Private names.** `global __f` inside a class rebinds `_C__f`, also in a nested
+  class and in a provider. `(__f := x)` and a local `def __f` hide `_C__f()`. In class
+  `C`, `pkg.__sub.ping()` reads `pkg._C__sub`.
+- **Enclosing scopes.** `@dec` and an annotation resolved to the module name when the
+  class binds it. So did `T` in `def run[T]` and a call to a class type parameter.
+- **Package attributes.** `import *` or a rebound middle segment of `a.b.c` left the
+  same false target. `from .sub import sub` did so for `import pkg.sub as s`.
+- **Contested names.** `import pkg.sub` and then `pkg.sub()` raises `TypeError` when
+  the initializer defines `sub`. The graph gave a fact, also through a re-export, a
+  chain, and a namespace subdirectory.
+
+### Invalidation
+
+An initializer reads a hint key for each name it binds, and a `.py` unit carries one
+key for each package member on its path. Adding, removing, or moving a submodule
+therefore reanalyzes only initializers that bind that name, and their changed exports
+reach the readers. The edit tests compare every step with a fresh index, including a
+namespace subdirectory and both directions of a move.
+
+### Coverage changes
+
+Withheld now, although one runtime order would be correct:
+
+- `import pkg.sub as s` when the initializer binds `sub` to a value first. Loading the
+  submodule later replaces that value.
+- A function in an initializer beside a same-named submodule that nothing imports.
+- `import pkg.sub as sub` inside `pkg/__init__.py`, then a call through `sub`.
+
+Every outgoing relationship of every definition was compared between `b1dc596` and
+`e60acd8` on four corpora.
+
+| Corpus | Relationships | Facts among them | Lost | New |
+| --- | --- | --- | --- | --- |
+| click | 6,228 | 1,913 | 0 | 0 |
+| rich | 8,172 | 2,253 | 0 | 0 |
+| Installed packages, 740 files | 45,898 | 9,440 | 1 | 0 |
+| CPython 3.14 standard library, 594 files | 55,113 | 7,606 | 0 | 0 |
+
+The lost one is `def _config(self) -> _config.ConfigWrapper` in pydantic. In a
+minimal copy, CPython 3.12 reads the module `_config` and 3.14 reads the method and
+raises `AttributeError`.
+
+Calls written at module level start from the file and are outside this comparison.
+The unresolved totals over both large corpora did not change. The recorded fact total
+rose by 18 and 81 there, and the relationships above show no new fact. The published
+revision also rose, from 892 to 903 on the standard library. The likely source is
+bookkeeping for definitions in initializers analyzed a second time, which was not
+itemized.
+
+Cold indexing with a release build took 1.66 s before and 1.99 s after on the
+installed packages, and 1.73 s and 1.86 s on the standard library. Each is a single
+run.
+
+### Verification
+
+| Check | Result |
+| --- | --- |
+| New tests on the `b1dc596` source | All six integration tests fail, each in its first case or step that depends on a fix |
+| `zig fmt --check build.zig src tests` | Passed |
+| `zig build test test-mcp preview-gate --summary all` | Exit 0, 37/37 steps, 443 tests passed, 2 skipped. Zig 0.16.0 |
+| CPython 3.12.2 and 3.14.3 beside the graph | In every probe the graph either names the function CPython called or stays unresolved |
+| Re-export cycle scenarios from cycle 5 | No failure and no difference from a fresh index |
+| [Plan 030 baseline](030_python_method_call_candidates_progress.md#results) | Both query sets give the same output as before the change |
+
+### For review
+
+- The submodule check covers attributes that a package initializer binds in source.
+  Attributes set from other modules stay outside, as in ADR 015.
+- Identifiers are compared as bytes. CPython also applies NFKC normalization, so two
+  spellings of one non-ASCII name are not matched. This was there before and was not
+  probed.

@@ -187,6 +187,10 @@ authorize work.
   [Limits](#limits).
 - Plan 029 fix cycle 7 still waits for independent review. If that review changes
   Python frontend behavior, take the baseline again before reusing these results.
+  **Update, 2026-12-03:** that review blocked cycle 7, and
+  [fix cycle 8](029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#fix-cycle-8-2026-12-03)
+  changed the frontend in `e60acd8`. Both query sets were run again on it and gave the
+  same output.
 
 ### Drift check at closure
 
