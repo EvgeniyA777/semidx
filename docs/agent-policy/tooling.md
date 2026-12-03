@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-12-01"
+updated: "2026-12-03"
 ---
 
 # Tooling Policy
@@ -167,7 +167,7 @@ changed the project's terms, not just its tooling.
 | --- | --- | --- |
 | Guards and launchers | Run by git hooks, by build lanes, or in the daily loop — `check-*.sh`, `semidx-mcp.sh`, `install-git-hooks.sh` | POSIX `sh`. A hook that cannot start is a hook that is not there |
 | Environment setup | Run once to prepare a machine — `setup-*.sh` | External tools and the network, named in the script and failing loudly when absent |
-| Developer tools | Inspection and measurement commands — `semidx-dev`, `semidx-claim-sample`, `semidx-designator-shape`, `semidx-java-coverage` | Zig, built by `zig build` as its own step that no lane depends on |
+| Developer tools | Inspection and measurement commands — `semidx-dev`, `semidx-claim-sample`, `semidx-designator-shape`, `semidx-java-coverage`, `semidx-method-eval` | Zig, built by `zig build` as its own step that no lane depends on |
 
 **A developer tool is written in Zig.** The toolchain is already required, the
 formatter and compiler check it like any other source, and it can read the graph

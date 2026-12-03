@@ -268,6 +268,29 @@ pub fn build(b: *std.Build) void {
             .{ .name = "semidx_jev_fixtures", .module = jev_fixtures_options.createModule() },
         },
     });
+    // Developer-only evaluation command for Plan 030, on the same terms as the
+    // measurement commands above: no lane depends on it.
+    const method_eval = b.addExecutable(.{
+        .name = "semidx-method-eval",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/method_candidate_eval.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "semidx", .module = semidx },
+                .{ .name = "semidx_mcp", .module = mcp },
+            },
+        }),
+    });
+    b.installArtifact(method_eval);
+
+    const run_method_eval = b.addRunArtifact(method_eval);
+    run_method_eval.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_method_eval.addArgs(args);
+    const method_eval_step = b.step("method-eval", "Measure same-name navigation effort for Python methods (see src/method_candidate_eval.zig)");
+    method_eval_step.dependOn(&run_method_eval.step);
+
     const mcp_tests = b.addTest(.{ .root_module = mcp });
     const run_mcp_tests = b.addRunArtifact(mcp_tests);
     test_step.dependOn(&run_mcp_tests.step);
