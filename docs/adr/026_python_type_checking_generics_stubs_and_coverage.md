@@ -65,8 +65,11 @@ fail-closed guarantees:
      [fix cycle 9](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#fix-cycle-9-2026-12-03)).
      `import a.b` binds `a` only after it has loaded `a.b`, so `a.f()` resolves only
      when every indexed module on the path parses and `a.b` is an indexed `.py`
-     module or a directory that holds an indexed `.py` or `.pyi` unit. `a/b.pyi`
-     alone is not enough for a runtime lookup. A module that reaches `sys.modules`
+     module or a namespace package with an indexed `.py` unit below it. Stubs are not
+     evidence for a runtime load path, also not a directory of stubs. A regular
+     package has its submodules in its own directory, so a path that crosses from a
+     package at the repository root to a module under `src/`, or back, is withheld.
+     A module that reaches `sys.modules`
      another way, such as `collections.abc`, stays unresolved here.
 2. **PEP 420 implicit namespace packages**:
    - Submodules under directories without `__init__.py` resolve via their

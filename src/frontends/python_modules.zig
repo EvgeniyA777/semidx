@@ -28,11 +28,13 @@ pub const ModulePath = struct {
     name: []u8,
     is_package: bool,
     is_stub: bool = false,
+    /// The path starts with `src/`, which is left out of `name`. A regular package
+    /// looks for its submodules in its own directory, so it shares this with them.
+    in_src: bool = false,
 
-    /// Whether importing the dotted module `path` finds a `.py` file or a directory
-    /// because this unit exists. `pkg/sub.pyi` gives no runtime `pkg.sub`, while
-    /// `pkg/sub/x.pyi` shows that the directory is there.
-    fn establishes(self: ModulePath, path: []const u8) bool {
+    /// Whether this unit shows a `.py` file or a directory at the dotted module
+    /// `path`. `pkg/sub.pyi` shows neither, and `pkg/sub/x.pyi` shows the directory.
+    fn occupies(self: ModulePath, path: []const u8) bool {
         if (!isAtOrBelow(self.name, path)) return false;
         return !self.isStubFile() or self.name.len > path.len;
     }
@@ -57,10 +59,8 @@ pub fn moduleNameForPath(allocator: Allocator, path: []const u8) Allocator.Error
     const is_stub = std.mem.endsWith(u8, path, ".pyi");
     if (!is_stub and !std.mem.endsWith(u8, path, ".py")) return null;
     const ext_len: usize = if (is_stub) ".pyi".len else ".py".len;
-    const stripped_src = if (std.mem.startsWith(u8, path, "src/"))
-        path["src/".len..]
-    else
-        path;
+    const in_src = std.mem.startsWith(u8, path, "src/");
+    const stripped_src = if (in_src) path["src/".len..] else path;
     if (stripped_src.len <= ext_len) return null;
     var stem = stripped_src[0 .. stripped_src.len - ext_len];
     var is_package = false;
@@ -80,7 +80,7 @@ pub fn moduleNameForPath(allocator: Allocator, path: []const u8) Allocator.Error
     for (dotted) |*ch| {
         if (ch.* == '/') ch.* = '.';
     }
-    return .{ .name = dotted, .is_package = is_package, .is_stub = is_stub };
+    return .{ .name = dotted, .is_package = is_package, .is_stub = is_stub, .in_src = in_src };
 }
 
 fn isPythonFact(graph: *Graph, id: model.EntityId) bool {
@@ -207,8 +207,8 @@ fn isAtOrBelow(module_name: []const u8, path: []const u8) bool {
 }
 
 /// The reader key of one package member, `pkg.member/`. No module name ends in a
-/// slash, so it never meets a module key. The units that establish the member
-/// carry it. An initializer that binds the name reads it, and so does a unit
+/// slash, so it never meets a module key. The units that occupy the member carry
+/// it. An initializer that binds the name reads it, and so does a unit
 /// whose `import pkg.member` needs the member to exist.
 pub fn memberKey(allocator: Allocator, path: []const u8) Allocator.Error![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/", .{path});
@@ -245,6 +245,7 @@ pub const ModuleResolution = union(enum) {
     unique: struct {
         unit: model.SourceUnitId,
         is_package: bool,
+        in_src: bool,
         all_dynamic: bool,
         open_names: bool,
         unparsed: bool,
@@ -260,10 +261,13 @@ pub const ContextEntry = struct {
     runtime: ModuleResolution,
 };
 
+pub const Member = struct { key: []const u8, in_src: bool };
+
 pub const Context = struct {
     entries: []const ContextEntry = &.{},
-    /// The requested member keys that an indexed unit establishes.
-    members: []const []const u8 = &.{},
+    /// The requested member keys that an indexed `.py` unit establishes, once for
+    /// each source root that has one.
+    members: []const Member = &.{},
     external_classes: []const python_hierarchy.ClassNode = &.{},
     /// Every module name and member key inspected (including intermediate and leaf
     /// re-export targets) so `Analyzer` registers reader hints for all of them.
@@ -282,13 +286,32 @@ pub const Context = struct {
         return null;
     }
 
-    /// Whether a `.py` file or a directory stands at the dotted `path`, for a path
-    /// that `referencedModules` asked about.
-    pub fn hasMember(self: *const Context, path: []const u8) bool {
-        for (self.members) |key| {
-            if (std.mem.eql(u8, key[0 .. key.len - 1], path)) return true;
+    /// Whether a `.py` unit stands at or below the dotted `path` in the source root
+    /// `in_src`, or in any when null. For a path `referencedModules` asked about.
+    pub fn hasMember(self: *const Context, path: []const u8, in_src: ?bool) bool {
+        for (self.members) |member| {
+            if (in_src != null and in_src.? != member.in_src) continue;
+            if (std.mem.eql(u8, member.key[0 .. member.key.len - 1], path)) return true;
         }
         return false;
+    }
+
+    /// The source root of the regular packages above `dotted`, or null without one.
+    /// `.mixed` when they, and the module `dotted` itself, do not share a root.
+    pub fn rootOf(self: *const Context, mode: LookupMode, dotted: []const u8) union(enum) { any, one: bool, mixed } {
+        var package_root: ?bool = null;
+        var end: ?usize = 0;
+        while (end) |start| {
+            end = std.mem.indexOfScalarPos(u8, dotted, start + 1, '.');
+            switch (self.lookup(mode, dotted[0 .. end orelse dotted.len]) orelse .missing) {
+                .unique => |found| {
+                    if (package_root != null and package_root.? != found.in_src) return .mixed;
+                    if (end != null) package_root = found.in_src;
+                },
+                else => {},
+            }
+        }
+        return if (package_root) |in_src| .{ .one = in_src } else .any;
     }
 };
 
@@ -361,7 +384,7 @@ pub fn aspectsOf(
         out: *std.ArrayList(Aspect),
         mod: ModulePath,
         fn add(self: @This(), key: []const u8) Allocator.Error!void {
-            if (self.mod.establishes(key[0 .. key.len - 1])) try appendAspect(self.gpa, self.out, key, "", "member", "", false);
+            if (self.mod.occupies(key[0 .. key.len - 1])) try appendAspect(self.gpa, self.out, key, "", "member", "", false);
         }
     };
     try eachMemberKey(gpa, mod.name, Sink{ .gpa = gpa, .out = out, .mod = mod }, Sink.add);
@@ -451,7 +474,7 @@ pub const Modules = struct {
     providers: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
     readers: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
     surfaces: std.AutoHashMapUnmanaged(model.SourceUnitId, ModuleSurface) = .empty,
-    /// The units that may establish each package member, by `memberKey`.
+    /// The units that may occupy each package member, by `memberKey`.
     members: std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)) = .empty,
 
     pub fn init(gpa: Allocator) Modules {
@@ -559,7 +582,7 @@ pub const Modules = struct {
             defer self.gpa.free(key);
             try self.noteReader(unit, key);
             if (surface.loadsSubmodule(key[0 .. key.len - 1], name)) continue;
-            if (!try self.hasMember(graph, key)) continue;
+            if (!try self.hasMember(graph, key, .any_unit)) continue;
             const owned = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(owned);
             try out.append(self.gpa, owned);
@@ -567,15 +590,21 @@ pub const Modules = struct {
         return try out.toOwnedSlice(self.gpa);
     }
 
-    /// Whether a live unit establishes the member of `key`.
-    fn hasMember(self: *const Modules, graph: *Graph, key: []const u8) Allocator.Error!bool {
+    /// Whether a live unit occupies the member of `key`. A stub is enough to contest
+    /// a name there, because its directory is importable. Only a `.py` unit is
+    /// evidence that a runtime import finds something (ADR 026).
+    fn hasMember(self: *const Modules, graph: *Graph, key: []const u8, evidence: union(enum) { any_unit, runtime_in_src: bool }) Allocator.Error!bool {
         const units = self.members.get(key) orelse return false;
         for (units.items) |unit| {
             const record = graph.unit(unit) orelse continue;
             if (!record.isLive() or record.language != .python) continue;
             const actual = (try moduleNameForPath(self.gpa, record.path)) orelse continue;
             defer self.gpa.free(actual.name);
-            if (actual.establishes(key[0 .. key.len - 1])) return true;
+            switch (evidence) {
+                .any_unit => {},
+                .runtime_in_src => |in_src| if (actual.is_stub or actual.in_src != in_src) continue,
+            }
+            if (actual.occupies(key[0 .. key.len - 1])) return true;
         }
         return false;
     }
@@ -607,7 +636,7 @@ pub const Modules = struct {
         missing,
         stub_only,
         ambiguous: u32,
-        unique: struct { unit: model.SourceUnitId, is_package: bool },
+        unique: struct { unit: model.SourceUnitId, is_package: bool, in_src: bool },
     };
 
     /// The one unit that `mode` reads for `mod_name`. Runtime lookups see only
@@ -631,7 +660,7 @@ pub const Modules = struct {
             if (!record.isLive() or record.language != .python) continue;
             const actual = (try moduleNameForPath(allocator, record.path)) orelse continue;
             if (!std.mem.eql(u8, actual.name, mod_name)) continue;
-            const found: Provider = .{ .unique = .{ .unit = u, .is_package = actual.is_package } };
+            const found: Provider = .{ .unique = .{ .unit = u, .is_package = actual.is_package, .in_src = actual.in_src } };
             if (actual.is_stub) {
                 stubs += 1;
                 stub = found;
@@ -766,11 +795,21 @@ pub const Modules = struct {
             return null;
         }
 
-        const unit = switch (try self.lookupUniqueProvider(graph, mode, mod_name, allocator)) {
-            .unique => |u| u.unit,
+        const provider = switch (try self.lookupUniqueProvider(graph, mode, mod_name, allocator)) {
+            .unique => |u| u,
             else => return null,
         };
+        const unit = provider.unit;
         try appendUniqueUnit(allocator, chain_units, unit);
+        // Every ancestor is a package here, and a regular one has its submodules in
+        // its own directory.
+        for (mod_name, 0..) |ch, i| {
+            if (ch != '.') continue;
+            switch (try self.lookupUniqueProvider(graph, mode, mod_name[0..i], allocator)) {
+                .unique => |ancestor| if (ancestor.in_src != provider.in_src) return null,
+                else => {},
+            }
+        }
 
         const surf = self.surfaces.getPtr(unit);
         if (surf) |s| {
@@ -905,6 +944,7 @@ pub const Modules = struct {
         return .{ .unique = .{
             .unit = provider.unit,
             .is_package = provider.is_package,
+            .in_src = provider.in_src,
             .all_dynamic = surface.all_filter == .dynamic,
             .open_names = surface.open_names,
             .unparsed = surface.unparsed,
@@ -929,14 +969,17 @@ pub const Modules = struct {
     ) Allocator.Error!Context {
         if (requested_modules.len == 0) return .{};
         var entries: std.ArrayList(ContextEntry) = .empty;
-        var members: std.ArrayList([]const u8) = .empty;
+        var members: std.ArrayList(Member) = .empty;
         var seed_classes: std.ArrayList(model.EntityId) = .empty;
         var traversed_modules: std.ArrayList([]const u8) = .empty;
 
         for (requested_modules) |mod_name| {
             try appendUniqueMod(allocator, &traversed_modules, mod_name);
             if (std.mem.endsWith(u8, mod_name, "/")) {
-                if (try self.hasMember(graph, mod_name)) try members.append(allocator, try allocator.dupe(u8, mod_name));
+                for ([_]bool{ false, true }) |in_src| {
+                    if (try self.hasMember(graph, mod_name, .{ .runtime_in_src = in_src }))
+                        try members.append(allocator, .{ .key = try allocator.dupe(u8, mod_name), .in_src = in_src });
+                }
                 continue;
             }
             try entries.append(allocator, .{

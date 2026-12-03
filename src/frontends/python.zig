@@ -2330,6 +2330,10 @@ fn checkAncestorPackages(
             },
         }
     }
+    if (module.context.rootOf(mode, dotted_mod_name) == .mixed) return try builder.print(
+        "a package above `{s}` is in another source root (`src/` or not), and a regular package has its submodules in its own directory",
+        .{dotted_mod_name},
+    );
     return null;
 }
 
@@ -2363,10 +2367,16 @@ fn checkImportLoads(
             "{d} indexed Python modules establish `{s}`, so importing it is ambiguous",
             .{ count, dotted },
         ),
-        .missing, .stub_only => if (module.context.hasMember(dotted)) return null,
+        .missing, .stub_only => {
+            const in_src: ?bool = switch (module.context.rootOf(mode, dotted)) {
+                .one => |in_src| in_src,
+                else => null,
+            };
+            if (module.context.hasMember(dotted, in_src)) return null;
+        },
     }
     return try builder.print(
-        "`import {s}` binds its first name only after it loads `{s}`, which is not indexed in scope as a module or a package directory",
+        "`import {s}` binds its first name only after it loads `{s}`, which is not indexed in scope as a runtime module or namespace package",
         .{ dotted, dotted },
     );
 }

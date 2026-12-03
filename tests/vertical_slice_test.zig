@@ -6955,6 +6955,21 @@ test "python names that Unicode normalization may change are never facts" {
         .{ .edit = .{ .write = .{ "reader.py", def ++ "def run(k):\n    K()\n" } }, .target = "reader.py" },
         .{ .edit = .{ .write = .{ "reader.py", def ++ "def run(\u{212a}):\n    K()\n" } }, .target = null },
     });
+    try expectPythonEdits("reader.py", "go", &.{
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def go():\n    K()\n" } }, .target = "reader.py" },
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def \u{212a}():\n    pass\ndef go():\n    K()\n" } }, .target = null },
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def go():\n    K()\n" } }, .target = "reader.py" },
+    });
+    for ([_][]const u8{ "import pkg.K as m\ndef go():\n    m.ping()\n", "import pkg.K\ndef go():\n    pkg.K.ping()\n" }) |reader| {
+        try expectPythonEdits("reader.py", "go", &.{
+            .{ .edit = .{ .write = .{ "pkg/K.py", ping } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/other.py", ping } }, .target = null },
+            .{ .edit = .{ .write = .{ "reader.py", reader } }, .target = "pkg/K.py" },
+            .{ .edit = .{ .write = rebound[2] }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", "from . import K\n" } }, .target = "pkg/K.py" },
+            .{ .edit = .{ .write = rebound[2] }, .target = null },
+        });
+    }
 }
 
 test "python type wrappers mean the stdlib name only where the annotation reads it" {
@@ -7006,6 +7021,40 @@ test "python type wrappers mean the stdlib name only where the annotation reads 
     }
 }
 
+test "python edits that shadow Optional remove the type reference and match a fresh index" {
+    const gpa = testing.allocator;
+    const head = "import typing\nfrom typing import Optional\nclass A: pass\nclass Hook: pass\n";
+    for ([_][3][]const u8{
+        .{ "class C:\n    def run(self) -> Optional[A]: pass\n", "class C:\n    Optional = Hook\n    def run(self) -> Optional[A]: pass\n", "class binding" },
+        .{ "class C:\n    def run(self) -> typing.Optional[A]: pass\n", "class C:\n    typing = Hook\n    def run(self) -> typing.Optional[A]: pass\n", "class binding of typing" },
+        .{ "def run(x: Optional[A]): pass\n", "def run[Optional](x: Optional[A]): pass\n", "type parameter" },
+        .{ "def run(x: typing.Optional[A]): pass\n", "def run[typing](x: typing.Optional[A]): pass\n", "type parameter typing" },
+    }) |edit| {
+        errdefer std.debug.print("python case: {s}\n", .{edit[2]});
+        var tree = try Tree.init(gpa);
+        defer tree.deinit();
+        for ([_]usize{ 0, 1, 0, 1 }) |step| {
+            const source = try std.mem.concat(gpa, u8, &.{ head, edit[step] });
+            defer gpa.free(source);
+            try tree.write("reader.py", source);
+            _ = try tree.rescan();
+            var fresh = try semidx.Index.init(gpa, "tree");
+            defer fresh.deinit();
+            var found = try semidx.source.discovery.scanDir(gpa, testing.io, tree.tmp.dir, "tree", .{});
+            defer found.deinit();
+            _ = try fresh.applyScan(found);
+            for ([_]*semidx.Index{ &tree.index, &fresh }) |index| {
+                var snap = try index.publish();
+                defer snap.deinit();
+                const target = snap.findDefinition("reader.py", "A").?;
+                const run = snap.findDefinition("reader.py", "run").?;
+                try testing.expectEqual(1 - step, snap.countRelationships(.{ .kind = .references, .source = run.id, .target = target.id, .resolution = .fact }));
+                try testing.expectEqual(1 - step, snap.countRelationships(.{ .kind = .references, .source = run.id }));
+            }
+        }
+    }
+}
+
 test "python stdlib decorators come from the stdlib and the scope that reads them" {
     const cached = "from functools import cache\n@cache\ndef a():\n    pass\ndef go():\n    a()\n";
     try expectPythonEdits("reader.py", "go", &.{
@@ -7044,8 +7093,26 @@ test "python import of a dotted module binds its root only when the module is th
     const cases = [_]PythonCase{
         .{ .name = "runtime submodule", .call = "ping", .target = "pkg/__init__.py:ping", .files = &.{ root, .{ "pkg/sub.py", "" }, reader } },
         .{ .name = "namespace package", .call = "ping", .target = "pkg/__init__.py:ping", .files = &.{ root, .{ "pkg/sub/x.py", "" }, reader } },
-        .{ .name = "directory of stubs", .call = "ping", .target = "pkg/__init__.py:ping", .files = &.{ root, .{ "pkg/sub/__init__.pyi", "" }, reader } },
+        // CPython loads the directory as a namespace package. Stubs are no runtime evidence.
+        .{ .name = "stub-only package", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub/__init__.pyi", "" }, reader } },
+        .{ .name = "directory of stubs", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub/x.pyi", "" }, reader } },
+        .{ .name = "from a submodule", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            root, .{ "pkg/sub.py", ping }, .{ "reader.py", "from pkg.sub import ping\ndef go():\n    return ping()\n" },
+        } },
         .{ .name = "stub only", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub.pyi", "" }, reader } },
+        // A regular package has its submodules in its own directory.
+        .{ .name = "submodule in the other source root", .call = "ping", .target = null, .files = &.{ root, .{ "src/pkg/sub.py", "" }, reader } },
+        .{ .name = "namespace package in the other source root", .call = "ping", .target = null, .files = &.{ root, .{ "src/pkg/sub/x.py", "" }, reader } },
+        .{ .name = "from a submodule in the other source root", .call = "ping", .target = null, .files = &.{
+            root, .{ "src/pkg/sub.py", ping }, .{ "reader.py", "from pkg.sub import ping\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "re-export of a submodule in the other source root", .call = "ping", .target = null, .files = &.{
+            root, .{ "src/pkg/sub.py", ping }, .{ "top.py", "from pkg.sub import ping\n" }, .{ "reader.py", "from top import ping\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "package and submodule under src", .call = "ping", .target = "src/pkg/__init__.py:ping", .files = &.{ .{ "src/pkg/__init__.py", ping }, .{ "src/pkg/sub.py", "" }, reader } },
+        .{ .name = "namespace package over both roots", .call = "ping", .target = "src/ns/b.py:ping", .files = &.{
+            .{ "ns/a.py", "" }, .{ "src/ns/b.py", ping }, .{ "reader.py", "import ns.a\nfrom ns.b import ping\ndef go():\n    return ping()\n" },
+        } },
         .{ .name = "nothing indexed", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub2.py", "" }, reader } },
         .{ .name = "unparsable submodule", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub.py", "x = = 1\n" }, reader } },
         .{ .name = "stub-only leaf of a deeper path", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/a/__init__.py", "" }, .{ "pkg/a/b.pyi", "" }, deep } },
@@ -7066,8 +7133,8 @@ test "python import of a dotted module binds its root only when the module is th
         .{ .edit = .{ .remove = "pkg/sub.py" }, .target = null },
         .{ .edit = .{ .write = .{ "pkg/sub/deep/x.py", "x = 2\n" } }, .target = "pkg/__init__.py" },
         .{ .edit = .{ .move = .{ "pkg/sub/deep/x.py", "x.py" } }, .target = null },
-        .{ .edit = .{ .move = .{ "pkg/sub.pyi", "pkg/sub/__init__.pyi" } }, .target = "pkg/__init__.py" },
-        .{ .edit = .{ .move = .{ "pkg/sub/__init__.pyi", "pkg/sub.pyi" } }, .target = null },
+        .{ .edit = .{ .move = .{ "pkg/sub.pyi", "pkg/sub/__init__.pyi" } }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub/__init__.py", "" } }, .target = "pkg/__init__.py" },
     });
 }
 
