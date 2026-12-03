@@ -582,3 +582,48 @@ findings, regressions, and prior defects that drive the next cycle.
   noncyclic cases. The reviewed server exited on SIGABRT after a
   segmentation-fault report both on cold indexing and when introducing the
   cycle with `semidx_sync`. The baseline answered both requests.
+
+## Fix cycle 5, 2026-12-02
+
+In progress, split into two steps with a review stop between them. A new
+executor took over after round 5. The cycle counts once its fixes are reviewed.
+
+### Step 1: paired-stub re-export cycles
+
+Addresses [round 5 finding 1](#round-5-open-findings). Status: fixed, pending
+review.
+
+- **Cause.** `runtimeConfirmsExport` started a new `visited` list each time it
+  followed a companion re-export, so the cycle and depth checks in
+  `resolveExportedSymbol` never saw the modules already on the path.
+- **Fix.** The whole resolution shares one module path.
+  `runtimeConfirmsExport` extends the caller's `visited`, which already ends in
+  the module being confirmed (`src/frontends/python_modules.zig`). A companion
+  that re-exports back into the path leaves the export unconfirmed.
+- **Regression test.** "python paired-stub re-export cycles terminate on cold
+  index and sync, and stay unresolved" in `tests/vertical_slice_test.zig`. It
+  covers two-module and three-module cycles, an entry outside the cycle, and an
+  edit into the cycle and back. Before the fix it aborted with the alternating
+  trace from the finding.
+
+| Check over MCP stdio | `6cb4418` | With the fix |
+| --- | --- | --- |
+| Cold index of the reported cycle | SIGABRT | `ping()` unresolved, exit 0 |
+| Sync that edits a working re-export into the cycle, then back | SIGABRT | unresolved, then the fact returns. Both match a fresh index |
+| Neighbors: three modules, 20 modules, entry outside the cycle, aliased names, a package, a class | SIGABRT | calls unresolved, exit 0 |
+| Plain `.py` cycle, self-import behind a stub, stub re-export into a cycle | unresolved | unchanged |
+| Controls: plain re-export, paired re-export, three-hop package chain, paired chains of 8, 12, and 14 hops | fact | same fact and target |
+
+- **Behavior change.** The path is keyed by module, as before. A companion that
+  returns to a module already on the path for another name is now unconfirmed.
+  In the probe (`outer.py` imports `ping` from `a`, and `a.py` imports
+  `outer.helper` as `ping`), `6cb4418` reported a fact to `a.pyi::ping`, while
+  CPython called `outer.helper`, or raised `ImportError` when `outer.py`
+  imports before it defines. Without the stub, the same shape was already
+  unresolved.
+- **Unchanged.** In the class cycle, a type annotation still has a `REFERENCES`
+  fact to the stub class, which is type evidence. The reason text for its
+  `K.m()` call describes the submodule fallback instead of the cycle.
+- **Verification.** `zig fmt --check build.zig src tests` passed.
+  `zig build test test-mcp preview-gate --summary all` exited 0 with 37/37
+  steps, 430 tests passed and 2 skipped. Zig 0.16.0.

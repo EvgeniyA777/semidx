@@ -535,13 +535,17 @@ pub const Modules = struct {
         return true;
     }
 
+    /// `visited` is the module path of the whole resolution and already ends in
+    /// the module `runtime_unit` implements. Confirmation extends that path
+    /// instead of starting its own, so a companion `.py` that re-exports back
+    /// into it is a cycle and leaves the export unconfirmed.
     fn runtimeConfirmsExport(
         self: *const Modules,
         graph: *Graph,
         runtime_unit: model.SourceUnitId,
-        mod_name: []const u8,
         sym_name: []const u8,
         expected_role: []const u8,
+        visited: *std.ArrayList([]const u8),
         chain_units: *std.ArrayList(model.SourceUnitId),
         traversed_modules: *std.ArrayList([]const u8),
         allocator: Allocator,
@@ -577,13 +581,11 @@ pub const Modules = struct {
             if (countReexportsNamed(rs.reexports, sym_name) != 1) return false;
             for (rs.reexports) |r| {
                 if (!std.mem.eql(u8, r.local_name, sym_name)) continue;
-                var visited: std.ArrayList([]const u8) = .empty;
-                try visited.append(allocator, mod_name);
                 if (try self.resolveExportedSymbol(
                     graph,
                     r.target_module,
                     r.target_name,
-                    &visited,
+                    visited,
                     chain_units,
                     traversed_modules,
                     allocator,
@@ -643,7 +645,7 @@ pub const Modules = struct {
             const exp_val = entity.extension.get(exportable_key) orelse "false";
             if (!std.mem.eql(u8, exp_val, "true")) continue;
             const rt_ok = if (prov.runtime_unit) |ru|
-                try self.runtimeConfirmsExport(graph, ru, mod_name, ename, entity.identity.role, chain_units, traversed_modules, allocator)
+                try self.runtimeConfirmsExport(graph, ru, ename, entity.identity.role, visited, chain_units, traversed_modules, allocator)
             else
                 true;
             return .{
@@ -670,7 +672,7 @@ pub const Modules = struct {
                     allocator,
                 )) |resolved| {
                     const rt_ok = if (prov.runtime_unit) |ru|
-                        resolved.runtime_confirmed and try self.runtimeConfirmsExport(graph, ru, mod_name, r.local_name, resolved.role, chain_units, traversed_modules, allocator)
+                        resolved.runtime_confirmed and try self.runtimeConfirmsExport(graph, ru, r.local_name, resolved.role, visited, chain_units, traversed_modules, allocator)
                     else
                         resolved.runtime_confirmed;
                     return .{
@@ -708,6 +710,8 @@ pub const Modules = struct {
 
                     var exports: std.ArrayList(ExportedSymbol) = .empty;
                     if (!all_dynamic) {
+                        var visited: std.ArrayList([]const u8) = .empty;
+                        try visited.append(allocator, mod_name);
                         var defs: std.ArrayList(model.EntityId) = .empty;
                         try graph.definitionsInUnit(prov.unit, &defs, allocator);
                         for (defs.items) |id| {
@@ -726,7 +730,7 @@ pub const Modules = struct {
                             }
                             var chain_units: std.ArrayList(model.SourceUnitId) = .empty;
                             const rt_ok = if (prov.runtime_unit) |ru|
-                                try self.runtimeConfirmsExport(graph, ru, mod_name, sym_name, entity.identity.role, &chain_units, &traversed_modules, allocator)
+                                try self.runtimeConfirmsExport(graph, ru, sym_name, entity.identity.role, &visited, &chain_units, &traversed_modules, allocator)
                             else
                                 true;
                             try exports.append(allocator, .{
@@ -745,8 +749,6 @@ pub const Modules = struct {
                         // Follow explicit re-exports (e.g. from `__init__.py`), fail-closed
                         // when a name is re-exported more than once.
                         if (surf) |s| {
-                            var visited: std.ArrayList([]const u8) = .empty;
-                            try visited.append(allocator, mod_name);
                             for (s.reexports) |r| {
                                 if (!s.allowsName(r.local_name)) continue;
                                 if (countReexportsNamed(s.reexports, r.local_name) != 1) continue;
@@ -770,7 +772,7 @@ pub const Modules = struct {
                                     allocator,
                                 )) |resolved| {
                                     const rt_ok = if (prov.runtime_unit) |ru|
-                                        resolved.runtime_confirmed and try self.runtimeConfirmsExport(graph, ru, mod_name, r.local_name, resolved.role, &chain_units, &traversed_modules, allocator)
+                                        resolved.runtime_confirmed and try self.runtimeConfirmsExport(graph, ru, r.local_name, resolved.role, &visited, &chain_units, &traversed_modules, allocator)
                                     else
                                         resolved.runtime_confirmed;
                                     try exports.append(allocator, .{

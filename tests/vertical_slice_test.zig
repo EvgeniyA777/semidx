@@ -6305,6 +6305,71 @@ test "python sync matches fresh indexing on intermediate re-export edits and sam
     }
 }
 
+/// The one `ping()` call in `reader.py`'s `go`, which must not be a fact.
+fn expectUnconfirmedPing(tree: *Tree) !void {
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const go = snap.findDefinition("reader.py", "go").?;
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = go.id }));
+    var calls = snap.relationships(.{ .kind = .calls, .source = go.id, .designator = "ping" });
+    const call = calls.next().?;
+    try testing.expect(std.mem.indexOf(u8, call.resolution.unresolved.explanation, "is not confirmed") != null);
+}
+
+fn expectPingFact(tree: *Tree, path: []const u8) !void {
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const go = snap.findDefinition("reader.py", "go").?;
+    const ping = snap.findDefinition(path, "ping").?;
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = go.id }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = go.id,
+        .target = ping.id,
+        .resolution = .fact,
+    }));
+}
+
+test "python paired-stub re-export cycles terminate on cold index and sync, and stay unresolved" {
+    const stub = "def ping() -> int: ...\n";
+    const reader = "from a import ping\n\ndef go():\n    return ping()\n";
+
+    // A two-module cycle, its three-module form, and an entry outside the cycle.
+    const roots = [_][]const [2][]const u8{
+        &.{ .{ "a.pyi", stub }, .{ "b.pyi", stub }, .{ "a.py", "from b import ping\n" }, .{ "b.py", "from a import ping\n" } },
+        &.{ .{ "a.pyi", stub }, .{ "b.pyi", stub }, .{ "c.pyi", stub }, .{ "a.py", "from b import ping\n" }, .{ "b.py", "from c import ping\n" }, .{ "c.py", "from a import ping\n" } },
+        &.{ .{ "a.py", "from b import ping\n" }, .{ "b.pyi", stub }, .{ "c.pyi", stub }, .{ "b.py", "from c import ping\n" }, .{ "c.py", "from b import ping\n" } },
+    };
+    for (roots) |files| {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        for (files) |file| try tree.write(file[0], file[1]);
+        try tree.write("reader.py", reader);
+        _ = try tree.rescan();
+        try expectUnconfirmedPing(&tree);
+    }
+
+    // Editing a working re-export into the cycle and back. Paired stubs on both
+    // sides keep the supported fact while the runtime chain ends in a definition.
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("a.pyi", stub);
+    try tree.write("b.pyi", stub);
+    try tree.write("a.py", "from b import ping\n");
+    try tree.write("b.py", "def ping():\n    return 1\n");
+    try tree.write("reader.py", reader);
+    _ = try tree.rescan();
+    try expectPingFact(&tree, "a.pyi");
+
+    try tree.write("b.py", "from a import ping\n");
+    _ = try tree.rescan();
+    try expectUnconfirmedPing(&tree);
+
+    try tree.write("b.py", "def ping():\n    return 2\n");
+    _ = try tree.rescan();
+    try expectPingFact(&tree, "a.pyi");
+}
+
 test "an elixir tree resolves visible .ex modules, keeps duplicate modules unresolved, and invalidates dependents" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();
