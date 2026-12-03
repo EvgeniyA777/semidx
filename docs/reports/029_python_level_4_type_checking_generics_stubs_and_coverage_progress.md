@@ -217,3 +217,113 @@ recorded round 2 evidence and covers only that change. Acceptance is
 | Fix | Before and after | 2 | The original `else` probe produced a false fact at `7e13e95` and became unresolved at `7a7115c`. See the [first-round retest](#first-round-retest). |
 | Fix | Neighboring counterexample | 0 | The inactive `elif False` probe failed as described in [round 2 finding 5](#open-findings). |
 | Fix | Positive control | 0 | The round 2 log records no positive control for the changed rule. |
+
+## Review round 3, 2026-12-02
+
+Reviewed the round 2 fixes at `effb7eb` against `7a7115c`. **Acceptance is
+`blocked`.** The original probes improved, but the changed rules still
+publish false call facts and introduce one loss of import coverage and one
+allocation-failure leak.
+
+### Round 3 open findings
+
+1. **P1 — A later constructor assignment determines an earlier `super()`
+   receiver.** Define `First(Anchor, Left)` and `Second(Anchor, Right)`, with
+   independent `Left.pick` and `Right.pick` methods. In `probe(x)`, evaluate
+   `result = super(Anchor, x).pick()`, then assign `x = First()` and return
+   `result`. CPython calls `Right.pick` for `probe(Second())`. The graph
+   publishes a fact to `Left.pick`. This call was unresolved on `7a7115c`.
+   An ordinary `x.pick()` before the same assignment also selects
+   `Left.pick` in both revisions. Keep the constructor evidence attached to
+   its assignment and use it only where it determines the receiver at the call
+   site. A body-wide binding count cannot establish that ordering.
+   [Constructor inference](../../src/frontends/python.zig#L2235) ·
+   [Receiver selection](../../src/frontends/python.zig#L2743) ·
+   [Python `super` semantics](https://docs.python.org/3.14/builtins/functions.html#super)
+2. **P1 — Submodule fallback still asserts a fact without establishing the
+   runtime provider.** With `pkg/sub.py` defining `ping`, both revisions index
+   `from pkg import sub; sub.ping()` as a fact to `pkg/sub.py` in three
+   cases. A package `__getattr__` can return an `Other()` instance for
+   `sub`. An empty `pkg/__init__.pyi` can hide a `sub = Other()` binding
+   in `pkg/__init__.py`. An ordinary `pkg.py` can take precedence over the
+   namespace directory `pkg/`. CPython calls `Other.ping` in the first two
+   cases and raises `ImportError` in the third. Require evidence that the
+   runtime provider permits submodule lookup and has no competing attribute.
+   [Fallback](../../src/frontends/python.zig#L2893) ·
+   [Stub selection](../../src/frontends/python_modules.zig#L459) ·
+   [Python imports](https://docs.python.org/3.14/reference/simple_stmts.html#the-import-statement) ·
+   [Module attribute lookup](https://docs.python.org/3.14/reference/datamodel.html#customizing-module-attribute-access)
+3. **P1 — An assignment through an alias of `self` bypasses the instance
+   override check.** In `Cls.__init__`, assign `alias = self` and
+   `alias.pick = other`, where `other` is a top-level function. Both
+   revisions publish `Cls.pick` for `c = Cls(); c.pick()`. CPython calls
+   `other`. Carry the simple receiver alias into the override check or
+   withhold the fact when the initialization path can set that attribute.
+   [Attribute write collection](../../src/frontends/python.zig#L1431) ·
+   [Instance method lookup](../../src/frontends/python.zig#L2607)
+4. **P2 — A package aspect leaks on allocation failure.** In an isolated
+   test, index `pkg/__init__.py` containing `sub = 1`. Fail allocation
+   index 3 in `aspectsOf` while copying `sub` for its bound-name aspect.
+   Cleanup frees 147 of 150 allocated bytes. The copy of `pkg` allocated for
+   the same aspect was never appended to the list. This code is new in
+   `effb7eb`. Retain ownership of each copy until the aspect is appended.
+   [Aspect allocation](../../src/frontends/python_modules.zig#L264) ·
+   [Incremental caller](../../src/root.zig#L588)
+5. **P2 — A package's explicit import of its own submodule suppresses a
+   valid downstream call fact.** Put only `from . import sub` in
+   `pkg/__init__.py` and define `ping` in `pkg/sub.py`. A separate
+   reader uses `from pkg import sub; sub.ping()`. CPython and `7a7115c`
+   select `pkg/sub.py::ping`. At `effb7eb`, the bound-name check treats
+   `sub` as a competing attribute and returns unresolved. Distinguish an
+   explicit binding to the same submodule from a competing binding.
+   [Binding collection](../../src/frontends/python.zig#L326) ·
+   [Fallback guard](../../src/frontends/python.zig#L2906)
+6. **P2 — The advertised class form of two-argument `super` misses an
+   instance method supplied with an explicit instance.** In the hierarchy
+   from finding 1, CPython resolves `super(Anchor, First).pick(First())`
+   to `Left.pick`. Both revisions leave it unresolved. The new path says
+   that the instance is missing and rejects the target based solely on the
+   class used in `super`. Model the unbound method target or document the
+   coverage boundary.
+   [Class receiver](../../src/frontends/python.zig#L2751) ·
+   [Method guard](../../src/frontends/python.zig#L2665)
+
+### Implementation quality
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 0 | Round 3 findings 1–3 reproduce false call facts on `effb7eb`. |
+| Supported coverage | 0 | Round 3 finding 5 loses a fact for a supported submodule import. Direct imports from an empty package still resolve. |
+| Incremental equivalence | 2 | Adding an initializer that binds `sub` and then removing that binding matched fresh indexing. Adding and removing a base class's `__new__` also matched fresh indexing at an exact constructor call site. |
+| Failure handling | 0 | The original double-free probe passes. The separate module-aspect failure probe leaks as described in finding 4. |
+
+### Round 2 fix assessment
+
+Scores apply to the fixes at `effb7eb`. The four score columns correspond
+to the [fix criteria](../agent-policy/testing.md#review-quality-rubric).
+
+| Round 2 finding | Root cause | Before and after | Neighboring counterexample | Positive control | Disposition and evidence |
+| --- | --- | --- | --- | --- | --- |
+| 1. `super` receivers | 1 | 2 | 0 | 2 | Open. The original static method and `@final` probes now stay unresolved. A `First()` assignment before use correctly resolves to `Left.pick`. Round 3 finding 1 shows that assignment after use is still accepted. |
+| 2. Dynamic receiver type | 1 | 2 | 0 | 2 | Open. An annotated parameter and inherited `self` now stay unresolved. The annotation reference remains and an exact `Base()` local resolves. The ordinary call before assignment in round 3 finding 1 still uses the wrong target. |
+| 3. `__getattribute__` interception | 2 | 2 | 2 | 2 | Fixed for the reported interception. A constructor local with an inherited hook remains unresolved. Lookup on the class still resolves its declared method. Round 3 finding 3 covers a separate instance assignment path. |
+| 4. Package attribute vs submodule | 1 | 2 | 0 | 0 | Open. The original direct assignment now blocks the fallback and a plain submodule still resolves. The additional false facts and the lost explicit re-export are in round 3 findings 2 and 5. |
+| 5. Inactive `elif` import | 2 | 2 | 2 | 2 | Fixed. `elif False` and `else` following `elif True` both stay unresolved. A direct `else` on a verified `TYPE_CHECKING` guard still resolves its runtime import. |
+| 6. Double-free during class member analysis | 2 | 2 | 0 | 2 | Fixed for class-list ownership. The same fault-injection probe reported two double frees before the patch and passed afterward. Normal package analysis emitted the expected graph. Round 3 finding 4 fails the neighboring fault-injection check for package metadata added by this patch. |
+| 7. Same-unit generic field reference | 2 | 2 | 2 | 2 | Fixed for field type references. Both local and imported generic fields emit their expected `REFERENCES`. A plain local field annotation remains resolved. Calls through instances held by fields have the documented dynamic-dispatch boundary. |
+
+### Round 3 verification
+
+- `./scripts/check-zig-version.sh` confirmed Zig 0.16.0.
+  `zig build test test-mcp preview-gate --summary all` exited 0 with 37/37
+  steps, 426 tests passed and 2 skipped.
+- `zig build --summary failures` and a build from an isolated archive of
+  `7a7115c` produced the two MCP binaries. CPython 3.14.3 ran the same
+  temporary sources used for the MCP probes. Compared relationship category,
+  source occurrence, target path, and target container. Compared sync and
+  fresh indexes after the package and constructor-provider edits.
+- Ran `zig build test -Dgrammars-dir=<local-grammars>` on isolated archives
+  with the same temporary class attribute allocation probe. The baseline
+  reported two double frees and the reviewed revision passed. A separate copy
+  of `effb7eb` with the package aspect allocation probe failed and reported
+  the three-byte leak. The added probes were local to the isolated archives.
