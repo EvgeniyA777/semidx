@@ -1071,3 +1071,49 @@ The work has completed seven reviews and six fix cycles. Plan acceptance is
 - The standard library count and timings in [cycle 6](#coverage-changes)
   are the recorded single-run Debug measurements. The review reproduced
   the fixture results and full test lane.
+
+## Fix cycle 7, 2026-12-02
+
+In progress.
+
+**Fixed, pending review.** Round 7 finding 5: type and runtime lookups now
+choose providers independently, so a stub can neither provide nor block a
+runtime module. Tests cover a stub hook beside an empty package, a namespace
+package, and a plain stub module, with a runtime hook as the negative control.
+
+**Found and fixed, P1.** Inside `class C`, a bare `__f()` means `_C__f` in
+CPython, and the graph recorded a fact to the module's `__f`. Names written in a
+class body now resolve under their mangled spelling.
+
+### Self-review of method calls
+
+Before patching round 7 findings 1–4, eight neighboring probes were run on
+`7312f96` with CPython 3.14.3. Six more gave a false fact to `C.pick`, all P1 and
+open:
+
+| Probe | Why the rule misses it |
+| --- | --- |
+| A dataclass base has a field `pick`, and the caller passes a function for it | The generated `__init__` writes `self.pick` |
+| `patch(C.mro())` | `mro` comes from the metaclass, not the MRO |
+| `patch(C[int])`, which holds `C` in `__origin__` | A subscripted class counts as confined |
+| A decorator reads `f.__annotations__["v"]` of `def f(v: C)` | An annotation stores the class |
+| A function imports `C` again as `K` and assigns `K.pick` | Only module-level imports are tracked |
+| `patch(type(y).expose)` for a classmethod `expose` | Same cause as finding 2, through an unnamed class |
+
+The seventh false fact was the private global above. The eighth probe, a local
+`functools.py`, matched CPython.
+
+### What the method-call facts are worth
+
+Distinct facts per unit, receiver kind, and method name that the method lookup
+established on `1e2fb2e`:
+
+| Corpus | Files | Current facts | `C.m()` | `x.m()` | Two-argument `super` |
+| --- | --- | --- | --- | --- | --- |
+| CPython 3.14 standard library | 594 | 53,444 | 10 | 15 | 0 |
+| 11 installed packages, including pydantic, langchain_core, and urllib3 | 740 | 42,972 | 6 | 21 | 0 |
+
+These 52 facts are about 0.05% of the facts in both corpora. The second corpus is
+a local selection, and neither is a random sample of Python code.
+`python_confinement.zig` exists only for them, and they account for round 7
+findings 1–4 and the six probes above.
