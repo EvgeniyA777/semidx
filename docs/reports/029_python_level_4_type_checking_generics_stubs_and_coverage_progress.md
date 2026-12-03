@@ -312,6 +312,20 @@ to the [fix criteria](../agent-policy/testing.md#review-quality-rubric).
 | 6. Double-free during class member analysis | 2 | 2 | 0 | 2 | Fixed for class-list ownership. The same fault-injection probe reported two double frees before the patch and passed afterward. Normal package analysis emitted the expected graph. Round 3 finding 4 fails the neighboring fault-injection check for package metadata added by this patch. |
 | 7. Same-unit generic field reference | 2 | 2 | 2 | 2 | Fixed for field type references. Both local and imported generic fields emit their expected `REFERENCES`. A plain local field annotation remains resolved. Calls through instances held by fields have the documented dynamic-dispatch boundary. |
 
+### Round 3 scores
+
+For this summary, weight each applicable rubric criterion equally and round
+`1 + 9 × earned points / possible points` to the nearest integer.
+
+| Assessment | Rubric points | Score |
+| --- | --- | --- |
+| Reviewed implementation | 2 / 8 | 3 / 10 |
+| Round 2 fixes reviewed in this round | 43 / 56 | 8 / 10 |
+
+All seven before-and-after checks earned full points. Four fixes earned zero
+on the neighboring counterexample. Acceptance remains `blocked` by the open
+P1 findings.
+
 ### Round 3 verification
 
 - `./scripts/check-zig-version.sh` confirmed Zig 0.16.0.
