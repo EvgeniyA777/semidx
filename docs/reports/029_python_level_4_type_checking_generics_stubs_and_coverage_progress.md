@@ -20,6 +20,24 @@ package lookup, `TYPE_CHECKING` import collection, generic and type-alias
 handling, decorator references, and coverage classification. It also added
 frontend and coverage tests. Closure remains pending after the review below.
 
+## Review iteration history
+
+Historical summary through round 4. Acceptance is `blocked` after four
+review rounds and three fix cycles. A fix cycle is a set of corrections
+followed by a review. A finding can remain open when its original
+reproduction passes and a neighboring case still violates the same rule.
+
+| Review and revision | Previously reported issue that remained | Regression introduced by the fix | Issue first detected in this review |
+| --- | --- | --- | --- |
+| [Round 1](#implementation-review-2026-12-02), initial implementation `7e13e95` | — | — | The initial review recorded eight P1 findings across re-exports, rename invalidation, attribute overrides, `super`, runtime imports, constructor shadowing, and type unwrapping. |
+| [Round 2](#review-round-2-2026-12-02), fix cycle 1 at `7a7115c` | — | The fix introduced false facts under `@typing.final` and after an inactive `elif`, a double-free in class member analysis, and a loss of same-file generic field resolution. | Declared receiver types and inherited `self` gave false call facts. Custom `__getattribute__` and package attributes competing with submodules also reproduced on the previous revision. [Round 2 findings](#open-findings) |
+| [Round 3](#review-round-3-2026-12-02), fix cycle 2 at `effb7eb` | Package runtime checks still missed `__getattr__`, a conflicting runtime initializer behind a stub, and a plain module blocking a submodule. | Two-argument `super` began trusting a constructor assignment after the call site. The fix also introduced a package-aspect allocation leak and lost the fact for an explicit submodule re-export. | Ordinary calls before a later constructor assignment and instance writes through a `self` alias already produced false facts. The class form of `super` with an explicit instance was unresolved on both revisions. [Round 3 findings](#round-3-open-findings) |
+| [Round 4](#review-round-4-2026-12-02), fix cycle 3 at `04264b5` | Runtime package checks still miss stub-exported classes and blocking ancestor modules. Instance override detection still misses aliases bound by `for` or `match`. | A write to an unrelated object and a read-only `vars(self)` lookup now suppress otherwise exact instance calls. | Instance-form `super` still uses the constructor class after the initializer changes `__class__`. This false fact reproduced on both revisions. [Round 4 findings](#round-4-open-findings) |
+
+The [round 2 retest](#first-round-retest) cleared the false facts in all
+eight original scenarios. Its next fix cycle was driven by the regressions
+and newly detected defects.
+
 ## Implementation review, 2026-12-02
 
 The review reproduced eight open P1 findings on `7e13e95`, including defects in
