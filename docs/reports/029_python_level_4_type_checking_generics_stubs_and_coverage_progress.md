@@ -341,3 +341,110 @@ P1 findings.
   reported two double frees and the reviewed revision passed. A separate copy
   of `effb7eb` with the package aspect allocation probe failed and reported
   the three-byte leak. The added probes were local to the isolated archives.
+
+## Review round 4, 2026-12-02
+
+Reviewed `04264b5` against `effb7eb`. **Acceptance is `blocked`.** The six
+original round 3 reproductions pass. The neighboring probes exposed four
+soundness findings and one coverage regression. Runtime results agreed across
+CPython 3.12.12 and 3.14.3 for these probes.
+
+### Round 4 open findings
+
+1. **P1 — Instance-form `super` uses the constructor class after
+   `__class__` changes.** Define `First(Anchor, Left)` and
+   `Second(Anchor, Right)` with distinct `pick` methods. In
+   `First.__init__`, assign `self.__class__ = Second`. After
+   `x = First()`, CPython calls `Right.pick` for
+   `super(Anchor, x).pick()`. Both revisions publish a fact to
+   `Left.pick`. At `04264b5`, ordinary `x.pick()` on the same object
+   is unresolved because the class mutation is recorded. Require that the
+   exact-class evidence also holds for an instance supplied to `super`.
+   [Class mutation tracking](../../src/frontends/python.zig#L1639) ·
+   [Constructor proof](../../src/frontends/python.zig#L2348) ·
+   [Instance-form resolution](../../src/frontends/python.zig#L3007)
+2. **P1 — A stub-exported class bypasses the runtime package binding check.**
+   In `pkg/__init__.pyi`, declare `class sub` with a static method
+   `ping`. In the companion `pkg/__init__.py`, define `Other.ping`
+   and bind `sub = Other()`. For `from pkg import sub; sub.ping()`,
+   CPython calls `Other.ping`. Both revisions publish a fact to the stub
+   method. The exported-class path returns before the runtime binding guard.
+   Keep stub type evidence and check for competing runtime bindings before
+   publishing a call fact.
+   [Export selection](../../src/frontends/python_modules.zig#L600) ·
+   [Early class resolution](../../src/frontends/python.zig#L3113)
+3. **P1 — Submodule fallback misses a blocking ancestor module.** Index
+   ordinary `pkg.py`, `pkg/nested/__init__.py`, and
+   `pkg/nested/sub.py` with `ping`. With
+   `from pkg.nested import sub; sub.ping()`, both revisions report a fact
+   to `pkg/nested/sub.py::ping`. CPython raises `ImportError` because
+   `pkg.py` prevents `pkg` from serving as a package. Validate each
+   ancestor of the selected package and track provider changes that can
+   affect that result.
+   [Module requests](../../src/frontends/python.zig#L597) ·
+   [Immediate package guard](../../src/frontends/python.zig#L3137)
+4. **P1 — Local aliases bound by `for` or `match` bypass the override
+   check.** In `Cls.__init__`, use
+   `for alias in (self,): alias.pick = other`, or capture the receiver
+   with `match self: case alias: alias.pick = other`. Give `Cls` its
+   own `pick` method. Both revisions report `Cls.pick` for
+   `x = Cls(); x.pick()`. CPython calls the assigned module function
+   `other`. Include these binding forms in alias evidence or withhold
+   the call fact when they can carry the receiver to an attribute write.
+   [Alias collection](../../src/frontends/python.zig#L1538) ·
+   [Override guard](../../src/frontends/python.zig#L2841)
+5. **P2 — Unrelated writes and read-only dictionary access suppress exact
+   instance calls.** Construct an unrelated `Target()` in `Cls.__init__`
+   and call `setattr(other, "seen", True)`. Separately, let an initializer
+   only read `vars(self).get("seen")`. CPython calls each class's declared
+   `pick` on the constructed instance and `effb7eb` recorded both facts.
+   At `04264b5` both calls become unresolved with an instance-mutation
+   reason. Tie the guard to aliases of the receiver and distinguish a
+   read-only access from a write or an escape.
+   [Dynamic mutation classification](../../src/frontends/python.zig#L1589)
+
+### Implementation quality
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 0 | Round 4 findings 1–4 reproduce false call facts. |
+| Supported coverage | 0 | Round 4 finding 5 loses two previously exact instance calls. |
+| Incremental equivalence | 2 | Runtime initializer edits behind a stable stub matched a fresh index at each step, including a competing binding and an explicit re-export. |
+| Failure handling | 2 | The revised package-aspect path passed the committed fault-injection test and a wildcard stub variant. |
+
+### Round 3 fix assessment
+
+| Round 3 finding | Root cause | Before and after | Neighboring counterexample | Positive control | Disposition and evidence |
+| --- | --- | --- | --- | --- | --- |
+| 1. Constructor assignment order | 2 | 2 | 2 | 2 | Fixed for ordering. The original parameter probes and a non-parameter read before assignment are unresolved. Ordinary and `super` calls after a stable assignment still resolve. Round 4 finding 1 concerns whether the constructor class remains exact. |
+| 2. Runtime package provider | 1 | 2 | 0 | 2 | Open. Direct `__getattr__`, the empty stub with a competing runtime companion, and an immediate non-package parent now block fallback. An empty package still resolves its child. Round 4 findings 2 and 3 show the remaining gaps. |
+| 3. Instance alias assignment | 1 | 2 | 0 | 2 | Open. Direct assignment through `alias = self` blocks the affected fact and retains the `keep` method fact. Dynamic writes are also blocked. The alias forms in round 4 finding 4 still bypass the guard. |
+| 4. Package aspect allocation leak | 2 | 2 | 2 | 2 | Fixed. The committed fault-injection test leaks on the baseline and passes on the reviewed revision. The wildcard stub variant also passes, and the package edit sequence still updates readers. |
+| 5. Explicit submodule re-export | 2 | 2 | 2 | 2 | Fixed. The original `from . import sub` case again resolves. Reassignment and a competing runtime companion still block fallback. Direct lookup in an empty package remains resolved. |
+| 6. Class-form `super` | 2 | 2 | 2 | 2 | Fixed. The explicit-instance call now resolves to `Left.pick`. The zero-argument control remains unresolved and ordinary exact instance-form calls still resolve. |
+
+### Round 4 scores
+
+Using the same weighting and rounding as [round 3](#round-3-scores).
+
+| Assessment | Rubric points | Score |
+| --- | --- | --- |
+| Reviewed implementation | 4 / 8 | 6 / 10 |
+| Round 3 fixes reviewed in this round | 42 / 48 | 9 / 10 |
+
+Acceptance remains `blocked` by the open P1 findings.
+
+### Round 4 verification
+
+- `./scripts/check-zig-version.sh` confirmed Zig 0.16.0.
+  `zig fmt --check build.zig src tests` and
+  `zig build test test-mcp preview-gate --summary all` exited 0 with
+  37/37 build steps, 428 tests passed and 2 skipped.
+- Built local MCP binaries for both revisions. Replayed the temporary
+  fixtures against each binary and ran the same Python probes on CPython
+  3.12.12 and 3.14.3. Compared source occurrence, resolution, target path,
+  and target container. The two interpreter runs agreed on these probes.
+- Ran `zig build test -Dgrammars-dir=<local-grammars> --summary all` in
+  isolated archives. The new `aspectsOf` regression failed with a leak
+  when copied to `effb7eb`, and passed in the regular `04264b5` suite.
+  The reviewed revision also passed a temporary wildcard stub variation.
