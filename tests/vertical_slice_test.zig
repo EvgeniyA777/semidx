@@ -6552,6 +6552,78 @@ test "python method calls stay unresolved in every known counterexample and cont
     }
 }
 
+test "python method dispatch forms keep a call, a name, and a reason across edits" {
+    const reader =
+        \\import c
+        \\from c import C, helper
+        \\value = C()
+        \\class D(C):
+        \\    def by_self(self):
+        \\        self.pick()
+        \\    @classmethod
+        \\    def by_cls(cls):
+        \\        cls.pick()
+        \\    def by_super(self):
+        \\        super().pick()
+        \\def by_class():
+        \\    C.pick()
+        \\def by_module():
+        \\    c.C.pick()
+        \\def by_instance():
+        \\    x = C()
+        \\    x.pick()
+        \\def by_value():
+        \\    value.pick()
+        \\def by_two_argument_super():
+        \\    x = D()
+        \\    super(D, x).pick()
+        \\def functions():
+        \\    helper()
+        \\    c.helper()
+        \\
+    ;
+    const forms = [_][]const u8{ "by_self", "by_cls", "by_super", "by_class", "by_module", "by_instance", "by_value", "by_two_argument_super" };
+    const tail = "def helper():\n    return 1\n";
+    // The method exists, disappears, and returns. Each state matches a fresh index.
+    const states = [_][]const u8{
+        "class C:\n    def pick(self):\n        return 1\n" ++ tail,
+        "class C:\n    def other(self):\n        return 1\n" ++ tail,
+        "class C:\n    def pick(self):\n        return 2\n" ++ tail,
+    };
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("reader.py", reader);
+    for (states) |provider| {
+        try tree.write("c.py", provider);
+        _ = try tree.rescan();
+        var fresh = try Tree.init(testing.allocator);
+        defer fresh.deinit();
+        try fresh.write("reader.py", reader);
+        try fresh.write("c.py", provider);
+        _ = try fresh.rescan();
+
+        for ([_]*Tree{ &tree, &fresh }) |indexed| {
+            var snap = try indexed.index.publish();
+            defer snap.deinit();
+            for (forms) |form| {
+                const source = snap.findDefinition("reader.py", form).?;
+                var calls = snap.relationships(.{ .kind = .calls, .source = source.id, .designator = "pick" });
+                const call = calls.next().?;
+                try testing.expect(calls.next() == null);
+                try testing.expect(std.mem.startsWith(u8, call.resolution.unresolved.explanation, "dynamic dispatch"));
+            }
+            const functions = snap.findDefinition("reader.py", "functions").?;
+            const helper = snap.findDefinition("c.py", "helper").?;
+            try testing.expectEqual(@as(usize, 2), snap.countRelationships(.{ .kind = .calls, .source = functions.id, .target = helper.id, .resolution = .fact }));
+            var facts = snap.relationships(.{ .kind = .calls, .resolution = .fact });
+            while (facts.next()) |call| {
+                const entity = snap.entityById(call.claim.relationship.target.entity).?;
+                try testing.expect(!std.mem.eql(u8, entity.identity.role, "method"));
+            }
+        }
+    }
+}
+
 test "python method calls across units stay unresolved" {
     const class = "class C:\n    def pick(self):\n        return 1\n    @staticmethod\n    def make():\n        return 1\n    def __hid(self):\n        return 1\n";
     const cases = [_]PythonCase{

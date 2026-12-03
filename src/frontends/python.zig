@@ -2437,6 +2437,10 @@ fn decideAttribute(
                     return try resolveExternalSymbol(builder, module, target, attr_name, require_class, allow_type_only);
                 }
             }
+            if (std.mem.eql(u8, obj.kind(), "attribute")) {
+                const as_cls = try decideAttribute(builder, module, locals, obj, true, allow_type_only);
+                if (as_cls == .external) return .{ .unresolved = dynamic_dispatch };
+            }
             return .{ .unresolved = "chained attribute access does not match an imported module path" };
         },
         .imported_from_package => |imp| {
@@ -2500,7 +2504,7 @@ fn decideAttribute(
             return .{ .unresolved = "chained attribute access on an imported member is not resolved" };
         },
         .invalid_relative_import => return .{ .unresolved = "relative import escapes above the import root" },
-        else => return .{ .unresolved = "the callee is an attribute access; receiver is not an imported module or covered class" },
+        else => return .{ .unresolved = dynamic_dispatch },
     }
 }
 
