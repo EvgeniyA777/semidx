@@ -323,3 +323,25 @@ Baseline summary across the 19 `ktlint` queries:
   [ADR 023](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md),
   then acceptance of ADR 023 (updating both frontmatter and `docs/adr/README.md`)
   before starting Stage 1.
+
+### Independent review of the `ktlint` baseline, 2026-12-03
+
+- **P2, open: the real-project baseline does not exercise admission of the new
+  facts.** All 19 labeled queries are outside ADR 023's build-input contract.
+  The new option takes the caller's assertion that the configured source root
+  describes a closed compilation. It does not read Gradle or discover `poko`
+  and classpath inputs. Keep `ktlint` under default options as a compatibility
+  and parser baseline. Do not interpret zero new facts there as a test that the
+  resolver rejects unsupported Gradle compilations with the option enabled.
+  Before enabling new fact rules, select a positive real Kotlin/JVM sample
+  inside the contract or explicitly approve fixture-only evidence for positive
+  admission at Stage 5. This evidence gap does not block work on scope and
+  declaration inventory after ADR 023 is accepted.
+- Independently checked the clean `ktlint` checkout at
+  `a6d2533acb1836e1010af3f7842731f32133ec72` and re-ran MCP under default
+  options. The source-state ID, 417 units (395 current and 22 pending), 2,094
+  definitions, 5,023 facts, and 10,099 unresolved assertions matched. Checked
+  the 19 labeled source occurrences with `semidx_find_definitions` and
+  `semidx_context`: zero facts, five unresolved calls, and 14 absent claims.
+  The `poko` application in the common Kotlin build plugin is present in the
+  pinned source. This review covers the new `ktlint` evidence in `12528e6`.
