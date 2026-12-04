@@ -525,3 +525,130 @@ started. This is fix cycle 1; it awaits an independent review.
   the Stage 0 real-project evidence gap still needs either an eligible JVM
   sample or an explicit decision to use the closed-root fixtures for positive
   admission evidence.
+
+### Real-project evidence for rule 1, 2026-12-04
+
+- **Operator decision, 2026-12-04:** select a real Kotlin/JVM module inside
+  the ADR 023 build-input contract before new facts are enabled, rather than
+  accept fixture-only positive admission evidence.
+- **Selected corpus:** `stan-roelofs/Kotlin-Gameboy-Emulator` at commit
+  `902ff72ce1dd47e1f669514b431a49c2ef5d2434` (GPL-3.0), closed root
+  `gameboy-lib/src/main/kotlin`: 183 `.kt` files, 0 `.java` files, in packages
+  under `nl.stanroelofs.gameboy`. No third-party file was added to this
+  workspace.
+- **Build-input audit.** The root `build.gradle` applies
+  `org.jetbrains.kotlin.jvm` 1.4.31 to every subproject and declares
+  `kotlin-stdlib` and `kotlin-reflect`. `gameboy-lib/build.gradle` adds
+  `java-library`, `dokka`, `maven-publish` and `signing`, none of which is a
+  compiler plugin, and a test-only `junit` dependency. The main source set
+  imports nothing from outside the project except `kotlin.random.Random`, so
+  `kotlin-reflect` is declared but unused.
+- **Compilation assumption, stated as a narrowing.** The evidence compilation
+  is not the Gradle build. It is the pinned compiler over the 183 main files
+  with the stdlib and the JDK only:
+  `kotlinc-jvm -no-reflect -d <out> @<list of gameboy-lib/src/main/**/*.kt>`.
+  With `kotlinc-jvm 2.4.21` it exited 0 with no warnings and wrote 220 classes.
+  Results apply to that compilation. The Gradle build also puts the unused
+  `kotlin-reflect` on the classpath.
+- **Reproduction.** `git clone --filter=blob:none --no-checkout
+  https://github.com/stan-roelofs/Kotlin-Gameboy-Emulator.git`, then
+  `git sparse-checkout set gameboy-lib/src/main gameboy-lib/build.gradle
+  build.gradle settings.gradle` and `git checkout 902ff72`. Compile as above,
+  then run `javap -s -p` on the classes named in the oracle column below.
+  `semidx-mcp --root <clone> [--kotlin-closed-root gameboy-lib/src/main/kotlin]`
+  serves the MCP baseline.
+- **Parser closure and Stage 1 verdict.** The pinned `tree-sitter-kotlin`
+  v1.1.0 left all 183 units `current`, with no `analysis_failed` unit and no
+  scan diagnostic. A temporary, uncommitted vertical-slice probe against
+  `5dc47f0`/`67fd058` reported `closed` for the root and closed packages
+  `cpu`, `cpu.instructions`, `memory`, `memory.cartridge` and
+  `memory.io.graphics`. No unit inventory opened its package.
+- **Live MCP baseline.** With the option omitted and enabled the results are
+  identical: `source_state_id = aa8391b9284f573f8983e332fbee776657c71edd779fba364018c9af4fd98bef`,
+  183/183 units `current`, `unsupported_construct = 360`,
+  `confirmed_absence = 3`, 698 definitions and 3,015 assertions (1,766 `fact`,
+  1,249 `unresolved`, 0 `approximate`). `semidx_find_definitions` found every
+  labeled caller below as a covered `method`. `semidx_references` reported 0
+  incoming relationships for `Instruction`, `SpritePosition`,
+  `VSyncListener`, `Color`, `Pixel`, `Register` and `Buffer`, so every rule 1
+  query below is `absent` at baseline.
+
+#### Labeled rule 1 queries on `gameboy-lib`
+
+Paths are relative to `gameboy-lib/src/main/kotlin/nl/stanroelofs/gameboy/`.
+Oracle descriptors come from `javap -s -p` on the `kotlinc-jvm 2.4.21`
+output.
+
+| ID | Source (`path:line`, callable, written type) | Lookup | Expected ADR 023 outcome | Oracle |
+| --- | --- | --- | --- | --- |
+| G01 | `cpu/InstructionsPool.kt:6`, `InstructionsPool.getInstruction`, return `Instruction` | explicit import, other package | `fact` -> `cpu/instructions/Instruction.kt:9` (`abstract class`) | `(I)Lnl/stanroelofs/gameboy/cpu/instructions/Instruction;` |
+| G02 | `cpu/InstructionsPoolImpl.kt:836`, `InstructionsPoolImpl.getInstruction`, return `Instruction` | explicit import beside eight wildcard imports of other packages | `fact` -> `Instruction.kt:9` | same descriptor |
+| G03 | `memory/io/graphics/Fetcher.kt:167`, `Fetcher.startFetchingSprite`, `SpritePosition` | same package | `fact` -> `memory/io/graphics/SpritePosition.kt:3` (final class) | `(Lnl/stanroelofs/gameboy/memory/io/graphics/SpritePosition;I)V` |
+| G04 | `memory/io/graphics/Lcd.kt:39`, `Lcd.addListener`, `VSyncListener` | same package | `fact` -> `memory/io/graphics/VSyncListener.kt:4` (interface) | `(Lnl/stanroelofs/gameboy/memory/io/graphics/VSyncListener;)V` |
+| G05 | `memory/io/graphics/Palette.kt:24`, `Palette.getColor`, return `Color` | same package | `fact` -> `memory/io/graphics/Color.kt:3` | `(I)Lnl/stanroelofs/gameboy/memory/io/graphics/Color;` |
+| G06 | `memory/io/graphics/Palette.kt:32`, abstract `Palette.applyPalette`, return `Color` | same package | `fact` -> `Color.kt:3` | same descriptor |
+| G07 | `memory/io/graphics/Palette.kt:45`, `PaletteDMG.applyPalette`, return `Color` | same package | `fact` -> `Color.kt:3` | same descriptor |
+| G08 | `memory/io/graphics/Palette.kt:60`, `PaletteCGB.applyPalette`, return `Color` | same package | `fact` -> `Color.kt:3` | same descriptor |
+| G09 | `memory/io/graphics/PixelRenderer.kt:4`, `PixelRenderer.renderPixel`, `bgPixel: Pixel` | same package | `fact` -> `memory/io/graphics/Pixel.kt:3` (`abstract class`) | `(Lnl/stanroelofs/gameboy/memory/io/graphics/Pixel;Lnl/stanroelofs/gameboy/memory/io/graphics/Pixel;)V` |
+| G10 | `memory/io/graphics/PixelRenderer.kt:16`, `PixelRendererCGB.renderPixel`, `bgPixel: Pixel` | same package | `fact` -> `Pixel.kt:3` | same descriptor |
+| G11 | `memory/io/graphics/PixelRenderer.kt:35`, `PixelRendererDMG.renderPixel`, `bgPixel: Pixel` | same package | `fact` -> `Pixel.kt:3` | same descriptor |
+| G12 | `memory/Register.kt:11`, `Register.inc`, return `Register` | same file | `fact` -> `memory/Register.kt:5` (`open class`) | `()Lnl/stanroelofs/gameboy/memory/Register;` |
+| G13 | `memory/io/graphics/PixelRenderer.kt:4`, `:16`, `:35`, `oamPixel: Pixel?` | nullable written type | `unresolved` under the conservative reading; **open question below** | second parameter `Lnl/stanroelofs/gameboy/memory/io/graphics/Pixel;` |
+| G14 | `cpu/InstructionsPool.kt:6`, `getInstruction`, `opcode: Int` | stdlib | `unresolved` (classpath type outside the closed root) | `(I)...` |
+| G15 | `memory/io/graphics/Ppu.kt:142`, `Ppu.getMode`, return `ModeEnum` | nested `enum class` in `Ppu` | `unresolved` (nested classifier; enum uncovered) | `()Lnl/stanroelofs/gameboy/memory/io/graphics/Ppu$ModeEnum;` |
+| G16 | `memory/cartridge/MBC.kt:15`, `MBC.loadRom`, `Buffer<Byte>` | explicit import, type arguments | `unresolved` (not a simple written type) | `(Lnl/stanroelofs/gameboy/utils/Buffer;)V` |
+| G17 | `memory/io/graphics/mode/PixelTransfer.kt:22`, `PixelTransfer.start`, `Array<SpritePosition?>` | project type only as a type argument | no `fact` (type arguments are outside rule 1) | `([Lnl/stanroelofs/gameboy/memory/io/graphics/SpritePosition;)V` |
+
+- **Totals:** 12 eligible positive occurrences: 11 cross-file and 1
+  same-file. Two are cross-package through an explicit import and ten are
+  same-package. Their providers are an abstract class, an open class, final
+  classes and an interface. There are 3 nullable occurrences awaiting a
+  decision and 4 nearby negatives. The baseline is `absent` for all of them.
+- **Rules 2 and 3 in this module: no callers.** Both rules apply only inside
+  an ordinary covered top-level function, and `gameboy-lib` declares none. Its
+  only top-level functions are extension functions in `utils/`. Real-project
+  evidence for Stages 3 and 4 is still open. A rough text count found 10
+  possible rule 2 occurrences in `y9san9/kotlin-simple-json`
+  (`bc25b4548c9da0d655fe8ac1001321aa85bf1ad2`, default package, 35 units
+  `current`, compiles with the stdlib only). That count is unverified.
+- **Open question for Stage 2: nullable signature types.** ADR 023 rule 1
+  admits "a simple written type name" and does not mention nullability, while
+  rule 3 explicitly requires a non-null type. A nullable type such as `Pixel?`
+  names the same classifier, and the compiler emits `Pixel` in the
+  descriptor. Until the operator decides, G13 is counted outside acceptance
+  and the conservative reading (unresolved) applies.
+
+#### Candidate screening
+
+The screening used a GitHub repository search by topic (`lox`, `interpreter`,
+`compiler`, `emulator`, `raytracer` and others) and by keyword
+(`interpreter`, `advent of code`, `parser combinator`, `solver`, `chess`,
+`json parser` and others), restricted to Kotlin. Topic search contributed 173
+repositories, screened from 10 stars up, and keyword search 252 more with at
+least 5 stars. Of these, 297 were 60 MB or smaller and readable, and
+25 had only Kotlin sources and build files with no multiplatform, Android,
+`kapt`, KSP, serialization, Compose, `allopen`, `noarg`, Spring, JPA or ANTLR
+plugin and no main dependency other than the Kotlin stdlib or reflect.
+Maven `pom.xml` dependencies were checked by hand. Candidates rejected after
+inspection:
+
+- `sekwiatkowski/komputation`, `iamgio/pikt`: external main dependencies in
+  `pom.xml` (`jblas`, `jcuda`, `commons-io`; `zip4j`, `snakeyaml`,
+  `log4j-core`).
+- `searles/parsing` (`6e25f29`): imports `kotlin.reflect.jvm.jvmErasure`,
+  which needs `kotlin-reflect`; the repository has no license.
+- `pin3da/CraftingInterpreters` (`85dc527`): does not compile with
+  `kotlinc-jvm 2.4.21` (`Parser.kt:239`, non-exhaustive `when`).
+- `zogar1993/jsonkraken` (`94d600d`): 2 of 50 units `pending` under the
+  pinned grammar, so the root cannot close.
+- `tginsberg/advent-2023-kotlin`, `tginsberg/advent-2024-kotlin`: closed and
+  compiling, but every rule 1 candidate (5 and 6) targets one class,
+  `Point2D`.
+- `sargunv/cakeparse`, `d-plaindoux/parsec.kotlin`: closed and compiling,
+  with one rule 1 candidate each.
+- `y9san9/kotlin-simple-json`: closed and compiling. Its 5 rule 1 candidates
+  all target one interface, `Consumer`.
+- `aurelilia/klox`, `ixionlang/ixion`, `ReevaJS/reeva`, `CASC-Lang/Yakou`,
+  `moirai-lang/moirai-kt`, `mrjameshamilton/klox`, `korlibs/ktcc`,
+  `Rhovas/Interpreter`: compiler plugins, multiplatform targets, ANTLR
+  generation or external dependencies.
