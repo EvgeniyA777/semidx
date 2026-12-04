@@ -7464,6 +7464,60 @@ test "Kotlin computed callees publish unresolved calls with source evidence" {
     try testing.expect(calls.next() == null);
 }
 
+test "Kotlin trailing-lambda edits withdraw the member fact and match a fresh index" {
+    const path = "Main.kt";
+    const plain = "class T {\n fun m() = 1\n fun run() = this.m()\n}\n";
+    const trailing = "class T {\n fun m() = 1\n fun run() = this.m() { other() }\n}\n";
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write(path, plain);
+    _ = try tree.rescan();
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const run = before.findDefinition(path, "run").?;
+    const method = before.findDefinition(path, "m").?;
+    const fact_filter: semidx.core.Snapshot.RelationshipFilter = .{
+        .kind = .calls,
+        .source = run.id,
+        .target = method.id,
+        .resolution = .fact,
+    };
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(fact_filter));
+
+    try tree.write(path, trailing);
+    _ = try tree.rescan();
+    var edited = try tree.index.publish();
+    defer edited.deinit();
+    try testing.expectEqual(run.id, edited.findDefinition(path, "run").?.id);
+    try testing.expectEqual(@as(usize, 0), edited.countRelationships(fact_filter));
+
+    var fresh = try Tree.init(testing.allocator);
+    defer fresh.deinit();
+    try fresh.write(path, trailing);
+    _ = try fresh.rescan();
+    var rebuilt = try fresh.index.publish();
+    defer rebuilt.deinit();
+    const rebuilt_run = rebuilt.findDefinition(path, "run").?;
+    var incremental_calls = edited.relationships(.{ .source = run.id, .kind = .calls });
+    var fresh_calls = rebuilt.relationships(.{ .source = rebuilt_run.id, .kind = .calls });
+    for ([_][]const u8{ "m", "other" }) |name| {
+        const incremental = incremental_calls.next().?;
+        const rebuilt_call = fresh_calls.next().?;
+        try expectDesignator(incremental, .{ .name = name }, name);
+        try expectDesignator(rebuilt_call, .{ .name = name }, name);
+        try testing.expectEqualDeep(rebuilt_call.evidence.?.range, incremental.evidence.?.range);
+        try testing.expectEqualStrings(rebuilt_call.resolution.unresolved.explanation, incremental.resolution.unresolved.explanation);
+    }
+    try testing.expect(incremental_calls.next() == null);
+    try testing.expect(fresh_calls.next() == null);
+
+    try tree.write(path, plain);
+    _ = try tree.rescan();
+    var restored = try tree.index.publish();
+    defer restored.deinit();
+    try testing.expectEqual(@as(usize, 1), restored.countRelationships(fact_filter));
+}
+
 test "elixir Mix visibility keeps main/test, .exs, and umbrella boundaries honest" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();

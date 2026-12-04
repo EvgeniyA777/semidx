@@ -603,7 +603,7 @@ fn recordCalls(
     const body = child(from.node, "function_body") orelse return;
     var locals = if (member_context) try collectLocalBindings(builder.gpa, from.node, source) else NameSet.empty;
     defer locals.deinit(builder.gpa);
-    const Frame = struct { node: ts.Node, nested_callable: bool };
+    const Frame = struct { node: ts.Node, nested_callable: bool, call_fragment: bool = false };
     var stack: std.ArrayList(Frame) = .empty;
     defer stack.deinit(builder.gpa);
     try stack.append(builder.gpa, .{ .node = body, .nested_callable = false });
@@ -615,8 +615,19 @@ fn recordCalls(
         }
         const nested_callable = frame.nested_callable or kind(node, "lambda_literal") or
             kind(node, "anonymous_function") or kind(node, "function_declaration");
-        if (kind(node, "call_expression")) {
-            const callee = Callee.of(node, source);
+        var call_fragment: ?ts.Node = null;
+        if (kind(node, "call_expression") and !frame.call_fragment) {
+            // The grammar can wrap `m(args)` in a second call for its trailing
+            // lambda. A parenthesized or type-applied callee stays a distinct call.
+            if (child(node, "annotated_lambda") != null and
+                child(node, "value_arguments") == null and child(node, "type_arguments") == null)
+            {
+                if (firstNamed(node)) |callee| {
+                    if (kind(callee, "call_expression") and child(callee, "value_arguments") != null and
+                        child(callee, "annotated_lambda") == null) call_fragment = callee;
+                }
+            }
+            const callee = Callee.of(call_fragment orelse node, source);
             const decision = resolveCall(node, callee, member_context, nested_callable, scope, unit, locals);
             var relationship: contract.DraftRelationship = .{
                 .kind = .calls,
@@ -640,7 +651,12 @@ fn recordCalls(
         var i = node.namedChildCount();
         while (i > 0) {
             i -= 1;
-            try stack.append(builder.gpa, .{ .node = node.namedChild(i).?, .nested_callable = nested_callable });
+            const item = node.namedChild(i).?;
+            try stack.append(builder.gpa, .{
+                .node = item,
+                .nested_callable = nested_callable,
+                .call_fragment = if (call_fragment) |fragment| item.startByte() == fragment.startByte() else false,
+            });
         }
     }
 }
@@ -817,6 +833,21 @@ test "Kotlin call evidence preserves reasons and designators for ineligible form
         if (found != case.count) std.debug.print("Kotlin case {s}: expected {d} claims for {s}, found {d}\n", .{ case.run, case.count, case.reason, found });
         try testing.expectEqual(case.count, found);
         try testing.expectEqual(case.facts, facts);
+    }
+}
+
+test "Kotlin keeps a trailing lambda and its arguments in a single call occurrence" {
+    for ([_][]const u8{ "m() {}", "this.m() {}", "m(1) {}" }) |expression| {
+        const source = try std.fmt.allocPrint(testing.allocator, "class T {{\n fun m() = 1\n fun run() = {s}\n}}\n", .{expression});
+        defer testing.allocator.free(source);
+        var batch = try testBatch(source);
+        defer batch.deinit();
+        const calls = batch.relationships.items[3..];
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqual(model.RelationshipKind.calls, calls[0].kind);
+        try testing.expectEqual(.unresolved, std.meta.activeTag(calls[0].resolution));
+        try testing.expectEqualStrings("m", calls[0].target.designator.name);
+        try testing.expect(std.mem.indexOf(u8, calls[0].resolution.unresolved.explanation, "trailing lambda") != null);
     }
 }
 

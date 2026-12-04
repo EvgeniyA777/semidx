@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "completed"
 status: "completed"
 agent_action: "historical_reference_only"
-updated: "2026-12-02"
+updated: "2026-12-03"
 ---
 
 # 020: Minimal Kotlin Frontend Progress
@@ -379,3 +379,50 @@ separately.
 
 Next: fix the trailing-lambda parse shape in `src/frontends/kotlin.zig`, then
 revise ADR 017 for the smart cast.
+
+## Post-closure call correction, 2026-12-03
+
+The trailing-lambda P1 and duplicate-occurrence P2 persisted from the preceding
+review. A regression check on the pre-fix frontend expected one call for
+`m() {}` and found two. The frontend now treats the grammar's split call as one
+occurrence, takes the designator from the inner callee, and records the outer
+range. Traversal still visits calls inside the value arguments and lambda body.
+`m() {}`, `this.m() {}`, and `m(1) {}` each produce one unresolved `m` call.
+Ordinary `m()` and `this.m()` in the covered type still select its member.
+
+With kotlinc-jvm 2.4.21, the two-file probe with same-package `Any.m`
+extensions printed `Sub|Sub;final|final|ext|ext|ext1`. The first pair uses a
+smart-cast receiver in an open class. The second pair is the positive control
+in a final class. The last three calls pass a trailing lambda and select the
+extension. The index edit test adds and removes a trailing lambda, compares
+resolution, ranges, and reasons with a fresh index, and checks that the nested
+lambda-body call remains independently recorded.
+
+Verification on Zig 0.16.0: `zig fmt --check build.zig src tests` and
+`zig build test test-mcp preview-gate --summary all` passed, with 37/37 steps,
+453 tests passed, and two skipped. Dogfood recovery passed in both failure
+modes. The trailing-lambda correction is accepted in this scope. Implementation
+scores 8/8 (semantic correctness 2, supported coverage 2, incremental
+equivalence 2, failure handling 2). Fix scores 8/8 (root cause 2, before and
+after 2, neighboring counterexample 2, positive control 2). Both convert to
+10/10. The remaining findings govern Kotlin frontend acceptance separately.
+
+**P1, confirmed, open — finality alone does not prove the static target.**
+This is a neighboring variant of the existing receiver-refinement P1, so the
+finding remains open. With `interface I { fun m(): String }` and a final class
+`C` or `object O` that declares `private fun m(): Any = 1`, compile a method
+whose body executes `this as I` and then returns `m()` or `this.m()`. Write every
+type body on multiple lines for the pinned grammar. Kotlinc-jvm 2.4.21 warns
+that the cast cannot succeed, but `javap -c` shows `invokeinterface I.m` in both
+methods. Live `semidx_context` on each method instead reports a current `fact`
+targeting `C.m` or `O.m`, respectively. ADR 017 describes the static target, so
+runtime reachability does not settle this check. Keep open-class smart casts,
+external-contract refinements, and the final-class and object variants in the
+same compiler-backed acceptance matrix. Confirm ordinary same-file member
+calls as positive controls and measure any coverage loss before widening the
+unresolved boundary.
+
+The one-line-body parser failure and the annotation diagnostic remain open.
+`check-kotlin-release.sh --latest` reported pinned and local 2.4.21 and upstream
+2.5.0. The probe uses the current pin. Recheck the compiler and grammar as a
+separate baseline before enabling new rules.

@@ -4,7 +4,7 @@ doc_type: "plan"
 lifecycle: "active"
 status: "planned"
 agent_action: "reference_for_context"
-updated: "2026-12-02"
+updated: "2026-12-03"
 ---
 
 # 026: Kotlin Cross-File Symbols Within Explicit JVM Roots
@@ -18,6 +18,10 @@ simple top-level calls, and calls on explicitly typed parameters. A different
 compilation can reuse the same package and symbol names.
 
 Implementation starts after ADR 023 is accepted and its register row agrees.
+The [Plan 020 call-soundness review](../reports/020_minimal_kotlin_frontend_progress.md#post-closure-implementation-review-2026-12-02)
+must also close both P1 findings before Stage 0. The receiver check must cover
+compiler-selected targets after casts and contract-based refinement, including
+the final-class and object examples in the follow-up review.
 If the compiler probes contradict a rule, revise the ADR and plan before
 enabling that rule. Missing compiler evidence stops admission of the affected
 rule. Resume when the relevant probe is reproducible with the repository's
@@ -81,6 +85,11 @@ and frontend-specific work can proceed independently.
 - Record the existing MCP baseline on this fixture and retain the Plan 020
   kotlinx.coroutines baseline separately. Verify parsing of the required
   signature, import alias, and receiver shapes with the pinned grammar.
+- Select a pinned JVM corpus and record its compilation assumptions before
+  enabling new rules. Label a small set of signature-type, top-level-call and
+  typed-receiver navigation queries by target declaration or expected fallback.
+  Include common names shared by separate packages or compilations. Identify
+  which queries satisfy the closed-root assumptions.
 - Exit when the expected compiler-selected targets and all unsupported
   patterns have explicit observations. Narrow any disputed case and update
   the ADR before continuing.
@@ -133,8 +142,9 @@ and frontend-specific work can proceed independently.
   the full fixture with the option both omitted and enabled. Record counts
   of current and pending units, definitions, facts and unresolved reasons
   by rule. Compare the unchanged Plan 020 corpus under default options.
-  Record any external JVM corpus only with its commit and supported
-  compilation assumptions.
+  Re-run the labeled JVM corpus queries. Report incorrect targets, found
+  targets, unresolved occurrences and parser failures by rule. Separate the
+  acceptance results for eligible queries from the remaining coverage gaps.
 - Update the Kotlin capability-matrix section, implemented-slice row in
   `SPEC.md`, `MEMORY.md`, preview launch and source-state documentation,
   and remaining scope in Follow-up 024 and its index entry. Link ADR 017 to

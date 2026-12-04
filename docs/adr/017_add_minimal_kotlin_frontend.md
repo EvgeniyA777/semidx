@@ -4,7 +4,7 @@ doc_type: "adr"
 lifecycle: "accepted"
 status: "accepted"
 agent_action: "reference_for_context"
-updated: "2026-11-29"
+updated: "2026-12-03"
 ---
 
 # 017: Add A Minimal Kotlin Frontend
@@ -109,9 +109,12 @@ Relationships: `file DEFINES class|interface|object|function`, and
 
 ### Calls
 
-Every `call_expression` inside the `function_body` (block body or `= expr`
+Each call occurrence inside the `function_body` (block body or `= expr`
 expression body) of a covered top-level function or direct method is recorded as
-a `CALLS` relationship, with two exceptions. Calls inside a nested
+one `CALLS` relationship. When the grammar wraps `m(args)` in a second
+`call_expression` for its trailing lambda, those two nodes represent one
+occurrence spanning the complete call. Calls in the arguments or lambda body
+are separate occurrences. Calls inside a nested
 `class_declaration`, `object_declaration`, or `companion_object` body inside a
 function are not recorded. Calls inside an object expression (`object : I { ... }`
 or `object { ... }`) are not recorded either. Each such body is reported as an

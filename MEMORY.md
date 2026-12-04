@@ -165,8 +165,9 @@ documents that own history, rationale, and evidence.
 - Kotlin covers top-level classes, interfaces, objects, and non-extension
   functions plus direct non-extension methods; call facts follow ADR 017's same-unit, zero-parameter member rule, checked with the
   [pinned compiler](docs/agent-policy/tooling.md#kotlin-frontend-addendum) ([matrix](docs/spec/capability_matrix.md#kotlin)).
-  **Open P1 defects:** a smart cast on `this` and `m() { }` can each publish a false
-  call fact; fix both before Plan 026 ([review](docs/reports/020_minimal_kotlin_frontend_progress.md#post-closure-implementation-review-2026-12-02)).
+  **Open P1:** receiver refinement on `this` can publish a false call fact,
+  including after `this as I` in a final class or object. Fix before Plan 026
+  ([review](docs/reports/020_minimal_kotlin_frontend_progress.md#post-closure-call-correction-2026-12-03)).
 - Swift covers top-level types, protocols, and functions plus direct methods; a
   call is a fact only inside a closed `private`/`fileprivate` class or struct
   with no possible macro attribute on any member, under ADR 018's six
