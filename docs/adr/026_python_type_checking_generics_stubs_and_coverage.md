@@ -71,6 +71,16 @@ fail-closed guarantees:
      package at the repository root to a module under `src/`, or back, is withheld.
      A module that reaches `sys.modules`
      another way, such as `collections.abc`, stays unresolved here.
+   - **Package initializers run first** (added 2026-12-03,
+     [fix cycle 10](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#fix-cycle-10-2026-12-03)).
+     Every import of `a.b.c`, also `from a.b.c import f` and each re-export on the
+     way to a definition, runs the initializers of `a` and `a.b` first. When the unit
+     that the lookup reads for one of them does not parse, the target is withheld.
+     A runtime lookup reads the `.py` initializer and a type lookup the paired stub,
+     so a `.py` initializer that does not parse leaves type references through its
+     stub in place, and a stub that does not parse leaves calls in place. A CPython
+     3.15 initializer with `lazy import`, which the pinned grammar does not parse,
+     withholds its submodules the same way.
 2. **PEP 420 implicit namespace packages**:
    - Submodules under directories without `__init__.py` resolve via their
      dotted paths (`import ns.sub`, `from ns.sub import f`, and relative

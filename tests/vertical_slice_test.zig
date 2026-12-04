@@ -7138,6 +7138,69 @@ test "python import of a dotted module binds its root only when the module is th
     });
 }
 
+test "python from imports and re-exports give no fact through a package that does not parse" {
+    const ping = "def ping():\n    pass\n";
+    const sub = [2][]const u8{ "pkg/sub.py", ping };
+    const top = [2][]const u8{ "top.py", "from pkg.sub import ping\n" };
+    const direct = [2][]const u8{ "reader.py", "from pkg.sub import ping\ndef go():\n    return ping()\n" };
+    const relayed = [2][]const u8{ "reader.py", "from top import ping\ndef go():\n    return ping()\n" };
+    const broken = [2][]const u8{ "pkg/__init__.py", "x = = 1\n" };
+    // `from` takes the loaded submodule, whatever the initializer binds to its name.
+    const valid = [2][]const u8{ "pkg/__init__.py", "sub = object()\n" };
+    const middle = [_][2][]const u8{ .{ "pkg/__init__.py", "" }, .{ "pkg/a/__init__.py", "x = = 1\n" }, .{ "pkg/a/b.py", ping } };
+    const cases = [_]PythonCase{
+        .{ .name = "direct", .call = "ping", .target = null, .files = &.{ broken, sub, direct } },
+        .{ .name = "re-export", .call = "ping", .target = null, .files = &.{ broken, sub, top, relayed } },
+        .{ .name = "re-export of a re-export", .call = "ping", .target = null, .files = &.{
+            broken, sub, .{ "mid.py", "from pkg.sub import ping\n" }, .{ "top.py", "from mid import ping\n" }, relayed,
+        } },
+        .{ .name = "direct below a middle package", .call = "ping", .target = null, .files = &(middle ++ .{.{ "reader.py", "from pkg.a.b import ping\ndef go():\n    return ping()\n" }}) },
+        .{ .name = "re-export below a middle package", .call = "ping", .target = null, .files = &(middle ++ .{ .{ "top.py", "from pkg.a.b import ping\n" }, relayed }) },
+        .{ .name = "direct with a valid initializer", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{ valid, sub, direct } },
+        .{ .name = "re-export with a valid initializer", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{ valid, sub, top, relayed } },
+        // A stub is not loaded at run time.
+        .{ .name = "stub initializer that does not parse", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg/__init__.pyi", "x = = 1\n" }, .{ "pkg/__init__.py", "" }, sub, direct,
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+
+    // Type lookups read the stubs and runtime lookups the `.py` units, each on its own.
+    const pairs = [_]struct { py: []const u8, pyi: []const u8, references: usize, calls: usize }{
+        .{ .py = "x = = 1\n", .pyi = "", .references = 1, .calls = 0 },
+        .{ .py = "", .pyi = "x = = 1\n", .references = 0, .calls = 1 },
+    };
+    for (pairs) |pair| {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("pkg/__init__.py", pair.py);
+        try tree.write("pkg/__init__.pyi", pair.pyi);
+        try tree.write("pkg/sub.py", "class Box:\n    pass\ndef make():\n    return Box()\n");
+        try tree.write("pkg/sub.pyi", "class Box: ...\ndef make() -> Box: ...\n");
+        try tree.write("reader.py", "from pkg.sub import Box, make\ndef go(x: Box):\n    return make()\n");
+        _ = try tree.rescan();
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const go = snap.findDefinition("reader.py", "go").?;
+        const box = snap.findDefinition("pkg/sub.pyi", "Box").?;
+        const make = snap.findDefinition("pkg/sub.py", "make").?;
+        try testing.expectEqual(pair.references, snap.countRelationships(.{ .kind = .references, .source = go.id, .target = box.id, .resolution = .fact }));
+        try testing.expectEqual(pair.calls, snap.countRelationships(.{ .kind = .calls, .source = go.id, .target = make.id, .resolution = .fact }));
+        try testing.expectEqual(pair.calls, snap.countRelationships(.{ .kind = .calls, .source = go.id, .resolution = .fact }));
+    }
+
+    for ([_][2][]const u8{ direct, relayed }) |reader| {
+        try expectPythonEdits("reader.py", "go", &.{
+            .{ .edit = .{ .write = sub }, .target = null },
+            .{ .edit = .{ .write = top }, .target = null },
+            .{ .edit = .{ .write = valid }, .target = null },
+            .{ .edit = .{ .write = reader }, .target = "pkg/sub.py" },
+            .{ .edit = .{ .write = broken }, .target = null },
+            .{ .edit = .{ .write = valid }, .target = "pkg/sub.py" },
+        });
+    }
+}
+
 test "python 3.15 syntax that the pinned grammar lacks fails analysis and gives no fact" {
     const def = "def ping():\n    pass\ndef go():\n    return ping()\n";
     const cases = [_]struct { line: []const u8, parses: bool }{

@@ -2302,6 +2302,8 @@ const CallDecision = union(enum) {
     unresolved: []const u8,
 };
 
+/// Why importing `dotted_mod_name` may fail in a package above it, or null.
+/// Every import form runs the initializer of each package above the module first.
 fn checkAncestorPackages(
     builder: *contract.BatchBuilder,
     module: ModuleScope,
@@ -2327,6 +2329,10 @@ fn checkAncestorPackages(
                         .{ anc, dotted_mod_name },
                     );
                 }
+                if (au.unparsed) return try builder.print(
+                    "package `{s}` does not parse, so importing `{s}` may raise before it binds anything",
+                    .{ anc, dotted_mod_name },
+                );
             },
         }
     }
@@ -2346,21 +2352,13 @@ fn checkImportLoads(
     dotted: []const u8,
 ) !?[]const u8 {
     if (try checkAncestorPackages(builder, module, mode, dotted)) |reason| return reason;
-    var end: ?usize = 0;
-    while (end) |start| {
-        end = std.mem.indexOfScalarPos(u8, dotted, start + 1, '.');
-        const path = dotted[0 .. end orelse dotted.len];
-        switch (module.context.lookup(mode, path) orelse .missing) {
-            .unique => |found| if (found.unparsed) return try builder.print(
-                "`{s}` does not parse, so `import {s}` may raise before it binds its first name",
-                .{ path, dotted },
-            ),
-            else => {},
-        }
-    }
     switch (module.context.lookup(mode, dotted) orelse .missing) {
         .unique => |found| {
             try module.ensureProviderDependency(builder, found.unit);
+            if (found.unparsed) return try builder.print(
+                "`{s}` does not parse, so `import {s}` may raise before it binds its first name",
+                .{ dotted, dotted },
+            );
             return null;
         },
         .ambiguous => |count| return try builder.print(

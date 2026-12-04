@@ -734,6 +734,10 @@ pub const Modules = struct {
                 .unique => |au| {
                     try appendUniqueUnit(allocator, chain_units, au.unit);
                     if (!au.is_package) return false;
+                    // Importing the module runs this initializer first.
+                    if (self.surfaces.getPtr(au.unit)) |surface| {
+                        if (surface.unparsed) return false;
+                    }
                 },
             }
         }
