@@ -345,3 +345,42 @@ Baseline summary across the 19 `ktlint` queries:
   `semidx_context`: zero facts, five unresolved calls, and 14 absent claims.
   The `poko` application in the common Kotlin build plugin is present in the
   pinned source. This review covers the new `ktlint` evidence in `12528e6`.
+
+### Independent Stage 1 working-copy review, 2026-12-03
+
+Reviewed the uncommitted Stage 1 implementation over `24d6837`, including the
+untracked `src/frontends/kotlin_scope.zig`. The snapshot adds explicit roots,
+declaration inventory, reader hints, and MCP startup and recovery plumbing.
+
+- **P2, confirmed, open: the Stage 1 closure test fails.** In
+  `tests/vertical_slice_test.zig`, adding `package a\nclass Broken {\n` keeps
+  its own root open. The test expects `unclosed_unit`, but `Scope.closureStatus`
+  returns `pending_or_stale_unit` first for the pending graph unit. Align the
+  reason and its assertion deliberately. An isolated copy with only that
+  expectation adjusted passed the later repair, scan blocker, and availability
+  cases in the same test.
+- **P2, confirmed, open: a moved reader is reanalyzed by its former root.**
+  `kotlin_scope.Scope.moveUnit` updates membership and inventory and leaves
+  the old reader hints in place. `Upkeep.collectKotlinOwed` consumes them
+  without checking the reader's current scope. In an isolated vertical-slice
+  probe, registered `a/Reader.kt` for `demo.work`, moved it into `b`, then
+  added a parameter to `a/Provider.kt`. The normal rescan invoked the frontend
+  twice, once for the edited provider and once for the moved reader. Stages
+  with active reader registration would violate the disjoint-root reanalysis
+  boundary. Filter hints by current root or remove obsolete hints on moves.
+- **P2, confirmed, open: partial aspect allocation leaks.** In
+  `kotlin_scope.upsertAspect`, the cleanup starts after all owned fields have
+  been copied. An isolated `checkAllAllocationFailures` probe failed the name
+  allocation after duplicating `demo` and reported 4 bytes allocated and 0
+  freed. Give each allocation an owner before the next fallible step.
+  Exercise the scoped path under failure injection alongside default recovery.
+- Live MCP on the Stage 0 fixtures accepted two disjoint roots and rejected a
+  missing or overlapping root. The source-state ID and graph totals matched
+  with the option omitted and enabled (110 definitions, 241 facts and 129
+  unresolved). `zig fmt --check build.zig src tests` passed. The combined
+  `zig build test test-mcp preview-gate --summary all` exited 1, with 35/37
+  steps succeeded, 464 tests passed, two skipped and one failed. Both dogfood
+  recovery modes and `preview-gate` passed.
+- **Review disposition:** `blocked` for Stage 1. Implementation 5/8 (6.6/10):
+  semantic correctness 2, supported coverage 2, incremental equivalence 1,
+  failure handling 0. No fix score applies to this implementation review.
