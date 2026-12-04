@@ -7707,6 +7707,97 @@ test "Kotlin this-refinement edits withdraw facts across open, contract, final, 
     }
 }
 
+test "Kotlin local annotation edits preserve unresolved calls and match a fresh index" {
+    const path = "src/main/kotlin/annot/Sample.kt";
+    const plain =
+        \\package annot
+        \\annotation class Marker(val labels: Array<String>)
+        \\class Sample {
+        \\    fun m(): Int = 1
+        \\    fun localVal(): Int {
+        \\        val x = 1
+        \\        return x + m()
+        \\    }
+        \\    fun whenVal(): Int = when (val x = 1) {
+        \\        1 -> x + m()
+        \\        else -> 0
+        \\    }
+        \\}
+        \\
+    ;
+    const annotated =
+        \\package annot
+        \\annotation class Marker(val labels: Array<String>)
+        \\class Sample {
+        \\    fun m(): Int = 1
+        \\    fun localVal(): Int {
+        \\        @Marker(arrayOf("x"))
+        \\        val x = 1
+        \\        return x + m()
+        \\    }
+        \\    fun whenVal(): Int = when (@Marker(arrayOf("x")) val x = 1) {
+        \\        1 -> x + m()
+        \\        else -> 0
+        \\    }
+        \\}
+        \\
+    ;
+
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write(path, plain);
+    _ = try tree.rescan();
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const local_id = before.findDefinition(path, "localVal").?.id;
+    const when_id = before.findDefinition(path, "whenVal").?.id;
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .resolution = .unresolved }));
+
+    try tree.write(path, annotated);
+    _ = try tree.rescan();
+    var edited = try tree.index.publish();
+    defer edited.deinit();
+    try testing.expectEqual(local_id, edited.findDefinition(path, "localVal").?.id);
+    try testing.expectEqual(when_id, edited.findDefinition(path, "whenVal").?.id);
+    try testing.expectEqual(@as(usize, 2), edited.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 2), edited.countRelationships(.{ .kind = .calls, .designator = "arrayOf", .resolution = .unresolved }));
+
+    var fresh = try Tree.init(testing.allocator);
+    defer fresh.deinit();
+    try fresh.write(path, annotated);
+    _ = try fresh.rescan();
+    var rebuilt = try fresh.index.publish();
+    defer rebuilt.deinit();
+    for ([_][]const u8{ "localVal", "whenVal" }) |name| {
+        var inc_calls = edited.relationships(.{ .source = edited.findDefinition(path, name).?.id, .kind = .calls });
+        var fresh_calls = rebuilt.relationships(.{ .source = rebuilt.findDefinition(path, name).?.id, .kind = .calls });
+        while (inc_calls.next()) |inc_call| {
+            const fresh_call = fresh_calls.next() orelse return error.MissingFreshCall;
+            try testing.expectEqual(fresh_call.resolution.category(), inc_call.resolution.category());
+            try testing.expectEqualDeep(fresh_call.evidence.?.range, inc_call.evidence.?.range);
+            if (inc_call.resolution == .unresolved) {
+                try testing.expectEqualStrings(
+                    fresh_call.claim.relationship.target.designator.name,
+                    inc_call.claim.relationship.target.designator.name,
+                );
+                try testing.expectEqualStrings(
+                    fresh_call.resolution.unresolved.explanation,
+                    inc_call.resolution.unresolved.explanation,
+                );
+            }
+        }
+        try testing.expect(fresh_calls.next() == null);
+    }
+
+    try tree.write(path, plain);
+    _ = try tree.rescan();
+    var restored = try tree.index.publish();
+    defer restored.deinit();
+    try testing.expectEqual(@as(usize, 2), restored.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), restored.countRelationships(.{ .kind = .calls, .resolution = .unresolved }));
+}
+
 test "elixir Mix visibility keeps main/test, .exs, and umbrella boundaries honest" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();

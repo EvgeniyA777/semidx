@@ -717,7 +717,7 @@ fn recordCalls(
     }
     const BranchState = struct { entry_unrefined: bool, joined_unrefined: bool };
     const Step = union(enum) {
-        visit: struct { node: ts.Node, nested_callable: bool, call_fragment: bool = false },
+        visit: struct { node: ts.Node, nested_callable: bool, in_annotation: bool = false, call_fragment: bool = false },
         taint: void,
         add_local: []const u8,
         pop_locals: usize,
@@ -833,7 +833,30 @@ fn recordCalls(
                 if (isComment(node)) continue;
                 if (isOpaqueBody(node)) {
                     try unsupported.note(builder, node.kind());
-                    if (!frame.nested_callable and kind(node, "object_literal")) this_unrefined = false;
+                    if (!frame.nested_callable and !frame.in_annotation and kind(node, "object_literal")) this_unrefined = false;
+                    continue;
+                }
+                if (frame.in_annotation) {
+                    // Annotation arguments are compile-time metadata: record any
+                    // parsed calls as unresolved without mutating `this_unrefined`.
+                    var call_fragment: ?ts.Node = null;
+                    if (kind(node, "call_expression") and !frame.call_fragment) {
+                        call_fragment = trailingLambdaFragment(node);
+                        const callee = Callee.of(call_fragment orelse node, source);
+                        const decision = resolveCall(node, callee, member_context, frame.nested_callable, false, scope, unit, locals);
+                        try emitCall(builder, from.index.?, node, callee, decision);
+                    }
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = node.namedChild(i).?;
+                        try stack.append(builder.gpa, .{ .visit = .{
+                            .node = item,
+                            .nested_callable = frame.nested_callable,
+                            .in_annotation = true,
+                            .call_fragment = if (call_fragment) |fragment| item.startByte() == fragment.startByte() else false,
+                        } });
+                    }
                     continue;
                 }
                 if (frame.nested_callable or kind(node, "lambda_literal") or
@@ -930,9 +953,31 @@ fn recordCalls(
                 }
 
                 if (kind(node, "number_literal") or kind(node, "float_literal") or
-                    kind(node, "character_literal") or
-                    kind(node, "escape_sequence") or kind(node, "type_alias"))
+                    kind(node, "character_literal") or kind(node, "escape_sequence"))
                 {
+                    continue;
+                }
+
+                if (kind(node, "type_alias")) {
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = node.namedChild(i).?, .nested_callable = false, .in_annotation = true } });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "annotated_expression")) {
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = node.namedChild(i).?;
+                        try stack.append(builder.gpa, .{ .visit = .{
+                            .node = item,
+                            .nested_callable = false,
+                            .in_annotation = kind(item, "annotation"),
+                        } });
+                    }
                     continue;
                 }
 
@@ -1010,11 +1055,21 @@ fn recordCalls(
 
                 if (kind(node, "catch_block")) {
                     try stack.append(builder.gpa, .{ .pop_locals = safe_locals.history.items.len });
-                    if (child(node, "block")) |blk| {
-                        try stack.append(builder.gpa, .{ .visit = .{ .node = blk, .nested_callable = false } });
+                    const blk = child(node, "block");
+                    if (blk) |block_node| {
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = block_node, .nested_callable = false } });
                     }
                     if (child(node, "identifier")) |id| {
                         try stack.append(builder.gpa, .{ .add_local = identifierText(id, source) });
+                    }
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = node.namedChild(i).?;
+                        if (blk) |block_node| {
+                            if (item.startByte() >= block_node.startByte()) continue;
+                        }
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false, .in_annotation = true } });
                     }
                     continue;
                 }
@@ -1029,15 +1084,25 @@ fn recordCalls(
                                 try stack.append(builder.gpa, .{ .add_local = identifierText(id, source) });
                             }
                         }
-                        if (child(node, "=")) |eq| {
+                        const eq = child(node, "=");
+                        if (eq) |eq_tok| {
                             var i = node.namedChildCount();
                             while (i > 0) {
                                 i -= 1;
                                 const item = node.namedChild(i).?;
-                                if (item.startByte() >= eq.endByte()) {
+                                if (item.startByte() >= eq_tok.endByte()) {
                                     try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
                                 }
                             }
+                        }
+                        var i = node.namedChildCount();
+                        while (i > 0) {
+                            i -= 1;
+                            const item = node.namedChild(i).?;
+                            if (eq) |eq_tok| {
+                                if (item.startByte() >= eq_tok.startByte()) continue;
+                            }
+                            try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false, .in_annotation = true } });
                         }
                         continue;
                     }
@@ -1164,13 +1229,23 @@ fn recordCalls(
                                     try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
                                 }
                             }
+                            j = subject.namedChildCount();
+                            while (j > 0) {
+                                j -= 1;
+                                const item = subject.namedChild(j).?;
+                                if (item.startByte() >= eq.startByte()) continue;
+                                try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false, .in_annotation = true } });
+                            }
                         } else {
                             var j = subject.namedChildCount();
                             while (j > 0) {
                                 j -= 1;
                                 const item = subject.namedChild(j).?;
-                                if (kind(item, "annotation")) continue;
-                                try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                                try stack.append(builder.gpa, .{ .visit = .{
+                                    .node = item,
+                                    .nested_callable = false,
+                                    .in_annotation = kind(item, "annotation"),
+                                } });
                             }
                         }
                     }
@@ -1549,6 +1624,42 @@ test "Kotlin keeps calls unresolved when receiver this may be refined before the
             });
         }
         try testing.expectEqual(case.refined, refined);
+        try testing.expectEqual(case.facts, facts);
+    }
+}
+
+test "Kotlin preserves unresolved calls in local declaration annotations without tainting this" {
+    const cases = [_]struct {
+        run: []const u8,
+        unresolved_name: []const u8 = "arrayOf",
+        unresolved_count: usize = 1,
+        facts: usize = 1,
+    }{
+        .{ .run = "fun run(): Int { @Marker(arrayOf(\"x\")) val x = 1; return x + m() }" },
+        .{ .run = "fun run(): Int = when (@Marker(arrayOf(\"x\")) val x = 1) { 1 -> x + m(); else -> 0 }" },
+        .{ .run = "fun run(): Int = try { m() } catch (@Marker(arrayOf(\"x\")) e: RuntimeException) { this.m() }", .facts = 2 },
+        .{ .run = "fun run(): Int { @Marker(arrayOf(\"x\")) val x: @TypeMarker(arrayOf(\"y\")) Int = 1; return x + m() }", .unresolved_count = 2 },
+        .{ .run = "fun run(): Int = @Marker(arrayOf(\"x\")) m()" },
+        // A call inside an annotation never becomes a runtime fact even if named `m`,
+        // and does not prevent the following body call from resolving.
+        .{ .run = "fun run(): Int { @Marker(m()) val x = 1; return x + this.m() }", .unresolved_name = "m" },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(testing.allocator, "class T {{\n fun m() = 1\n {s}\n}}\n", .{case.run});
+        defer testing.allocator.free(source);
+        var batch = try testBatch(source);
+        defer batch.deinit();
+        var unresolved: usize = 0;
+        var facts: usize = 0;
+        for (batch.relationships.items) |claim| {
+            if (claim.kind != .calls) continue;
+            if (claim.resolution.isFact()) {
+                facts += 1;
+            } else if (eql(u8, claim.target.designator.name, case.unresolved_name)) {
+                unresolved += 1;
+            }
+        }
+        try testing.expectEqual(case.unresolved_count, unresolved);
         try testing.expectEqual(case.facts, facts);
     }
 }

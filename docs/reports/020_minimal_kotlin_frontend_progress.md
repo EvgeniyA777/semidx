@@ -619,3 +619,36 @@ v1.1.0 splits `"$propUncond${m()}"` into `string_content("$")`,
 - **P1 fix: 8/8 (10/10).** Root cause 2, before and after 2, neighboring
   counterexamples 2, positive controls 2. This score covers the P1 correction
   in `8242414`.
+
+### Local declaration annotation P2 fix, 2026-12-03
+
+- **P2, fixed (fix cycle 2):** `recordCalls` in `src/frontends/kotlin.zig` now
+  walks annotation and modifier subtrees of plain local `property_declaration`,
+  `when_subject` (both `val x = expr` and expression-only subjects),
+  `catch_block`, `type_alias`, and `annotated_expression` with
+  `in_annotation = true`. Calls inside annotations are recorded as `unresolved`
+  (never admitted as runtime `fact`s, even if a synthetic invalid annotation
+  names `m()`), without mutating `this_unrefined` or `safe_locals`.
+- **Before and after:** on `kotlinc-jvm 2.4.21`-verified `AnnotProbe.kt`
+  (`@Marker(arrayOf("x")) val x = 1`, `when (@Marker(arrayOf("x")) val x = 1)`,
+  and `catch (@Marker(arrayOf("x")) e: RuntimeException)`, each compiling `m()` /
+  `this.m()` as `invokevirtual AnnotSample.m`), `semidx-dev` recorded 17 facts
+  and 0 unresolved calls before the fix and 17 facts plus all 3 `unresolved`
+  `arrayOf` calls (`"Kotlin call passes value arguments whose types are unverified"`)
+  after it.
+- **Tests added:**
+  - `src/frontends/kotlin.zig`: `Kotlin preserves unresolved calls in local declaration annotations without tainting this`
+    (covering local `val`, `when` subject, `catch` parameter, type-use
+    annotation, `annotated_expression`, and synthetic `@Marker(m())` non-fact
+    guard).
+  - `tests/vertical_slice_test.zig`: `Kotlin local annotation edits preserve unresolved calls and match a fresh index`
+    (proving entity-ID preservation, `arrayOf` unresolved restoration, `m()`
+    fact continuity, and exact equivalence with a fresh index across add/remove
+    edits).
+- **Verification:** `zig fmt --check build.zig src tests` passed;
+  `zig build test test-mcp preview-gate --summary all` passed 37/37 steps,
+  457/459 tests (2 skipped), with dogfood recovery passing in both failure
+  modes (32 one-shot / 27 rebuilds, 32 sticky / 28 rebuilds).
+- **Drift control:** ADR 017, `docs/spec/capability_matrix.md`, and `MEMORY.md`
+  already describe the intended occurrence rule and stay aligned with no edits
+  required. Plan 026 remains unstarted.
