@@ -1017,8 +1017,10 @@ pub fn extractUnitInventory(
 /// top-level function (`owner` empty) or a method of the top-level type
 /// `owner` sees it (ADR 023 rule 1).
 pub const TypeAnswer = union(enum) {
-    /// The top-level type of this name declared in the analyzed unit.
-    local,
+    /// The name of the top-level type, declared in the analyzed unit, that
+    /// the lookup selected. An import alias is written under another name,
+    /// so the target is found by this name and never by the spelling.
+    local: []const u8,
     external: contract.ExternalTarget,
     unresolved: []const u8,
 };
@@ -1250,7 +1252,7 @@ fn recordSignatureTypes(
             .resolution = .{ .fact = .{ .method = signature_type_fact } },
         };
         switch (answer) {
-            .local => if (type_indices.get(simple.name)) |index| {
+            .local => |declared| if (type_indices.get(declared)) |index| {
                 relationship.target = .{ .local = index };
             } else {
                 relationship.target = .{ .designator = .{ .name = try builder.dupe(simple.name) } };
@@ -3008,7 +3010,7 @@ test "Kotlin signature types resolve T and T? alike and leave shadowing names to
     const answers = [_]TypeResolution{
         .{ .owner = "", .name = "Pixel", .answer = .{ .external = pixel } },
         .{ .owner = "Holder", .name = "Pixel", .answer = .{ .external = pixel } },
-        .{ .owner = "Holder", .name = "Local", .answer = .local },
+        .{ .owner = "Holder", .name = "Local", .answer = .{ .local = "Local" } },
         // Local syntax must win even where the context would answer.
         .{ .owner = "Holder", .name = "Nested", .answer = .{ .external = pixel } },
         .{ .owner = "Holder", .name = "Q", .answer = .{ .external = pixel } },
@@ -3131,4 +3133,35 @@ test "Kotlin inventory records nested classifiers and the superclass candidates 
     try testing.expect(!inv.findType("Ambiguous").?.superclasses_known);
     try testing.expect(!inv.findType("Qualified").?.superclasses_known);
     try testing.expectEqual(@as(usize, 0), inv.findType("Iface").?.superclasses.len);
+}
+
+test "Kotlin records a same-unit alias target by the selected declaration, not by the spelling" {
+    // `kotlinc-jvm 2.4.21` selects `demo.Pixel` for both types, with or
+    // without the class `Alias` (Plan 026 Stage 2 review P1).
+    const source =
+        \\package demo
+        \\
+        \\import demo.Pixel as Alias
+        \\
+        \\class Pixel
+        \\class Alias
+        \\
+        \\fun aliased(x: Alias?): Alias? = x
+    ;
+    const answers = [_]TypeResolution{.{ .owner = "", .name = "Alias", .answer = .{ .local = "Pixel" } }};
+    var batch = try testScopedBatch(source, .{ .scoped = true, .types = &answers });
+    defer batch.deinit();
+
+    var pixel: ?u32 = null;
+    for (batch.entities.items, 0..) |entity, index| {
+        if (eql(u8, entity.identity.name.?, "Pixel")) pixel = @intCast(index);
+    }
+    var found: std.ArrayList(contract.DraftRelationship) = .empty;
+    defer found.deinit(testing.allocator);
+    try referencesWritten(batch, "Alias?", &found);
+    try testing.expectEqual(@as(usize, 2), found.items.len);
+    for (found.items) |relationship| {
+        try testing.expect(relationship.resolution.isFact());
+        try testing.expectEqual(pixel.?, relationship.target.local);
+    }
 }

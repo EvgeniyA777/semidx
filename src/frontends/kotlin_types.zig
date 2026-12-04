@@ -148,7 +148,9 @@ pub const Resolver = struct {
             .package_open => return .{ .unresolved = "a unit of the Kotlin package has a declaration whose name could not be recovered" },
             .unique => |match| {
                 if (!match.type.eligible) return .{ .unresolved = ineligibleReason(match.type) };
-                if (match.unit == self.reader) return .local;
+                // Keep the declaration the lookup selected: the written name
+                // may be an alias that another type of the unit also bears.
+                if (match.unit == self.reader) return .{ .local = try self.allocator.dupe(u8, match.type.name) };
                 const entity = try self.graphDefinition(match.unit, match.type) orelse
                     return .{ .unresolved = "the Kotlin provider declaration is not a current graph definition" };
                 try self.depend(match.unit, provider_reason);

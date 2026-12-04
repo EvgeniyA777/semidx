@@ -9297,3 +9297,41 @@ test "Kotlin signature references match a fresh index across provider, closure, 
         try testing.expect(hasLine(lines.items, &.{ "Sub.keep -> ?Token [unresolved", "outside the closed root and may declare" }));
     }
 }
+
+test "a Kotlin import alias resolves to the selected class in the reader's file or another, as a fresh index does" {
+    // `kotlinc-jvm 2.4.21` selects `demo.Pixel` for `Alias?` in every state
+    // below (Plan 026 Stage 2 review P1).
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const reader = "a/src/demo/Same.kt";
+    const header = "package demo\n\nimport demo.Pixel as Alias\n\n";
+    const body = "fun aliased(x: Alias?): Alias? = x\n";
+
+    const States = struct { files: []const [2][]const u8, target: []const u8 };
+    const states = [_]States{
+        // A class named like the alias competes with nothing: the alias wins.
+        .{ .files = &.{.{ reader, header ++ "class Pixel\nclass Alias\n\n" ++ body }}, .target = "a/src/demo/Same.kt:class:Pixel" },
+        .{ .files = &.{.{ reader, header ++ "class Pixel\n\n" ++ body }}, .target = "a/src/demo/Same.kt:class:Pixel" },
+        // `Pixel` leaves the reader's file, and comes back.
+        .{ .files = &.{ .{ reader, header ++ body }, .{ "a/src/demo/Pixel.kt", "package demo\n\nclass Pixel\n" } }, .target = "a/src/demo/Pixel.kt:class:Pixel" },
+        .{ .files = &.{.{ reader, header ++ "class Pixel\nclass Alias\n\n" ++ body }}, .target = "a/src/demo/Same.kt:class:Pixel" },
+    };
+    for (states, 0..) |state, number| {
+        errdefer std.debug.print("alias state: {d}\n", .{number});
+        if (number == 3) try tree.remove("a/src/demo/Pixel.kt");
+        for (state.files) |file| try tree.write(file[0], file[1]);
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        var facts: usize = 0;
+        for (lines.items) |line| {
+            if (std.mem.indexOf(u8, line, ".aliased -> ") == null) continue;
+            try testing.expect(std.mem.indexOf(u8, line, "'Alias?'") != null);
+            const arrow = std.mem.indexOf(u8, line, " -> ").? + 4;
+            try testing.expect(std.mem.startsWith(u8, line[arrow..], state.target));
+            try testing.expect(std.mem.indexOf(u8, line, "[fact:") != null);
+            facts += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), facts);
+    }
+}

@@ -596,8 +596,8 @@ output.
 | G13 | `memory/io/graphics/PixelRenderer.kt:4`, `:16`, `:35`, `oamPixel: Pixel?` | nullable written type, same package | `fact` -> `Pixel.kt:3` after the [rule 1 amendment](#adr-023-rule-1-amendment-2026-12-04); `unresolved` before it | second parameter `Lnl/stanroelofs/gameboy/memory/io/graphics/Pixel;` |
 | G14 | `cpu/InstructionsPool.kt:6`, `getInstruction`, `opcode: Int` | stdlib | `unresolved` (classpath type outside the closed root) | `(I)...` |
 | G15 | `memory/io/graphics/Ppu.kt:142`, `Ppu.getMode`, return `ModeEnum` | nested `enum class` in `Ppu` | `unresolved` (nested classifier; enum uncovered) | `()Lnl/stanroelofs/gameboy/memory/io/graphics/Ppu$ModeEnum;` |
-| G16 | `memory/cartridge/MBC.kt:15`, `MBC.loadRom`, `Buffer<Byte>` | explicit import, type arguments | `unresolved` (not a simple written type) | `(Lnl/stanroelofs/gameboy/utils/Buffer;)V` |
-| G17 | `memory/io/graphics/mode/PixelTransfer.kt:22`, `PixelTransfer.start`, `Array<SpritePosition?>` | project type only as a type argument | no `fact` (type arguments are outside rule 1) | `([Lnl/stanroelofs/gameboy/memory/io/graphics/SpritePosition;)V` |
+| G16 | `memory/cartridge/MBC.kt:15`, `MBC.loadRom`, `Buffer<Byte>` | explicit import, type arguments | `absent`: no claim, type arguments are outside rule 1 (corrected from `unresolved` after the Stage 2 review P3) | `(Lnl/stanroelofs/gameboy/utils/Buffer;)V` |
+| G17 | `memory/io/graphics/mode/PixelTransfer.kt:22`, `PixelTransfer.start`, `Array<SpritePosition?>` | project type only as a type argument | `absent`: no claim, type arguments are outside rule 1 | `([Lnl/stanroelofs/gameboy/memory/io/graphics/SpritePosition;)V` |
 
 - **Totals:** 12 eligible positive occurrences: 11 cross-file and 1
   same-file. Two are cross-package through an explicit import and ten are
@@ -889,3 +889,48 @@ caller:
   correctness 0, supported coverage 2, incremental equivalence 2, failure
   handling 2. The P1 was introduced by the initial Stage 2 implementation.
   Keep Stage 3 pending until the Stage 2 correction is independently reviewed.
+
+### Stage 2 fix cycle 1, 2026-12-04
+
+Fixes on top of `090f4e5` for the review of `b0090f0`. Fix cycle count: 1.
+
+- **P1: fixed.** `kotlin.TypeAnswer.local` now carries the name of the
+  declaration the lookup selected. `kotlin_types.Resolver.admit` copies
+  `match.type.name` into the context allocator, and
+  `kotlin.recordSignatureTypes` finds the local target by that name, never by
+  the written spelling. The written type, `Alias?` included, stays the
+  evidence. External answers already carried the selected entity, and the
+  context is still keyed by the written name, which is the query.
+  - **Oracle.** `kotlinc-jvm 2.4.21` with `javap -s -p` gives
+    `(Ldemo/Pixel;)Ldemo/Pixel;` for the review's file, both with and
+    without `class Alias`.
+  - **Tests.**
+    - `kotlin.zig` "Kotlin records a same-unit alias target by the selected
+      declaration, not by the spelling": both `Alias?` occurrences are facts
+      on the local index of `Pixel` while `class Alias` is present.
+    - `vertical_slice_test.zig` "a Kotlin import alias resolves to the
+      selected class in the reader's file or another, as a fresh index does"
+      covers four states: the same-file alias with the colliding
+      `class Alias`, the same-file alias without it, `Pixel` moved to its own
+      file, and `Pixel` moved back with the collision. In each state both
+      claims are `fact` on the expected `Pixel` with evidence `'Alias?'`, and
+      every Kotlin reference matches a fresh index.
+    - Mutation: restoring the lookup by the written name fails both tests.
+  - **Live MCP.** A `ReleaseSafe` `semidx-mcp` with the closed root `mod`,
+    synced across the three states of the review's transfer, reports
+    `Pixel -> Pixel -> Pixel`. The target is in `Same.kt`, then `Pixel.kt`,
+    then `Same.kt`. Each evidence spans the six columns of `Alias?`. The
+    callable keeps id 4 throughout.
+  - **Origin.** The initial Stage 2 implementation introduced this regression;
+    no earlier revision recorded same-file references.
+- **P3: fixed.** In the `gameboy-lib` table, G16 and G17 now expect
+  `absent`: type arguments are outside rule 1, so no claim is recorded. G16
+  was labeled `unresolved` before. The Stage 5 comparison must not count
+  either as an unresolved claim.
+- **Verification:**
+  - `./scripts/check-zig-version.sh`: 0.16.0.
+  - `zig fmt --check build.zig src tests`: clean.
+  - `zig build test test-mcp preview-gate --summary all`: 37/37 steps,
+    476/478 tests passed (2 skipped).
+- **Status:** awaiting an independent review of the correction. Stage 3 is
+  not started.
