@@ -4,7 +4,7 @@ doc_type: "adr"
 lifecycle: "active"
 status: "proposed"
 agent_action: "reference_for_context"
-updated: "2026-12-02"
+updated: "2026-12-03"
 ---
 
 # 023: Resolve Kotlin Cross-File Symbols Within Explicit JVM Roots
@@ -108,14 +108,18 @@ paths to the scope-local declarations under the source ownership premise above.
    enter the blocker inventory as applicable to their lookup level.
 3. **Calls on explicitly typed parameters.** In the same caller subset,
    admit `r.m()` when `r` is an unshadowed parameter with a non-null, simple,
-   explicitly written type settled by rule 1. The target type is an ordinary
-   final class (implicit finality or explicit `final`) with a complete member
-   surface, no declared supertypes,
-   companion, nested classifier, or synthesized-member feature such as
-   `data` or `value`. Exactly one direct, visible member of that name is
-   eligible and satisfies the same zero-parameter applicability guards.
-   A competing member declaration of that name opens the case. The fact
-   identifies the selected declaration and carries no runtime dispatch claim.
+   explicitly written type settled by rule 1, and `r` remains proven unrefined
+   along every execution path from the start of the caller's `function_body` to
+   `r.m()` (paralleling ADR 017 condition 7: any cast, type check, equality
+   check, external/unresolved call, non-local property read, `object_literal`
+   initialization, or loop that can refine `r` leaves `r.m()` unresolved). The
+   target type is an ordinary final class (implicit finality or explicit `final`)
+   with a complete member surface, no declared supertypes, companion, nested
+   classifier, or synthesized-member feature such as `data` or `value`. Exactly
+   one direct, visible member of that name is eligible and satisfies the same
+   zero-parameter applicability guards. A competing member declaration of that
+   name opens the case. The fact identifies the selected declaration and carries
+   no runtime dispatch claim.
 
 Every recorded occurrence outside these guards keeps a specific unresolved
 reason. Supported facts from ADR 017 remain on their existing path. The MVP
@@ -182,6 +186,15 @@ The caller accepted an `Alias` parameter and called both `work()` and
 own `sample.lib.Token` and `sample.lib.top` compiled independently. A valid
 `Base().pick("x")` selected a `Base.pick(String)` extension and printed
 `extension` when the member took `Int`. That case illustrates the need for
-applicability guards. The
+applicability guards.
+
+Stage 0 expanded these into reproducible two-compilation fixtures under
+`fixtures/kotlin-cross-file/` with 48 labeled queries and `javap -c -p`
+verification ([Plan 026 progress log](../reports/026_kotlin_cross_file_symbols_within_explicit_jvm_roots_progress.md#stage-0-compiler-oracle-and-baseline)).
+Stage 0 probes also showed that even on a final class parameter `token: Alias`
+(`sample.lib.Token`), `kotlinc-jvm 2.4.21` emits `invokeinterface AltI.value`
+after `token as AltI`, after an external contract `token.ensureAltI()` (with
+zero compiler warnings), and inside `if (token == alt)` (with zero compiler
+warnings). Rule 3 above was narrowed accordingly before acceptance. The
 [Kotlin specification](https://kotlinlang.org/spec/overload-resolution.html)
 describes the order of applicable candidate sets.
