@@ -2,17 +2,21 @@
 title: "Python cross-unit, attribute, and module-level calls"
 doc_type: "follow_up"
 lifecycle: "completed"
-status: "resolved"
-agent_action: "historical_record_only"
-updated: "2026-12-02"
+status: "completed"
+agent_action: "historical_reference_only"
+updated: "2026-12-03"
 ---
 
 # Python Cross-Unit, Attribute, And Module-Level Calls
 
-> Resolved across Python Levels 2–4:
-> [ADR 024](../adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md) / [Plan 027](../plans/027_python_level_2_imports_closed_classes_and_module_calls.md),
-> [ADR 025](../adr/025_python_mro_super_typed_receivers_and_reexports.md) / [Plan 028](../plans/028_python_level_3_mro_super_typed_receivers_and_reexports.md), and
-> [ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md) / [Plan 029](../plans/029_python_level_4_type_checking_generics_stubs_and_coverage.md).
+## Resolution
+
+Python Levels 2–4 deliver covered cross-unit functions, module-qualified
+calls, and calls in module-level code. Method call sites remain unresolved
+and are available by written name through `unresolved_mentions`.
+[ADR 024](../adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md) ·
+[ADR 025 method dispatch rule](../adr/025_python_mro_super_typed_receivers_and_reexports.md#method-calls-stay-unresolved) ·
+[Plan 029 acceptance](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#review-round-11-2026-12-03)
 
 ## Classification
 
@@ -25,7 +29,7 @@ the operator's choice of a minimal first Python slice, and recorded as residual
 risk in the
 [Plan 018 progress log](../reports/018_minimal_python_frontend_progress.md).
 
-## Current Behavior
+## Behavior Before Levels 2–4
 
 The Python frontend resolves only a bare call to a same-unit, undecorated,
 module-level definition whose name the module binds once. Honest but incomplete:
@@ -54,7 +58,7 @@ and overriding. Decorators need a rule for which wrappers preserve the bound
 definition. Each is its own decision, and none was needed to make a Python
 repository visible at all.
 
-## Acceptance Direction
+## Original Acceptance Direction
 
 A future ADR and plan may admit, each under exact evidence:
 
@@ -67,7 +71,7 @@ A future ADR and plan may admit, each under exact evidence:
 
 Each must keep the run-time rebinding boundary ADR 015 states visible.
 
-## Required Tests
+## Original Test Requirements
 
 - Cross-unit facts appear only through the admitted import forms, declare a
   provider dependency, and go stale when the provider changes.

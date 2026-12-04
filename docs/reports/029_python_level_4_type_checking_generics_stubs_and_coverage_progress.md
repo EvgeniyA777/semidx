@@ -1,9 +1,9 @@
 ---
 title: "Python Level 4 frontend progress"
 doc_type: "progress_log"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
 updated: "2026-12-03"
 ---
 
@@ -18,11 +18,12 @@ and [ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md).
 Commit `7e13e95` delivered `.pyi` discovery and stub precedence, namespace
 package lookup, `TYPE_CHECKING` import collection, generic and type-alias
 handling, decorator references, and coverage classification. It also added
-frontend and coverage tests. Closure remains pending after the review below.
+frontend and coverage tests. [Round 11](#review-round-11-2026-12-03) records
+final acceptance.
 
 ## Review iteration history
 
-Acceptance is `blocked` after ten review rounds and nine fix cycles.
+Acceptance is `accepted` at `04144eb` after eleven review rounds and ten fix cycles.
 A fix cycle is a set of corrections followed by a review.
 A finding can remain open when its original
 reproduction passes and a neighboring case still violates the same rule.
@@ -39,6 +40,7 @@ reproduction passes and a neighboring case still violates the same rule.
 | [Round 8](#review-round-8-2026-12-03), fix cycle 7 at `95bbd52` | Round 7 findings 1–5 are fixed. The private-name correction still misses lexical shadowing when bindings use different spellings. | A private spelling can now resolve to a mangled module name even when an explicitly spelled local parameter shadows it. | The reverse spelling mismatch and dotted imports through a package member shadowed by another module both produced false facts on `7312f96`. |
 | [Round 9](#review-round-9-2026-12-03), fix cycle 8 at `e60acd8` | Both round 8 reproductions pass. The cycle's annotation-scope repair still bypasses local bindings when it unwraps `Optional`. | — | NFKC-equivalent bindings publish wrong call targets. A stub-only dotted import can authorize a call through its package root. Both reproduce on `b1dc596`. |
 | [Round 10](#review-round-10-2026-12-03), fix cycle 9 at `aa095be` | All three round 9 reproductions pass. Full runtime load validation still misses an unparseable ancestor on `from` imports and re-exports. | — | The unparseable ancestor case already produced the same false fact on `e60acd8`. |
+| [Round 11](#review-round-11-2026-12-03), fix cycle 10 at `04144eb` | The round 10 reproduction passes for direct imports and re-exports, including edits and independent stub lookup. | — | No new in-scope blocker. Accepted under the final boundary. |
 
 The [round 2 retest](#first-round-retest) cleared the false facts in all
 eight original scenarios. Its next fix cycle was driven by the regressions
@@ -1780,7 +1782,8 @@ cause predates cycle 9.
 
 ## Fix cycle 10, 2026-12-03
 
-Status: fixed in `04144eb`, pending the acceptance review. The operator limited this
+Status: fixed in `04144eb` and accepted in [round 11](#review-round-11-2026-12-03).
+The operator limited this
 cycle to the [round 10 finding](#acceptance-finding). The recovery of `X | None` facts for
 `TypedDict` and `NamedTuple` became
 [follow-up 027](../followups/027_python_union_annotations_on_typeddict_and_namedtuple.md).
@@ -1864,3 +1867,67 @@ same output on `04144eb`.
 - In a codebase written for CPython 3.15, a package initializer with `lazy import` now
   withholds every import of the modules below it, until the pinned grammar parses
   `lazy`.
+
+## Review round 11, 2026-12-03
+
+**Acceptance is `accepted`.** The accepted source revision is `04144eb`, checked
+at `fd2c9e2` against the previous source at `ce79ec1`. The
+[final acceptance matrix](../plans/029_python_level_4_type_checking_generics_stubs_and_coverage.md#final-acceptance-boundary)
+passed with no in-scope blocker. Closure follows eleven review rounds and
+ten completed fix cycles.
+
+### Independent verification
+
+- The round 10 reproduction on `ce79ec1` gives a current call fact through a
+  syntactically invalid package initializer in both the direct and re-export
+  readers. On `04144eb`, both readers give `fact → unresolved → fact` across a
+  valid initializer, a syntax error, and the restored initializer. Cold and
+  synced results agree at each step. A second probe gives the same outcome for
+  a broken middle package and a two-hop re-export. A valid initializer that
+  binds a competing package attribute preserves the `from` target.
+- Separately edited `pkg/__init__.py` and `pkg/__init__.pyi` across valid and
+  malformed states. With the `.py` initializer broken, the call becomes
+  unresolved and the annotation keeps its `.pyi` target. With the `.pyi`
+  initializer broken, the annotation has no type fact and the call still
+  targets `.py`. Fresh indexing and `semidx_sync` agree throughout.
+- Replayed the NFKC package shadow, private-name, `typing.Optional`, stub-only
+  dotted import, and method-designator controls. Removing a shadow or adding a
+  runtime provider restores the expected fact. Re-adding a shadow or removing
+  the provider withholds it. Unresolved method sites still appear in
+  `unresolved_mentions`. Constructors and module-qualified function controls
+  keep their facts.
+- CPython 3.12.12, 3.14.3, and 3.15.2 agree on the original import reproduction
+  and valid controls. The `__lazy_modules__` control still withholds the call
+  whose binding differs on 3.15.2. The 3.15 grammar exclusions are recorded in
+  the [capability matrix](../spec/capability_matrix.md#python).
+- `./scripts/check-zig-version.sh` confirmed Zig 0.16.0.
+  `zig fmt --check build.zig src tests` passed.
+  `zig build install test test-mcp preview-gate --summary all` exited 0 with
+  49/49 steps and 451 tests passed, 2 skipped. The corpus counts and Plan 030
+  baseline comparison in cycle 10 remain execution evidence.
+
+### Implementation and fix quality
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | Both import paths withhold the call fact when any checked ancestor fails to parse, with independent type lookup. |
+| Supported coverage | 2 | Valid direct and relayed imports retain their exact target. Package attribute and method-boundary controls pass. |
+| Incremental equivalence | 2 | Direct imports, nested re-exports, and independent `.py` and `.pyi` edits match fresh indexing. |
+| Failure handling | 2 | A parse failure withholds the affected call without publishing stale or partial results. The preview recovery gate passes. |
+
+| Finding | Root cause | Before and after | Neighboring counterexample | Positive control | Disposition |
+| --- | --- | --- | --- | --- | --- |
+| Round 10 P2 | 2 | 2 | 2 | 2 | Fixed in both ancestor walks. Reproduced on `ce79ec1`, verified on `04144eb`. Broken middle packages and separate stub failures exercise the same rule. Valid `from` imports through a competing package attribute still resolve. |
+
+Using the [round 3 weighting](#round-3-scores), the reviewed implementation
+and the fix score 8 / 8 each (**10 / 10**) for this acceptance scope.
+
+The re-export fallback still uses a general unresolved reason. Recovery of
+`X | None` coverage for `TypedDict` and `NamedTuple` remains in
+[follow-up 027](../followups/027_python_union_annotations_on_typeddict_and_namedtuple.md).
+This review closes [follow-up 022](../followups/022_python_cross_unit_and_attribute_calls.md)
+under the method-dispatch boundary in ADR 025.
+
+`scripts/check-register-status.sh` passes after reconciling the Python ADR and
+follow-up entries. `scripts/check-plan-status.sh` still reports the pre-existing
+`active` values on Plans 027 and 028.

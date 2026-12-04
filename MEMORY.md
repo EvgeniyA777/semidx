@@ -151,6 +151,8 @@ documents that own history, rationale, and evidence.
   [Plan 030](docs/plans/030_python_method_call_candidates.md), closed after its baseline with no producer),
   `if TYPE_CHECKING:`, `TypeAlias`, type/base/decorator `REFERENCES`, `python_coverage`, rules checked on the
   [pinned CPython](docs/agent-policy/tooling.md#python-frontend-addendum) ([capability matrix](docs/spec/capability_matrix.md#python)).
+  [Plan 029 acceptance](docs/reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#review-round-11-2026-12-03)
+  records the accepted source and coverage limits.
 - Elixir covers `defmodule`, `defprotocol`, single/inline/multi-target `defimpl`,
   `def`/`defp`/`defmacro`/`defmacrop`/`defguard`/`defguardp`, `defdelegate`,
   `defstruct`/`defexception`, and `ExUnit.Case` `test`/`setup`/`setup_all`

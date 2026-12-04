@@ -43,3 +43,6 @@ The status column repeats each record's frontmatter `status`;
 | [021](021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md) | accepted | Allow Elixir `@behaviour` References, `import Kernel, except:`, And Multi-Target `defimpl` |
 | [022](022_swift_member_calls_within_swiftpm_targets.md) | proposed | Resolve Swift Member Calls Within One SwiftPM Target |
 | [023](023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md) | proposed | Resolve Kotlin Cross-File Symbols Within Explicit JVM Roots |
+| [024](024_python_cross_unit_imports_closed_classes_and_module_calls.md) | accepted | Python Cross-Unit Imports, Closed-Class Calls, and Module-Level Calls |
+| [025](025_python_mro_super_typed_receivers_and_reexports.md) | accepted | Python C3 MRO, `super()`, Typed Receivers, Re-exports, and Stdlib Decorators |
+| [026](026_python_type_checking_generics_stubs_and_coverage.md) | accepted | Python Level 4 Type Checking, Generics, Stubs, and Coverage |
