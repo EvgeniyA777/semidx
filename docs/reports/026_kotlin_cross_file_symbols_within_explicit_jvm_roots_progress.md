@@ -493,3 +493,35 @@ started. This is fix cycle 1; it awaits an independent review.
   hint removal is proven only through hints noted directly. The `Upkeep` key
   fix has no leak-detecting test. Stage 1 stays `blocked` until a review of
   this fix cycle.
+
+### Stage 1 fix cycle 1 acceptance review, 2026-12-04
+
+- **Accepted revision:** `5dc47f0`. Stage 1 required one completed fix cycle.
+  All three P2 findings from the working-copy review are closed. The closure
+  reason mismatch came from the original test, and the moved-reader and
+  partial-allocation defects were present in the original implementation.
+- Broken pending and stale units preserve the `pending_or_stale_unit`
+  reason. The unit test separately checks an analyzed unit with unavailable
+  inventory yields `unclosed_unit`. The focused review probes from the prior
+  round now pass for partial aspect allocation and moving across roots. An
+  additional probe confirms re-registration in the destination root survives
+  a same-root rename and is cleared when the unit leaves that root. Frontend
+  registration of these hints is still future Stage 2 work.
+- In an isolated test, `checkAllAllocationFailures` passed for the `Upkeep`
+  changed-name and changed-member keys, including repeated insertion. The
+  checked-in scoped recovery tests also passed in both failure modes.
+- Independently ran `zig fmt --check build.zig src tests` and
+  `zig build test test-mcp preview-gate --summary all`. The latter passed
+  37/37 steps, with 470 tests passed and two skipped.
+- **Java P2, confirmed, pre-existing, open.** The first-provider refresh
+  probe reproduced the crash during `Packages.deinit` on both `24d6837` and
+  `5dc47f0` with default MCP options. [Follow-up 028](../followups/028_java_new_package_refresh_allocation_failure.md)
+  tracks it separately from Stage 1.
+- **Implementation: 8/8 (10/10).** Semantic correctness 2, supported coverage
+  2, incremental equivalence 2, failure handling 2 within the Stage 1 scope.
+  **Fix: 8/8 (10/10).** Root cause 2, before and after 2, neighboring
+  counterexamples 2, positive controls 2.
+- Stage 2 is the next implementation stage. Before new facts are enabled,
+  the Stage 0 real-project evidence gap still needs either an eligible JVM
+  sample or an explicit decision to use the closed-root fixtures for positive
+  admission evidence.

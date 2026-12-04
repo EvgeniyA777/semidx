@@ -218,6 +218,9 @@ documents that own history, rationale, and evidence.
   rebuild) skips reconciliation entirely: revision, entity ids, and cursors
   stay untouched, which is what makes repeating the call at the start of
   every session and after every edit cheap when nothing changed.
+  [Follow-up 028](docs/followups/028_java_new_package_refresh_allocation_failure.md)
+  records a pre-existing recovery crash when allocation fails while a refresh
+  introduces the first provider of a Java package.
 - `scripts/semidx-mcp.sh` is the stable local launcher for agents. The older
   `scripts/start-mcp-server.sh` and `scripts/mcp-stdio.sh` remain compatibility
   aliases.
