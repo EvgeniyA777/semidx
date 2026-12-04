@@ -1777,3 +1777,90 @@ cause predates cycle 9.
 - The corpus totals, timings, and complete 268-case interpreter run remain
   executor evidence. Recovering `X | None` facts for `TypedDict` and
   `NamedTuple` is coverage work outside the agreed Plan 029 acceptance scope.
+
+## Fix cycle 10, 2026-12-03
+
+Status: fixed in `04144eb`, pending the acceptance review. The operator limited this
+cycle to the [round 10 finding](#acceptance-finding). The recovery of `X | None` facts for
+`TypedDict` and `NamedTuple` became
+[follow-up 027](../followups/027_python_union_annotations_on_typeddict_and_namedtuple.md).
+
+### Finding and rule
+
+| Finding | Cause | Rule now | Disposition |
+| --- | --- | --- | --- |
+| [Round 10](#acceptance-finding), P2: a `from` import or re-export through a package that does not parse | Only `checkImportLoads` read the parse result, and only for `import a.b`. The ancestor walks of `from` lookups (`checkAncestorPackages`) and of re-exports (`checkAncestorsPermitted`) checked package shape, providers, and source root | Both walks withhold the target when the unit that the lookup reads for an ancestor does not parse. `checkImportLoads` now checks only the imported module itself, because its ancestors pass through the same walk | Fixed |
+
+[ADR 026](../adr/026_python_type_checking_generics_stubs_and_coverage.md#decision) owns
+the rule. A runtime lookup reads the `.py` initializer and a type lookup the paired
+stub, so neither blocks the other.
+
+### Tests
+
+"python from imports and re-exports give no fact through a package that does not
+parse" in `tests/vertical_slice_test.zig`:
+
+- **Withheld.** A direct `from pkg.sub import ping`, a re-export, a re-export of a
+  re-export, and both forms below a middle package that does not parse.
+- **Positive controls.** A valid initializer that binds `sub = object()` keeps the
+  fact for the direct and the relayed reader, because `from` takes the loaded module.
+  A stub initializer that does not parse keeps the call.
+- **Independent stub lookup.** A `.py` initializer that does not parse keeps the type
+  reference through the paired stub and withholds the call. A stub initializer that
+  does not parse does the reverse.
+- **Edits.** Valid, then a syntax error, then valid again, for the direct and the
+  relayed reader, with `sync` compared against a fresh index after each step.
+
+On the unfixed source the test fails at its first case. With the check disabled in
+`checkAncestorPackages`, the direct case fails, and so does the existing "unparsable
+middle package" case, which now relies on the same walk. With the check disabled in
+`checkAncestorsPermitted`, the re-export case fails.
+
+### MCP and CPython
+
+A ReleaseSafe `semidx-mcp` served a root that was edited in place, with `semidx_sync`
+after each step. A fresh server indexed a copy at each step. For the direct and the
+relayed reader, all six steps gave the same calls in both. CPython 3.12.2, 3.14.3, and
+3.15.2 raised `SyntaxError` at the broken step and called `pkg/sub.py::ping` at both
+valid steps. The graph published that fact at the valid steps and an unresolved call at
+the broken step. The relayed reader's reason is the generic "module `top` does not
+export ...", because re-export traversal returns no reason of its own.
+
+### Coverage changes
+
+Every outgoing relationship of every file and definition was compared between
+`ce79ec1`, whose source is that of `aa095be`, and `04144eb`.
+
+| Corpus | Relationships | Facts among them | Lost | New | Reason changed only |
+| --- | --- | --- | --- | --- | --- |
+| click | 6,404 | 1,946 | 0 | 0 | 0 |
+| rich | 9,850 | 2,696 | 0 | 0 | 0 |
+| Installed packages | 46,803 | 9,473 | 0 | 0 | 0 |
+| CPython 3.14 standard library | 57,290 | 8,050 | 0 | 0 | 0 |
+| CPython 3.15.2 standard library, 694 files | 60,045 | 7,326 | 1 | 0 | 34 |
+
+In 3.15.2 the initializers of `collections`, `ctypes`, `pathlib`, and
+`concurrent.futures` use `lazy import`, which the pinned grammar does not parse. The lost
+fact is a call to `ctypes/wintypes.py::_COORD` from `_pyrepl/windows_console.py`. CPython
+3.15 parses that initializer, so this fact was true and is lost to the grammar, not
+corrected. The 34 other relationships were already unresolved and now give the parse
+reason.
+
+The [Plan 030 baseline](030_python_method_call_candidates_progress.md#results) gives the
+same output on `04144eb`.
+
+### Verification
+
+| Check | Result |
+| --- | --- |
+| `./scripts/check-zig-version.sh` | Zig 0.16.0 |
+| `zig fmt --check build.zig src tests` | Passed |
+| `zig build test test-mcp preview-gate --summary all` | Exit 0, 37/37 steps, 451 tests passed, 2 skipped |
+
+### For review
+
+- An initializer that parses but raises while it runs still leaves the fact in place.
+  Source evidence does not settle that in general, as noted in fix cycle 9.
+- In a codebase written for CPython 3.15, a package initializer with `lazy import` now
+  withholds every import of the modules below it, until the pinned grammar parses
+  `lazy`.
