@@ -874,7 +874,12 @@ const Upkeep = struct {
             }
             switch (candidate.kind) {
                 .unit_scope, .package_surface => try self.noteChangedKotlinScope(candidate.scope),
-                .top_type, .top_callable, .class_shape => try self.noteChangedKotlinName(candidate.scope, candidate.package, candidate.name),
+                .top_type,
+                .top_callable,
+                .class_shape,
+                .type_nested,
+                .type_super,
+                => try self.noteChangedKotlinName(candidate.scope, candidate.package, candidate.name),
                 .class_member => try self.noteChangedKotlinMember(candidate.scope, candidate.package, candidate.name, candidate.member),
             }
         }

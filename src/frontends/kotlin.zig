@@ -19,10 +19,12 @@ pub const capabilities: contract.Capabilities = .{
         .version = std.fmt.comptimePrint("plan-020+ts-abi{d}", .{ts.runtime_abi_version}),
     },
     .entity_roles = &.{ "class", "interface", "object", "function", "method" },
-    .relationship_kinds = &.{ .defines, .calls },
+    .relationship_kinds = &.{ .defines, .references, .calls },
     .coverage_note = "top-level classes, interfaces, objects and non-extension functions, " ++
         "and their direct non-extension methods; body calls resolve only to an applicable " ++
-        "zero-parameter member in the same type and unit when receiver and name are established",
+        "zero-parameter member in the same type and unit when receiver and name are established; " ++
+        "inside an explicit closed JVM root, simple written signature types resolve to " ++
+        "top-level classifiers of the root (ADR 023 rule 1)",
 };
 
 const eql = std.mem.eql;
@@ -225,6 +227,242 @@ fn recoverableDeclName(node: ts.Node, source: []const u8) ?[]const u8 {
     if (node.childByFieldName("type")) |id| return identifierText(id, source);
     if (child(node, "identifier")) |id| return identifierText(id, source);
     return null;
+}
+
+/// One explicit, non-wildcard import: `import a.b.C` binds `C`, and
+/// `import a.b.C as D` binds `D`, to the declaration `C` of package `a.b`.
+pub const ExplicitImport = struct {
+    visible: []const u8,
+    /// Canonical dotted package; empty for a single-segment path.
+    package: []const u8,
+    original: []const u8,
+};
+
+pub const ImportSet = struct {
+    items: []ExplicitImport = &.{},
+    wildcard: bool = false,
+
+    /// Frees what `explicitImports` allocated with the same allocator.
+    pub fn deinit(self: *ImportSet, gpa: Allocator) void {
+        for (self.items) |item| {
+            if (item.package.len > 0) gpa.free(item.package);
+        }
+        if (self.items.len > 0) gpa.free(self.items);
+        self.* = .{};
+    }
+
+    /// The single import binding `name`, `null` for none, or
+    /// `error.Ambiguous` when more than one binds it.
+    pub fn binding(self: ImportSet, name: []const u8) error{Ambiguous}!?ExplicitImport {
+        var found: ?ExplicitImport = null;
+        for (self.items) |item| {
+            if (!eql(u8, item.visible, name)) continue;
+            if (found != null) return error.Ambiguous;
+            found = item;
+        }
+        return found;
+    }
+};
+
+/// The unit's file-level imports. `visible` and `original` borrow `source`;
+/// each non-empty `package` is allocated.
+pub fn explicitImports(gpa: Allocator, root: ts.Node, source: []const u8) Allocator.Error!ImportSet {
+    var items: std.ArrayList(ExplicitImport) = .empty;
+    errdefer {
+        for (items.items) |item| {
+            if (item.package.len > 0) gpa.free(item.package);
+        }
+        items.deinit(gpa);
+    }
+    var wildcard = false;
+    var forms = root.namedChildren();
+    while (forms.next()) |node| {
+        if (!kind(node, "import")) continue;
+        if (child(node, "*") != null) {
+            wildcard = true;
+            continue;
+        }
+        const path = child(node, "qualified_identifier") orelse continue;
+        var segments: std.ArrayList([]const u8) = .empty;
+        defer segments.deinit(gpa);
+        var parts = path.namedChildren();
+        while (parts.next()) |part| {
+            if (kind(part, "identifier")) try segments.append(gpa, identifierText(part, source));
+        }
+        if (segments.items.len == 0) continue;
+        const original = segments.items[segments.items.len - 1];
+        const visible = if (child(node, "identifier")) |alias| identifierText(alias, source) else original;
+        try items.ensureUnusedCapacity(gpa, 1);
+        const package: []const u8 = if (segments.items.len == 1)
+            ""
+        else
+            try std.mem.join(gpa, ".", segments.items[0 .. segments.items.len - 1]);
+        items.appendAssumeCapacity(.{ .visible = visible, .package = package, .original = original });
+    }
+    return .{ .items = try items.toOwnedSlice(gpa), .wildcard = wildcard };
+}
+
+/// The written name of a simple user type, type arguments allowed: `Base`
+/// or `Base<Int>`, not `a.Base` and not an annotated type.
+fn userTypeHead(node: ts.Node, source: []const u8) ?[]const u8 {
+    if (!kind(node, "user_type")) return null;
+    var name: ?[]const u8 = null;
+    var parts = node.namedChildren();
+    while (parts.next()) |part| {
+        if (isComment(part) or kind(part, "type_arguments")) continue;
+        if (!kind(part, "identifier") or name != null) return null;
+        name = identifierText(part, source);
+    }
+    return name;
+}
+
+fn firstNamedNonComment(node: ts.Node) ?ts.Node {
+    var parts = node.namedChildren();
+    while (parts.next()) |part| {
+        if (!isComment(part)) return part;
+    }
+    return null;
+}
+
+/// The names a declaration's `type_parameters` introduce.
+fn addTypeParameterNames(names: *NameSet, gpa: Allocator, declaration: ts.Node, source: []const u8) !void {
+    const params = child(declaration, "type_parameters") orelse return;
+    var items = params.namedChildren();
+    while (items.next()) |item| {
+        if (kind(item, "type_parameter")) try addNodeName(names, gpa, child(item, "identifier"), source);
+    }
+}
+
+/// The name a classifier declaration in a class body introduces, `""` when it
+/// declares none, and `null` when its name cannot be recovered.
+fn nestedClassifierName(node: ts.Node, source: []const u8) ?[]const u8 {
+    if (kind(node, "class_declaration") or kind(node, "object_declaration")) {
+        const id = node.childByFieldName("name") orelse return null;
+        return identifierText(id, source);
+    }
+    if (kind(node, "companion_object")) {
+        const id = node.childByFieldName("name") orelse return "Companion";
+        return identifierText(id, source);
+    }
+    if (kind(node, "type_alias")) {
+        const id = node.childByFieldName("type") orelse child(node, "identifier") orelse return null;
+        return identifierText(id, source);
+    }
+    return "";
+}
+
+/// What a subclass of this type inherits for rule 1 lookups: its nested
+/// classifier names and its superclass candidates (ADR 023 rule 1).
+const ChainData = struct {
+    nested: [][]u8 = &.{},
+    nested_complete: bool = true,
+    supers: []kotlin_scope.SuperRef = &.{},
+    supers_known: bool = true,
+
+    fn deinit(self: *ChainData, gpa: Allocator) void {
+        for (self.nested) |name| gpa.free(name);
+        if (self.nested.len > 0) gpa.free(self.nested);
+        for (self.supers) |*super| super.deinit(gpa);
+        if (self.supers.len > 0) gpa.free(self.supers);
+        self.* = .{};
+    }
+};
+
+fn extractChainData(
+    gpa: Allocator,
+    node: ts.Node,
+    type_kind: kotlin_scope.TypeKind,
+    source: []const u8,
+    imports: ImportSet,
+) Allocator.Error!ChainData {
+    var nested: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (nested.items) |name| gpa.free(name);
+        nested.deinit(gpa);
+    }
+    var nested_complete = true;
+    var has_secondary = false;
+    if (child(node, "class_body")) |body| {
+        var items = body.namedChildren();
+        while (items.next()) |item| {
+            if (kind(item, "secondary_constructor")) has_secondary = true;
+            const name = nestedClassifierName(item, source) orelse {
+                nested_complete = false;
+                continue;
+            };
+            if (name.len == 0) continue;
+            try nested.ensureUnusedCapacity(gpa, 1);
+            nested.appendAssumeCapacity(try gpa.dupe(u8, name));
+        }
+    }
+
+    var supers: std.ArrayList(kotlin_scope.SuperRef) = .empty;
+    errdefer {
+        for (supers.items) |*super| super.deinit(gpa);
+        supers.deinit(gpa);
+    }
+    var supers_known = true;
+    const may_extend = type_kind == .class or type_kind == .object;
+    const specifiers_node = if (may_extend) child(node, "delegation_specifiers") else null;
+    if (specifiers_node) |specifiers| {
+        // A class supertype is invoked as a constructor unless the class
+        // declares secondary constructors only; then a bare type may be one.
+        const bare_may_be_class = type_kind == .class and
+            child(node, "primary_constructor") == null and has_secondary;
+        var own_names: NameSet = .empty;
+        defer own_names.deinit(gpa);
+        try addTypeParameterNames(&own_names, gpa, node, source);
+        for (nested.items) |name| try own_names.put(gpa, name, {});
+
+        var items = specifiers.namedChildren();
+        while (items.next()) |specifier| {
+            if (!kind(specifier, "delegation_specifier")) continue;
+            const type_node = if (child(specifier, "constructor_invocation")) |invocation|
+                firstNamedNonComment(invocation)
+            else if (child(specifier, "explicit_delegation") != null or !bare_may_be_class)
+                continue
+            else blk: {
+                var parts = specifier.namedChildren();
+                while (parts.next()) |part| {
+                    if (!isComment(part) and !kind(part, "annotation")) break :blk part;
+                }
+                break :blk null;
+            };
+            const name = if (type_node) |written| userTypeHead(written, source) else null;
+            const head = name orelse {
+                supers_known = false;
+                continue;
+            };
+            if (own_names.contains(head)) {
+                supers_known = false;
+                continue;
+            }
+            const bound = imports.binding(head) catch {
+                supers_known = false;
+                continue;
+            };
+            try supers.ensureUnusedCapacity(gpa, 1);
+            var super: kotlin_scope.SuperRef = .{ .name = try gpa.dupe(u8, head) };
+            errdefer super.deinit(gpa);
+            if (bound) |binding| {
+                super.import_package = try gpa.dupe(u8, binding.package);
+                super.import_name = try gpa.dupe(u8, binding.original);
+            }
+            supers.appendAssumeCapacity(super);
+        }
+    }
+
+    const owned_supers = try supers.toOwnedSlice(gpa);
+    errdefer {
+        for (owned_supers) |*super| super.deinit(gpa);
+        gpa.free(owned_supers);
+    }
+    return .{
+        .nested = try nested.toOwnedSlice(gpa),
+        .nested_complete = nested_complete,
+        .supers = owned_supers,
+        .supers_known = supers_known,
+    };
 }
 
 fn extractClassInventory(
@@ -480,6 +718,8 @@ pub fn extractUnitInventory(
         gpa.free(pkg_res.name);
         return .{ .parse_clean = false, .opens_scope = true };
     }
+    var imports = try explicitImports(gpa, root, source);
+    defer imports.deinit(gpa);
 
     var types: std.ArrayList(kotlin_scope.TopLevelType) = .empty;
     errdefer {
@@ -601,15 +841,24 @@ pub fn extractUnitInventory(
             }
 
             try types.ensureUnusedCapacity(gpa, 1);
-            types.appendAssumeCapacity(.{
-                .name = try gpa.dupe(u8, name),
-                .kind = tkind,
-                .visibility = vis,
-                .annotated = ann,
-                .has_supertypes = has_supertypes,
-                .eligible = eligible,
-                .ordinary_final_class = ordinary_final,
-            });
+            {
+                var chain = try extractChainData(gpa, node, tkind, source, imports);
+                errdefer chain.deinit(gpa);
+                const type_name = try gpa.dupe(u8, name);
+                types.appendAssumeCapacity(.{
+                    .name = type_name,
+                    .kind = tkind,
+                    .visibility = vis,
+                    .annotated = ann,
+                    .has_supertypes = has_supertypes,
+                    .eligible = eligible,
+                    .ordinary_final_class = ordinary_final,
+                    .nested_names = chain.nested,
+                    .nested_complete = chain.nested_complete,
+                    .superclasses = chain.supers,
+                    .superclasses_known = chain.supers_known,
+                });
+            }
             // Classifier also competes as a bare callable (constructor / invoke).
             try callables.ensureUnusedCapacity(gpa, 1);
             callables.appendAssumeCapacity(.{
@@ -764,11 +1013,275 @@ pub fn extractUnitInventory(
     return inventory;
 }
 
-pub fn analyze(builder: *contract.BatchBuilder, input: contract.FrontendInput, tree: ts.Tree) !void {
+/// What the analysis context settled for one written type name, as a
+/// top-level function (`owner` empty) or a method of the top-level type
+/// `owner` sees it (ADR 023 rule 1).
+pub const TypeAnswer = union(enum) {
+    /// The top-level type of this name declared in the analyzed unit.
+    local,
+    external: contract.ExternalTarget,
+    unresolved: []const u8,
+};
+
+pub const TypeQuery = struct {
+    owner: []const u8,
+    name: []const u8,
+};
+
+pub const TypeResolution = struct {
+    owner: []const u8,
+    name: []const u8,
+    answer: TypeAnswer,
+};
+
+/// Repository context for one Kotlin unit. Only a unit of an explicit closed
+/// JVM root is `scoped`; any other unit keeps ADR 017 behavior and records no
+/// signature type claim.
+pub const Context = struct {
+    scoped: bool = false,
+    types: []const TypeResolution = &.{},
+    /// Units the answers read: every external target's provider.
+    dependencies: []const contract.DraftDependency = &.{},
+
+    pub const empty: Context = .{};
+
+    fn answer(self: Context, owner: []const u8, name: []const u8) ?TypeAnswer {
+        for (self.types) |entry| {
+            if (eql(u8, entry.owner, owner) and eql(u8, entry.name, name)) return entry.answer;
+        }
+        return null;
+    }
+};
+
+/// A parameter or return type written as one simple name, `T` or `T?`.
+const WrittenType = struct {
+    name: []const u8,
+    /// The whole written type, nullability marker included.
+    node: ts.Node,
+};
+
+fn simpleWrittenType(node: ts.Node, source: []const u8) ?WrittenType {
+    const inner = if (kind(node, "nullable_type")) blk: {
+        var single: ?ts.Node = null;
+        var parts = node.namedChildren();
+        while (parts.next()) |part| {
+            if (isComment(part)) continue;
+            if (single != null) return null;
+            single = part;
+        }
+        break :blk single orelse return null;
+    } else node;
+    if (!kind(inner, "user_type")) return null;
+    var name: ?[]const u8 = null;
+    var parts = inner.namedChildren();
+    while (parts.next()) |part| {
+        if (isComment(part)) continue;
+        if (!kind(part, "identifier") or name != null) return null;
+        name = identifierText(part, source);
+    }
+    return .{ .name = name orelse return null, .node = node };
+}
+
+fn parameterTypeNode(parameter: ts.Node) ?ts.Node {
+    const colon = child(parameter, ":") orelse return null;
+    var parts = parameter.namedChildren();
+    while (parts.next()) |part| {
+        if (part.startByte() < colon.endByte() or isComment(part)) continue;
+        return part;
+    }
+    return null;
+}
+
+fn returnTypeNode(function: ts.Node) ?ts.Node {
+    var after_parameters = false;
+    var after_colon = false;
+    var i: u32 = 0;
+    while (function.childAt(i)) |item| : (i += 1) {
+        if (kind(item, "function_value_parameters")) {
+            after_parameters = true;
+            continue;
+        }
+        if (!after_parameters) continue;
+        if (!after_colon) {
+            if (kind(item, ":")) after_colon = true;
+            if (kind(item, "function_body")) return null;
+            continue;
+        }
+        if (item.isNamed() and !isComment(item)) return item;
+    }
+    return null;
+}
+
+/// The parameter and return types of `function`, in source order.
+fn signatureTypeNodes(function: ts.Node, out: *std.ArrayList(ts.Node), gpa: Allocator) !void {
+    if (child(function, "function_value_parameters")) |parameters| {
+        var items = parameters.namedChildren();
+        while (items.next()) |item| {
+            if (!kind(item, "parameter")) continue;
+            if (parameterTypeNode(item)) |written| try out.append(gpa, written);
+        }
+    }
+    if (returnTypeNode(function)) |written| try out.append(gpa, written);
+}
+
+/// Every simple written type name in a signature of a function this unit may
+/// cover, with the top-level type it is written in. A superset: the analysis
+/// context settles each, and the frontend asks only for the covered ones.
+pub fn signatureTypeQueries(gpa: Allocator, root: ts.Node, source: []const u8) ![]TypeQuery {
+    var queries: std.ArrayList(TypeQuery) = .empty;
+    errdefer queries.deinit(gpa);
+    var written: std.ArrayList(ts.Node) = .empty;
+    defer written.deinit(gpa);
+    var forms = root.namedChildren();
+    while (forms.next()) |node| {
+        if (kind(node, "function_declaration")) {
+            try appendQueries(&queries, &written, gpa, node, "", source);
+            continue;
+        }
+        if (typeRole(node, source) == null) continue;
+        const owner = identifierText(node.childByFieldName("name") orelse continue, source);
+        const body = child(node, "class_body") orelse continue;
+        var members = body.namedChildren();
+        while (members.next()) |member| {
+            if (kind(member, "function_declaration")) try appendQueries(&queries, &written, gpa, member, owner, source);
+        }
+    }
+    return queries.toOwnedSlice(gpa);
+}
+
+fn appendQueries(
+    queries: *std.ArrayList(TypeQuery),
+    written: *std.ArrayList(ts.Node),
+    gpa: Allocator,
+    function: ts.Node,
+    owner: []const u8,
+    source: []const u8,
+) !void {
+    const name_node = function.childByFieldName("name") orelse return;
+    if (isExtension(function, name_node)) return;
+    written.clearRetainingCapacity();
+    try signatureTypeNodes(function, written, gpa);
+    outer: for (written.items) |node| {
+        const simple = simpleWrittenType(node, source) orelse continue;
+        for (queries.items) |seen| {
+            if (eql(u8, seen.owner, owner) and eql(u8, seen.name, simple.name)) continue :outer;
+        }
+        try queries.append(gpa, .{ .owner = owner, .name = simple.name });
+    }
+}
+
+/// The names that shadow a top-level type inside a covered type's methods:
+/// its type parameters, and the classifiers it and its companion object
+/// declare (ADR 023 rule 1). Inherited ones are the context's to settle.
+const OwnerScope = struct {
+    name: []const u8,
+    type_parameters: NameSet = .empty,
+    nested: NameSet = .empty,
+
+    fn collect(gpa: Allocator, node: ts.Node, name: []const u8, source: []const u8) !OwnerScope {
+        var result: OwnerScope = .{ .name = name };
+        errdefer result.deinit(gpa);
+        try addTypeParameterNames(&result.type_parameters, gpa, node, source);
+        const body = child(node, "class_body") orelse return result;
+        var items = body.namedChildren();
+        while (items.next()) |item| {
+            const nested = nestedClassifierName(item, source) orelse continue;
+            if (nested.len > 0) try result.nested.put(gpa, nested, {});
+            if (!kind(item, "companion_object")) continue;
+            const companion_body = child(item, "class_body") orelse continue;
+            var companion_items = companion_body.namedChildren();
+            while (companion_items.next()) |companion_item| {
+                const inner = nestedClassifierName(companion_item, source) orelse continue;
+                if (inner.len > 0) try result.nested.put(gpa, inner, {});
+            }
+        }
+        return result;
+    }
+
+    fn deinit(self: *OwnerScope, gpa: Allocator) void {
+        self.type_parameters.deinit(gpa);
+        self.nested.deinit(gpa);
+    }
+};
+
+const signature_type_fact = "the written signature type names a top-level Kotlin classifier of the explicit closed JVM root (ADR 023 rule 1)";
+
+/// `REFERENCES` from a covered callable to each simple written type in its
+/// signature, settled locally for shadowing names and by the context otherwise.
+fn recordSignatureTypes(
+    builder: *contract.BatchBuilder,
+    from: Callable,
+    owner: ?*const OwnerScope,
+    context: Context,
+    type_indices: *const std.StringHashMapUnmanaged(u32),
+    source: []const u8,
+) !void {
+    if (!context.scoped) return;
+    const from_index = from.index orelse return;
+    var callable_parameters: NameSet = .empty;
+    defer callable_parameters.deinit(builder.gpa);
+    try addTypeParameterNames(&callable_parameters, builder.gpa, from.node, source);
+    var written: std.ArrayList(ts.Node) = .empty;
+    defer written.deinit(builder.gpa);
+    try signatureTypeNodes(from.node, &written, builder.gpa);
+
+    for (written.items) |node| {
+        const simple = simpleWrittenType(node, source) orelse continue;
+        const answer: TypeAnswer = blk: {
+            if (callable_parameters.contains(simple.name)) {
+                break :blk .{ .unresolved = "a type parameter of this Kotlin callable shadows the written type name" };
+            }
+            if (owner) |scope| {
+                if (scope.type_parameters.contains(simple.name)) {
+                    break :blk .{ .unresolved = "a type parameter of the enclosing Kotlin type shadows the written type name" };
+                }
+                if (scope.nested.contains(simple.name)) {
+                    break :blk .{ .unresolved = "a classifier nested in the enclosing Kotlin type or its companion object shadows the written type name" };
+                }
+            }
+            break :blk context.answer(if (owner) |scope| scope.name else "", simple.name) orelse
+                .{ .unresolved = "the analysis context did not settle this Kotlin type name" };
+        };
+        var relationship: contract.DraftRelationship = .{
+            .kind = .references,
+            .source = .{ .entity = from_index },
+            .target = undefined,
+            .evidence = evidenceOf(builder.unit, node, try builder.dupe(node.text(source))),
+            .resolution = .{ .fact = .{ .method = signature_type_fact } },
+        };
+        switch (answer) {
+            .local => if (type_indices.get(simple.name)) |index| {
+                relationship.target = .{ .local = index };
+            } else {
+                relationship.target = .{ .designator = .{ .name = try builder.dupe(simple.name) } };
+                relationship.resolution = .{ .unresolved = .{
+                    .missing = .target_entity,
+                    .explanation = "the Kotlin type this unit declares under the name is outside the covered declaration slice",
+                } };
+            },
+            .external => |target| relationship.target = .{ .external = target },
+            .unresolved => |reason| {
+                relationship.target = .{ .designator = .{ .name = try builder.dupe(simple.name) } };
+                relationship.resolution = .{ .unresolved = .{ .missing = .target_entity, .explanation = reason } };
+            },
+        }
+        try builder.addRelationship(relationship);
+    }
+}
+
+pub fn analyze(
+    builder: *contract.BatchBuilder,
+    input: contract.FrontendInput,
+    tree: ts.Tree,
+    context: Context,
+) !void {
     const root = tree.root();
     if (root.hasError()) {
         try builder.addDiagnostic(.analysis_failed, "the Kotlin source unit does not parse cleanly");
         return;
+    }
+    for (context.dependencies) |dependency| {
+        try builder.addDependency(dependency.provider, dependency.reason);
     }
     const source = input.unit.bytes;
     const package = if (child(root, "package_header")) |header|
@@ -798,22 +1311,46 @@ pub fn analyze(builder: *contract.BatchBuilder, input: contract.FrontendInput, t
             .{name},
         ));
     }
+    var type_indices: std.StringHashMapUnmanaged(u32) = .empty;
+    defer type_indices.deinit(builder.gpa);
+    var sites: std.ArrayList(SignatureSite) = .empty;
+    defer sites.deinit(builder.gpa);
     types = root.namedChildren();
     while (types.next()) |node| {
         const role = typeRole(node, source) orelse continue;
         const name = identifierText(node.childByFieldName("name").?, source);
         if (type_counts.get(name).? != 1) continue;
         const index = try addDefinition(builder, node, name, role, null, null, package, source);
+        try type_indices.put(builder.gpa, name, index);
         if (child(node, "primary_constructor") != null) try unsupported.note(builder, "primary_constructor");
         if (child(node, "class_body")) |body| {
-            try analyzeScope(builder, body, .{ .name = name, .index = index, .node = node }, package, source, &unsupported, &bindings);
+            try analyzeScope(builder, body, .{ .name = name, .index = index, .node = node }, package, source, &unsupported, &bindings, &sites);
         }
     }
-    try analyzeScope(builder, root, null, package, source, &unsupported, &bindings);
+    try analyzeScope(builder, root, null, package, source, &unsupported, &bindings, &sites);
+
+    // Signatures are read once every covered type has its index, so a
+    // method can reference a type the unit declares further down.
+    for (sites.items) |site| {
+        if (site.owner) |owner_node| {
+            var owner = try OwnerScope.collect(builder.gpa, owner_node.node, owner_node.name, source);
+            defer owner.deinit(builder.gpa);
+            try recordSignatureTypes(builder, site.callable, &owner, context, &type_indices, source);
+        } else {
+            try recordSignatureTypes(builder, site.callable, null, context, &type_indices, source);
+        }
+    }
     if (builder.entities.items.len == 0) {
         try builder.addDiagnostic(.confirmed_absence, "the parsed unit declares no covered Kotlin definition");
     }
 }
+
+/// A covered callable whose signature types are recorded after the unit's
+/// definitions, with the top-level type it is declared in.
+const SignatureSite = struct {
+    callable: Callable,
+    owner: ?Container,
+};
 
 fn analyzeScope(
     builder: *contract.BatchBuilder,
@@ -823,6 +1360,7 @@ fn analyzeScope(
     source: []const u8,
     unsupported: *Unsupported,
     bindings: *const UnitBindings,
+    sites: *std.ArrayList(SignatureSite),
 ) !void {
     var keys: std.StringHashMapUnmanaged(usize) = .empty;
     defer keys.deinit(builder.gpa);
@@ -863,6 +1401,7 @@ fn analyzeScope(
     if (container) |owner| try scope_calls.collect(builder.gpa, owner.node, scope, callables.items, source);
     for (callables.items) |callable| {
         if (callable.index == null) continue;
+        try sites.append(builder.gpa, .{ .callable = callable, .owner = container });
         try recordCalls(builder, callable, container != null, &scope_calls, bindings, source, unsupported);
     }
 }
@@ -1868,7 +2407,7 @@ fn testBatch(source: []const u8) !contract.BatchBuilder {
     const unit: contract.SourceUnit = .{ .id = @enumFromInt(1), .path = "Sample.kt", .language = .kotlin, .bytes = source };
     var builder = contract.BatchBuilder.init(testing.allocator, unit.id, capabilities);
     errdefer builder.deinit();
-    try analyze(&builder, .{ .unit = unit }, tree);
+    try analyze(&builder, .{ .unit = unit }, tree, .empty);
     return builder;
 }
 
@@ -2423,4 +2962,173 @@ test "Kotlin inventory captures empty surfaces, blockers, and final-class eligib
         }
     }
     try testing.expect(seen_top and seen_ov and seen_priv and seen_prop and seen_ext);
+}
+
+fn testScopedBatch(source: []const u8, context: Context) !contract.BatchBuilder {
+    var parser = try ts.Parser.init(.kotlin);
+    defer parser.deinit();
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+    const unit: contract.SourceUnit = .{ .id = @enumFromInt(1), .path = "Sample.kt", .language = .kotlin, .bytes = source };
+    var builder = contract.BatchBuilder.init(testing.allocator, unit.id, capabilities);
+    errdefer builder.deinit();
+    try analyze(&builder, .{ .unit = unit }, tree, context);
+    return builder;
+}
+
+/// The `REFERENCES` drafts whose evidence text is `written`.
+fn referencesWritten(builder: contract.BatchBuilder, written: []const u8, out: *std.ArrayList(contract.DraftRelationship)) !void {
+    for (builder.relationships.items) |relationship| {
+        if (relationship.kind != .references) continue;
+        if (eql(u8, relationship.evidence.text, written)) try out.append(testing.allocator, relationship);
+    }
+}
+
+test "Kotlin signature types resolve T and T? alike and leave shadowing names to local syntax" {
+    const source =
+        \\package app
+        \\
+        \\fun plain(p: Pixel): Pixel? = p
+        \\
+        \\fun <Pixel> shadowed(p: Pixel?): Pixel = p!!
+        \\
+        \\fun skipped(a: List<Pixel>, b: lib.Pixel, c: Pixel??, d: () -> Pixel) {}
+        \\
+        \\class Holder<Q> {
+        \\    class Nested
+        \\    companion object {
+        \\        class FromCompanion
+        \\    }
+        \\    fun owned(a: Q, b: Nested, c: FromCompanion?, d: Local): Pixel = Pixel()
+        \\}
+        \\
+        \\class Local
+    ;
+    const pixel: contract.ExternalTarget = .{ .entity = @enumFromInt(41), .provider = @enumFromInt(7) };
+    const answers = [_]TypeResolution{
+        .{ .owner = "", .name = "Pixel", .answer = .{ .external = pixel } },
+        .{ .owner = "Holder", .name = "Pixel", .answer = .{ .external = pixel } },
+        .{ .owner = "Holder", .name = "Local", .answer = .local },
+        // Local syntax must win even where the context would answer.
+        .{ .owner = "Holder", .name = "Nested", .answer = .{ .external = pixel } },
+        .{ .owner = "Holder", .name = "Q", .answer = .{ .external = pixel } },
+    };
+    var batch = try testScopedBatch(source, .{
+        .scoped = true,
+        .types = &answers,
+        .dependencies = &.{.{ .provider = @enumFromInt(7), .reason = "test provider" }},
+    });
+    defer batch.deinit();
+
+    var found: std.ArrayList(contract.DraftRelationship) = .empty;
+    defer found.deinit(testing.allocator);
+
+    // `Pixel` and `Pixel?` reach one declaration; the evidence keeps `?`.
+    try referencesWritten(batch, "Pixel", &found);
+    try referencesWritten(batch, "Pixel?", &found);
+    var external: usize = 0;
+    var shadowed: usize = 0;
+    for (found.items) |relationship| switch (relationship.target) {
+        .external => |target| {
+            try testing.expectEqual(pixel.entity, target.entity);
+            try testing.expect(relationship.resolution.isFact());
+            external += 1;
+        },
+        .designator => |designator| {
+            try testing.expectEqualStrings("Pixel", designator.name);
+            try testing.expect(std.mem.indexOf(u8, relationship.resolution.unresolved.explanation, "type parameter of this Kotlin callable") != null);
+            shadowed += 1;
+        },
+        .local => return error.TestUnexpectedResult,
+    };
+    // plain: `Pixel`, `Pixel?`; owned: return `Pixel`.
+    try testing.expectEqual(@as(usize, 3), external);
+    // shadowed: `Pixel?` and `Pixel`, both the type parameter.
+    try testing.expectEqual(@as(usize, 2), shadowed);
+
+    found.clearRetainingCapacity();
+    try referencesWritten(batch, "Nested", &found);
+    try referencesWritten(batch, "FromCompanion?", &found);
+    try testing.expectEqual(@as(usize, 2), found.items.len);
+    for (found.items) |relationship| {
+        try testing.expect(std.mem.indexOf(u8, relationship.resolution.unresolved.explanation, "nested in the enclosing Kotlin type or its companion") != null);
+    }
+    found.clearRetainingCapacity();
+    try referencesWritten(batch, "Q", &found);
+    try testing.expectEqual(@as(usize, 1), found.items.len);
+    try testing.expect(std.mem.indexOf(u8, found.items[0].resolution.unresolved.explanation, "type parameter of the enclosing Kotlin type") != null);
+
+    // A type the unit declares is a local target.
+    found.clearRetainingCapacity();
+    try referencesWritten(batch, "Local", &found);
+    try testing.expectEqual(@as(usize, 1), found.items.len);
+    try testing.expect(found.items[0].target == .local);
+
+    // Generic, qualified, doubly nullable and function types record nothing.
+    for ([_][]const u8{ "List<Pixel>", "lib.Pixel", "Pixel??", "() -> Pixel" }) |written| {
+        found.clearRetainingCapacity();
+        try referencesWritten(batch, written, &found);
+        try testing.expectEqual(@as(usize, 0), found.items.len);
+    }
+    try testing.expectEqual(@as(usize, 1), batch.dependencies.items.len);
+
+    // Outside an explicit closed root nothing is recorded.
+    var unscoped = try testBatch(source);
+    defer unscoped.deinit();
+    for (unscoped.relationships.items) |relationship| {
+        try testing.expect(relationship.kind != .references);
+    }
+}
+
+test "Kotlin inventory records nested classifiers and the superclass candidates a subclass inherits from" {
+    var inv = try testInventory(
+        \\package app
+        \\
+        \\import lib.Base as Root
+        \\import lib.Other
+        \\import lib.Other
+        \\
+        \\open class Holder : Root(), Iface {
+        \\    class Nested
+        \\    object Single
+        \\    interface Shape
+        \\    companion object Named {
+        \\        class Hidden
+        \\    }
+        \\}
+        \\
+        \\class Secondary : Plain, Iface by impl {
+        \\    constructor() : super()
+        \\}
+        \\
+        \\class Ambiguous : Other()
+        \\
+        \\class Qualified : lib.Base()
+        \\
+        \\object Single : Plain()
+        \\
+        \\interface Iface : Root
+    );
+    defer inv.deinit(testing.allocator);
+
+    const holder = inv.findType("Holder").?;
+    try testing.expectEqual(@as(usize, 4), holder.nested_names.len);
+    for ([_][]const u8{ "Nested", "Single", "Shape", "Named" }) |name| try testing.expect(holder.declaresNested(name));
+    // A companion's own nested classifiers are not inherited.
+    try testing.expect(!holder.declaresNested("Hidden"));
+    try testing.expect(holder.superclasses_known);
+    try testing.expectEqual(@as(usize, 1), holder.superclasses.len);
+    try testing.expectEqualStrings("Root", holder.superclasses[0].name);
+    try testing.expectEqualStrings("lib", holder.superclasses[0].import_package.?);
+    try testing.expectEqualStrings("Base", holder.superclasses[0].import_name.?);
+
+    // Secondary constructors only: a bare supertype may be the superclass.
+    const secondary = inv.findType("Secondary").?;
+    try testing.expectEqual(@as(usize, 1), secondary.superclasses.len);
+    try testing.expectEqualStrings("Plain", secondary.superclasses[0].name);
+    try testing.expect(secondary.superclasses[0].import_package == null);
+
+    try testing.expect(!inv.findType("Ambiguous").?.superclasses_known);
+    try testing.expect(!inv.findType("Qualified").?.superclasses_known);
+    try testing.expectEqual(@as(usize, 0), inv.findType("Iface").?.superclasses.len);
 }

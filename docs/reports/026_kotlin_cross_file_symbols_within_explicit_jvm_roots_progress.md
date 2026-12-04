@@ -699,3 +699,157 @@ inspection:
   callers stay inside the root: `PaletteDMG` and `PaletteCGB` extend the
   same-package `Palette`, which declares no nested classifier, and the
   other callers implement interfaces or declare no supertype.
+
+## Stage 2: Inter-File Type References And Provider Invalidation, 2026-12-04
+
+Status: implemented on `dev` and awaiting review. Base `59ef7eb` (rule 1
+amendment).
+
+### What changed
+
+- **Rule 1 resolver.** The new `src/frontends/kotlin_types.zig` answers each
+  simple written signature type of a unit in an explicit closed root before
+  the frontend runs, in this order:
+  1. **Root closure.** The verdict is computed as the reader sees it: its own
+     fresh inventory replaces its unsettled graph freshness, and a fixed
+     blocker precedence keeps the verdict independent of membership order.
+  2. **Inherited nested classifiers (methods only).** The walk follows the
+     enclosing type's superclass chain through the inventories of the units
+     that declare each class. A superclass outside the root, an ambiguous
+     import of a superclass name, or a qualified superclass name leaves the
+     lookup unresolved. Interfaces end a branch.
+  3. **Explicit import.** An import that cannot be settled stays unresolved:
+     a competing import, a package the root does not declare, or a path
+     whose parent is a top-level type of the root (a possible nested
+     classifier).
+  4. **Same package.** No match falls back to a wildcard or library reason.
+
+  A unique, eligible match becomes `.local` for the reader's own unit, or an
+  `.external` target with a provider dependency. That target is the current
+  `frontend.kotlin` definition of the provider unit. Every lookup first
+  records a name hint (`scope/package/name`), and a unit with any signature
+  type registers as a scope reader.
+- **Frontend.** `kotlin.analyze` now takes a `Context`. A unit outside a root
+  gets `Context.empty` and records no signature claim, so ADR 017 behavior is
+  unchanged. The frontend settles callable and owner type parameters, and
+  classifiers nested in the owner or its companion, before it reads the
+  context. It accepts `user_type` with one identifier, or a `nullable_type`
+  wrapping one. Evidence spans the whole written type, so `Pixel?` keeps its
+  `?`. Generic, qualified, function, annotated and `T??` types record nothing.
+  Signature references are emitted after all of the unit's definitions, so
+  definition order is unchanged. `capabilities` now lists `.references` and
+  describes rule 1 coverage.
+- **Inventory and invalidation.** Each top-level type records its nested
+  classifier names (its companion object included) and its superclass
+  candidates with their import binding. `aspectsOf` adds `type_nested` and
+  `type_super` aspects and puts the type kind and chain completeness in
+  `top_type`. `Upkeep` maps the new kinds to name keys.
+- **A dependency removed during the work.** I first made a reader depend on
+  the unit that kept its root open. A mutation run showed it redundant: a
+  changed unit is stale only during its own analysis, and analyzing,
+  removing or repairing a blocking unit changes root aspects that wake every
+  scope reader. The dependency would only have reanalyzed readers when a
+  still-broken unit was edited, so it was dropped.
+
+Files: `src/frontends/{kotlin,kotlin_scope,kotlin_types,root}.zig`,
+`src/root.zig`, `tests/vertical_slice_test.zig`, `MEMORY.md`.
+
+### Tests
+
+- `kotlin.zig`:
+  - "Kotlin signature types resolve T and T? alike and leave shadowing names
+    to local syntax" covers:
+    - `Pixel`, `Pixel?` and a method return all reaching one external target;
+    - `<Pixel> shadowed(p: Pixel?)`, an owner type parameter, and a nested
+      or companion classifier overriding a context answer;
+    - a same-unit local target;
+    - no claim for generic, qualified, `??` and function types, or outside a
+      root.
+  - "Kotlin inventory records nested classifiers and the superclass
+    candidates a subclass inherits from" covers alias-bound, bare
+    secondary-constructor, ambiguous-import and qualified superclasses, and
+    shows that a companion's nested classifiers are not inherited.
+- `vertical_slice_test.zig`:
+  - "Kotlin rule 1 signature references agree with every compiler-labeled
+    fixture query" reads `labeled_queries.json` and checks all 16 rule 1
+    labels. For each written symbol it checks the target path, role, name
+    and line, or the designator and reason fragment. It also checks that
+    each root's reader depends on its own provider and not on the other
+    root's.
+  - "Kotlin signature references match a fresh index across provider,
+    closure, chain and root edits" compares every Kotlin `REFERENCES` claim
+    with a fresh index after each step. The comparison covers source and
+    target by path and name, resolution, reason, freshness, and evidence
+    range and text. The steps are:
+    - a provider body edit, with the provider's identity preserved;
+    - a nested classifier added to a superclass in its own file, and removed;
+    - a provider renamed away, then renamed back in place, which only the
+      name hint can wake;
+    - the provider removed and added back;
+    - a competing declaration in the package;
+    - a broken sibling and its repair;
+    - the reader and its provider edited in one scan;
+    - the provider moved to the other root and back;
+    - an import edit, with the superclass changed to `Exception()`.
+  - The Stage 1 fixture test now requires ADR 017 calls unchanged, zero
+    references without roots, and some rule 1 facts with them.
+  - The moved-reader test now notes that the provider, which writes `Int`,
+    remains a reader of its own root.
+- `frontends/root.zig`: the `checkAllAllocationFailures` probe now also covers
+  chain data, chain aspects and `Resolver.context` (4 answers) at every
+  allocation.
+- Mutation checks, each run and reverted:
+  - skipping the inherited-classifier walk fails both new vertical-slice
+    tests;
+  - dropping name hints fails the parity test;
+  - dropping `type_nested` aspects fails the parity test.
+
+### Verification
+
+- `./scripts/check-zig-version.sh`: 0.16.0.
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test --summary all`: 22/22 steps, 467/469 tests passed
+  (2 skipped).
+- `zig build test-mcp preview-gate --summary all`: 25/25 steps, 95/96 tests
+  passed (1 skipped). The scoped MCP recovery tests on `KotlinRootsTree`
+  (one-shot and sticky) now exercise a cross-file rule 1 fact and pass
+  against the fresh-index oracle.
+
+### Real-project labels on `gameboy-lib`
+
+`semidx-mcp --root <clone> --kotlin-closed-root gameboy-lib/src/main/kotlin`
+(ReleaseSafe build) with outgoing `semidx_references` from each labeled
+caller:
+
+- **G01–G12:** each is a `fact` on the expected declaration (`Instruction`,
+  `SpritePosition`, `VSyncListener`, `Color` ×4, `Pixel` ×3, `Register`).
+  G07 and G08 pass through the walk over `Palette`.
+- **G13:** each `renderPixel` has a second `Pixel` fact. Its evidence spans
+  columns 46–52, the six characters of `Pixel?`. That makes 15 of 15
+  eligible positives.
+- **G14 (`Int`):** `unresolved`. The reason is the library fallback in
+  `InstructionsPool.kt`, and the wildcard reason in `InstructionsPoolImpl.kt`,
+  which has wildcard imports.
+- **G15 (`ModeEnum`):** `unresolved` (a classifier nested in the enclosing
+  type).
+- **G16 and G17:** no claim (`Buffer<Byte>` and `Array<SpritePosition?>` are
+  outside coverage). The callers resolve as methods.
+- **First-scan cost.** The first sync analyzes 260 times for 183 units: 77
+  readers analyzed before later units are read again once. Startup to the
+  first sync response takes 0.09 s with the option and 0.05 s without it.
+
+### Exit criteria and remaining scope
+
+- Explicit-import (`Alias`, `Alias?`) and same-package (`PeerFinal`,
+  `PeerFinal?`) fixtures resolve to the compiler-confirmed providers. The
+  type-parameter, nested-classifier and out-of-root-superclass negatives stay
+  unresolved. `compilation_b` resolves to its own `Token` and does not depend
+  on `compilation_a`.
+- **Conservative outcomes, recorded as residual coverage gaps:**
+  - in a type whose superclass is outside the root (for example
+    `Exception()`), every name stays unresolved;
+  - a private same-file provider stays unresolved;
+  - `T??` records no claim.
+- **Deferred to Stage 5 per the plan:** the capability matrix, `SPEC.md` and
+  corpus totals. `MEMORY.md` gained one line for the opt-in behavior.
+- **Not started:** Stage 3.

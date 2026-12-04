@@ -25,6 +25,7 @@ pub const elixir = @import("elixir.zig");
 pub const elixir_modules = @import("elixir_modules.zig");
 pub const kotlin = @import("kotlin.zig");
 pub const kotlin_scope = @import("kotlin_scope.zig");
+pub const kotlin_types = @import("kotlin_types.zig");
 pub const swift = @import("swift.zig");
 
 const model = core.model;
@@ -232,11 +233,25 @@ pub const Analyzer = struct {
                 try elixir.analyze(builder, input, tree, context);
             },
             .kotlin => {
-                if (graph != null and self.kotlin_scope.scopeForPath(input.unit.path) != null) {
-                    const inv = try kotlin.extractUnitInventory(self.gpa, tree.root(), input.unit.bytes);
-                    try self.kotlin_scope.noteInventory(input.unit.id, inv);
+                var scratch = std.heap.ArenaAllocator.init(self.gpa);
+                defer scratch.deinit();
+                var context = kotlin.Context.empty;
+                if (graph) |repository| {
+                    if (self.kotlin_scope.scopeOfUnit(input.unit.id)) |scope_id| {
+                        const inv = try kotlin.extractUnitInventory(self.gpa, tree.root(), input.unit.bytes);
+                        try self.kotlin_scope.noteInventory(input.unit.id, inv);
+                        context = try kotlin_types.Resolver.context(
+                            &self.kotlin_scope,
+                            repository,
+                            scope_id,
+                            input.unit.id,
+                            tree.root(),
+                            input.unit.bytes,
+                            scratch.allocator(),
+                        );
+                    }
                 }
-                try kotlin.analyze(builder, input, tree);
+                try kotlin.analyze(builder, input, tree, context);
             },
             .swift => try swift.analyze(builder, input, tree),
         }
@@ -5915,7 +5930,7 @@ test "Swift signatures keep overload identities across body edits and report cha
 /// and a move to another root that drops the reader's hints.
 fn kotlinScopeOomProbe(
     gpa: Allocator,
-    graph: *const core.Graph,
+    graph: *core.Graph,
     units: [2]model.SourceUnitId,
     trees: [2]ts.Tree,
     sources: [2][]const u8,
@@ -5937,12 +5952,25 @@ fn kotlinScopeOomProbe(
         aspects.deinit(gpa);
     }
     try kotlin_scope.aspectsOf(graph, &scope, units[0], gpa, &aspects);
-    // Every string an aspect owns is exercised: package, name, and member.
+    // Every string an aspect owns is exercised: package, name, and member,
+    // the nested classifier and the import-bound superclass included.
     var member_aspects: usize = 0;
+    var chain_aspects: usize = 0;
     for (aspects.items) |aspect| {
         if (aspect.kind == .class_member and std.mem.eql(u8, aspect.member, "value")) member_aspects += 1;
+        if (aspect.kind == .type_nested or aspect.kind == .type_super) chain_aspects += 1;
     }
     try testing.expectEqual(@as(usize, 1), member_aspects);
+    try testing.expectEqual(@as(usize, 3), chain_aspects);
+
+    // The rule 1 lookups a reader's analysis makes, hints included.
+    {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const context = try kotlin_types.Resolver.context(&scope, graph, 0, units[1], trees[1].root(), sources[1], scratch.allocator());
+        try testing.expect(context.scoped);
+        try testing.expectEqual(@as(usize, 4), context.types.len);
+    }
 
     try scope.moveUnit(units[1], .kotlin, "mod_b/Reader.kt");
     try testing.expectEqual(@as(?kotlin_scope.ScopeId, 1), scope.scopeOfUnit(units[1]));
@@ -5955,14 +5983,21 @@ test "Kotlin closed-root bookkeeping that fails at any allocation leaks nothing"
     defer graph.deinit();
     const sources = [2][]const u8{
         \\package sample
-        \\class Token {
+        \\import other.Base as Root
+        \\open class Token : Root() {
+        \\    class Nested
+        \\    companion object {}
         \\    fun value(): String = "x"
         \\}
         \\fun top() {}
         \\
         ,
         \\package sample
-        \\fun read() {}
+        \\import sample.Token as Alias
+        \\fun read(t: Alias, p: Token?): Token = p!!
+        \\class Sub : Token() {
+        \\    fun keep(x: Alias): Nested? = null
+        \\}
         \\
         ,
     };

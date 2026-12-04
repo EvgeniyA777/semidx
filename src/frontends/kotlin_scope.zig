@@ -188,6 +188,22 @@ pub const TypeKind = enum {
     unclassified,
 };
 
+/// A superclass candidate as its declaring unit writes it, with the explicit
+/// import that binds the name there. Without an import the name is looked up
+/// in the declaring unit's package (ADR 023 rule 1).
+pub const SuperRef = struct {
+    name: []u8,
+    import_package: ?[]u8 = null,
+    import_name: ?[]u8 = null,
+
+    pub fn deinit(self: *SuperRef, gpa: Allocator) void {
+        gpa.free(self.name);
+        if (self.import_package) |pkg| gpa.free(pkg);
+        if (self.import_name) |orig| gpa.free(orig);
+        self.* = undefined;
+    }
+};
+
 pub const TopLevelType = struct {
     name: []u8,
     kind: TypeKind,
@@ -196,10 +212,33 @@ pub const TopLevelType = struct {
     has_supertypes: bool = false,
     eligible: bool = false,
     ordinary_final_class: bool = false,
+    /// Classifiers the type declares directly, its companion object included.
+    /// Inside a subclass these take precedence over package and import
+    /// lookups, whatever their visibility (ADR 023 rule 1).
+    nested_names: [][]u8 = &.{},
+    /// False when a nested declaration's name could not be recovered.
+    nested_complete: bool = true,
+    /// Supertypes that can be a superclass: a constructor invocation, or a bare
+    /// type in a class declared with secondary constructors only.
+    superclasses: []SuperRef = &.{},
+    /// False when a superclass candidate is not a simple name that the
+    /// declaring unit binds unambiguously, so the chain cannot be followed.
+    superclasses_known: bool = true,
 
     pub fn deinit(self: *TopLevelType, gpa: Allocator) void {
         gpa.free(self.name);
+        for (self.nested_names) |nested| gpa.free(nested);
+        if (self.nested_names.len > 0) gpa.free(self.nested_names);
+        for (self.superclasses) |*super| super.deinit(gpa);
+        if (self.superclasses.len > 0) gpa.free(self.superclasses);
         self.* = undefined;
+    }
+
+    pub fn declaresNested(self: *const TopLevelType, name: []const u8) bool {
+        for (self.nested_names) |nested| {
+            if (std.mem.eql(u8, nested, name)) return true;
+        }
+        return false;
     }
 };
 
@@ -609,6 +648,107 @@ pub const Scope = struct {
         return true;
     }
 
+    /// Root closure as a reader sees it while it is being analyzed: its own
+    /// graph freshness is not settled yet, so its fresh inventory stands in
+    /// for it. A unit that keeps the root open needs no dependency: its
+    /// analysis, removal or repair changes the root's aspects, which wake
+    /// every reader of the root.
+    pub fn readerClosure(
+        self: *const Scope,
+        graph: *const Graph,
+        scope_id: ScopeId,
+        reader: model.SourceUnitId,
+    ) ClosureBlocker {
+        if (scope_id >= self.roots.items.len) return .unconfigured;
+        if (self.root_unavailable[scope_id]) return .root_unavailable;
+        if (self.scan_blocked[scope_id]) return .scan_incomplete;
+
+        // The verdict must not depend on membership order, which removals
+        // permute, so the blocker listed first in `ClosureBlocker` wins.
+        var worst: ClosureBlocker = .closed;
+        for (self.scope_units[scope_id].items) |uid| {
+            const blocker: ClosureBlocker = blk: {
+                if (uid == reader) {
+                    const inv = self.inventories.getPtr(uid) orelse break :blk .unclosed_unit;
+                    break :blk if (inv.opens_scope) .unclosed_unit else .closed;
+                }
+                const rec = graph.unit(uid) orelse break :blk .closed;
+                if (!rec.isLive()) break :blk .closed;
+                if (rec.language == .java) break :blk .java_input;
+                if (rec.language != .kotlin) break :blk .closed;
+                if (rec.analysis() != .current) break :blk .pending_or_stale_unit;
+                const inv = self.inventories.getPtr(uid) orelse break :blk .unclosed_unit;
+                break :blk if (inv.opens_scope) .unclosed_unit else .closed;
+            };
+            if (blocker == .closed) continue;
+            if (worst == .closed or @intFromEnum(blocker) < @intFromEnum(worst)) worst = blocker;
+        }
+        return worst;
+    }
+
+    pub const TypeMatch = struct {
+        unit: model.SourceUnitId,
+        type: *const TopLevelType,
+        package: []const u8,
+    };
+
+    pub const TypeLookup = union(enum) {
+        unique: TypeMatch,
+        none,
+        /// More than one type-namespace declaration of the name.
+        competing,
+        /// A unit of the package cannot establish all of its declarations.
+        package_open: model.SourceUnitId,
+    };
+
+    /// The top-level type-namespace declarations of `name` in `package` within
+    /// one root. The caller establishes the root's closure first, so every
+    /// live Kotlin unit of the root has a current inventory.
+    pub fn lookupType(
+        self: *const Scope,
+        graph: *const Graph,
+        scope_id: ScopeId,
+        package: []const u8,
+        name: []const u8,
+    ) TypeLookup {
+        if (scope_id >= self.scope_units.len) return .none;
+        var found: ?TypeMatch = null;
+        var count: usize = 0;
+        var opener: ?model.SourceUnitId = null;
+        for (self.scope_units[scope_id].items) |uid| {
+            const rec = graph.unit(uid) orelse continue;
+            if (!rec.isLive() or rec.language != .kotlin) continue;
+            const inv = self.inventories.getPtr(uid) orelse continue;
+            if (!std.mem.eql(u8, inv.package, package)) continue;
+            if (inv.opens_package and lessOptionalUnit(uid, opener)) opener = uid;
+            for (inv.types) |*t| {
+                if (!std.mem.eql(u8, t.name, name)) continue;
+                count += 1;
+                found = .{ .unit = uid, .type = t, .package = inv.package };
+            }
+        }
+        if (opener) |uid| return .{ .package_open = uid };
+        if (count > 1) return .competing;
+        return if (found) |match| .{ .unique = match } else .none;
+    }
+
+    /// Whether any live Kotlin unit of the root declares `package`.
+    pub fn declaresPackage(
+        self: *const Scope,
+        graph: *const Graph,
+        scope_id: ScopeId,
+        package: []const u8,
+    ) bool {
+        if (scope_id >= self.scope_units.len) return false;
+        for (self.scope_units[scope_id].items) |uid| {
+            const rec = graph.unit(uid) orelse continue;
+            if (!rec.isLive() or rec.language != .kotlin) continue;
+            const inv = self.inventories.getPtr(uid) orelse continue;
+            if (std.mem.eql(u8, inv.package, package)) return true;
+        }
+        return false;
+    }
+
     pub fn noteScopeReader(self: *Scope, scope_id: ScopeId, unit: model.SourceUnitId) Allocator.Error!void {
         if (scope_id >= self.scope_readers.len) return;
         try appendUniqueUnit(self.gpa, &self.scope_readers[scope_id], unit);
@@ -703,6 +843,13 @@ fn removeUnit(list: *std.ArrayList(model.SourceUnitId), unit: model.SourceUnitId
     if (std.mem.indexOfScalar(model.SourceUnitId, list.items, unit)) |i| _ = list.swapRemove(i);
 }
 
+/// Orders unit ids with `null` last, so a concrete unit replaces none.
+fn lessOptionalUnit(a: ?model.SourceUnitId, b: ?model.SourceUnitId) bool {
+    const left = a orelse return false;
+    const right = b orelse return true;
+    return @intFromEnum(left) < @intFromEnum(right);
+}
+
 /// One exported Kotlin unit-inventory property used by `Upkeep` to compare
 /// unit state before and after edits, removals, and moves.
 pub const Aspect = struct {
@@ -710,10 +857,11 @@ pub const Aspect = struct {
     package: []const u8,
     name: []const u8,
     member: []const u8,
-    kind: enum { unit_scope, package_surface, top_type, top_callable, class_shape, class_member },
+    kind: enum { unit_scope, package_surface, top_type, top_callable, class_shape, class_member, type_nested, type_super },
     flag_a: bool = false,
     flag_b: bool = false,
     flag_c: bool = false,
+    flag_d: bool = false,
     count: u32 = 1,
 
     pub fn sameDescriptor(a: Aspect, b: Aspect) bool {
@@ -722,6 +870,7 @@ pub const Aspect = struct {
             a.flag_a == b.flag_a and
             a.flag_b == b.flag_b and
             a.flag_c == b.flag_c and
+            a.flag_d == b.flag_d and
             std.mem.eql(u8, a.package, b.package) and
             std.mem.eql(u8, a.name, b.name) and
             std.mem.eql(u8, a.member, b.member);
@@ -823,16 +972,47 @@ pub fn aspectsOf(
     });
 
     for (inv.types) |t| {
+        // The kind decides whether a superclass walk may pass through the
+        // type, so it is part of what a reader of the name observed.
         try upsertAspect(gpa, out, .{
             .scope = tracked.scope,
             .package = inv.package,
             .name = t.name,
-            .member = "",
+            .member = @tagName(t.kind),
             .kind = .top_type,
             .flag_a = t.eligible,
             .flag_b = t.ordinary_final_class,
             .flag_c = t.visibility == .public,
+            .flag_d = t.superclasses_known and t.nested_complete,
         });
+        for (t.nested_names) |nested| {
+            try upsertAspect(gpa, out, .{
+                .scope = tracked.scope,
+                .package = inv.package,
+                .name = t.name,
+                .member = nested,
+                .kind = .type_nested,
+            });
+        }
+        for (t.superclasses) |super| {
+            // The binding is part of the descriptor: an import edit that
+            // rebinds the superclass name changes the chain behind it.
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(gpa);
+            try buf.print(gpa, "{s}\x00{s}\x00{s}", .{
+                super.name,
+                super.import_package orelse "",
+                super.import_name orelse "",
+            });
+            try upsertAspect(gpa, out, .{
+                .scope = tracked.scope,
+                .package = inv.package,
+                .name = t.name,
+                .member = buf.items,
+                .kind = .type_super,
+                .flag_a = super.import_package != null,
+            });
+        }
     }
 
     for (inv.callables) |c| {

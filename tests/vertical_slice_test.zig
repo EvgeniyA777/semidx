@@ -8689,20 +8689,22 @@ test "Kotlin closed roots isolate compilations, inventory declarations and block
     defer baseline.deinit();
     _ = try baseline.applyScan(found);
 
-    // Stage 1 keeps published ADR 017 facts unchanged.
+    // ADR 017 calls are unchanged; only rule 1 signature references are new,
+    // and only inside the declared roots.
     var scoped_snap = try scoped.publish();
     defer scoped_snap.deinit();
     var baseline_snap = try baseline.publish();
     defer baseline_snap.deinit();
     try testing.expectEqual(
-        baseline_snap.countRelationships(.{ .kind = .references }),
-        scoped_snap.countRelationships(.{ .kind = .references }),
-    );
-    try testing.expectEqual(
         baseline_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }),
         scoped_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }),
     );
-    try testing.expectEqual(@as(usize, 0), scoped_snap.countRelationships(.{ .kind = .references }));
+    try testing.expectEqual(
+        baseline_snap.countRelationships(.{ .kind = .calls }),
+        scoped_snap.countRelationships(.{ .kind = .calls }),
+    );
+    try testing.expectEqual(@as(usize, 0), baseline_snap.countRelationships(.{ .kind = .references }));
+    try testing.expect(scoped_snap.countRelationships(.{ .kind = .references, .resolution = .fact }) > 0);
 
     try testing.expectEqual(@as(usize, 2), scoped.kotlinClosedRoots().len);
     try testing.expectEqualStrings("compilation_a", scoped.kotlinClosedRoots()[0]);
@@ -8831,9 +8833,9 @@ test "Kotlin closed-root closure responds to empty, broken, Java, scan-blocked, 
 }
 
 test "a Kotlin reader moved to another closed root is no longer reanalyzed for its former root's providers" {
-    // Stage 1 registers no reader hints from the frontend yet, so the hints a
-    // later stage would record are noted directly. Everything else is the
-    // ordinary rescan path.
+    // The reader writes no signature type, so the frontend records no hint
+    // for it; the hints a reader of `work` and `Token.value` would record are
+    // noted directly. Everything else is the ordinary rescan path.
     var tree = try Tree.initWithOptions(testing.allocator, .{
         .kotlin_closed_roots = &.{ "a", "b" },
     });
@@ -8866,7 +8868,8 @@ test "a Kotlin reader moved to another closed root is no longer reanalyzed for i
     try tree.write("a/Provider.kt", "package demo\nfun work() {}\n");
     _ = try tree.rescan();
     try testing.expectEqual(@as(usize, 1), tree.invocations() - before);
-    try testing.expectEqual(@as(usize, 0), kotlin_scope.readersOfScope(0).len);
+    // The provider writes `Int` and stays a reader of its own root.
+    try testing.expect(std.mem.indexOfScalar(model.SourceUnitId, kotlin_scope.readersOfScope(0), reader) == null);
     try testing.expectEqual(@as(usize, 0), (try kotlin_scope.readersOfName(0, "demo", "work", testing.allocator)).len);
     try testing.expectEqual(@as(usize, 0), (try kotlin_scope.readersOfMember(0, "demo", "Token", "value", testing.allocator)).len);
 
@@ -8876,4 +8879,421 @@ test "a Kotlin reader moved to another closed root is no longer reanalyzed for i
     try tree.remove("b/Other.kt");
     _ = try tree.rescan();
     try testing.expectEqual(@as(usize, 0), (try kotlin_scope.readersOfName(1, "demo", "work", testing.allocator)).len);
+}
+
+const KotlinLabelTarget = struct {
+    path: []const u8,
+    role: []const u8,
+    name: []const u8,
+    line: u32,
+};
+
+const KotlinLabel = struct {
+    id: []const u8,
+    rule: []const u8,
+    source_path: []const u8,
+    source_callable: []const u8,
+    symbol_written: []const u8,
+    expected_category: []const u8,
+    expected_target: ?KotlinLabelTarget = null,
+    expected_targets: ?[]const KotlinLabelTarget = null,
+};
+
+/// The explanation each rule 1 negative of the fixture must carry.
+const kotlin_label_reasons = [_][2][]const u8{
+    .{ "r1-neg-type-param-shadow", "type parameter of this Kotlin callable" },
+    .{ "r1-neg-type-param-shadow-nullable", "type parameter of this Kotlin callable" },
+    .{ "r1-neg-typealias", "type alias" },
+    .{ "r1-neg-stdlib-classpath", "Kotlin/JVM library or the JDK" },
+    .{ "r1-neg-wildcard-import", "wildcard import" },
+    .{ "r1-neg-inherited-nested", "nested in a superclass" },
+    .{ "r1-neg-inherited-nested-beats-import", "nested in a superclass" },
+    .{ "r1-neg-outside-superclass", "outside the closed root and may declare a nested classifier" },
+};
+
+fn kotlinLabelReason(id: []const u8) ?[]const u8 {
+    for (kotlin_label_reasons) |entry| {
+        if (std.mem.eql(u8, entry[0], id)) return entry[1];
+    }
+    return null;
+}
+
+test "Kotlin rule 1 signature references agree with every compiler-labeled fixture query" {
+    const gpa = testing.allocator;
+    const cross_dir = try std.fs.path.join(gpa, &.{
+        std.fs.path.dirname(build_options.fixtures_dir).?,
+        "kotlin-cross-file",
+    });
+    defer gpa.free(cross_dir);
+    const labels_path = try std.fs.path.join(gpa, &.{ cross_dir, "labeled_queries.json" });
+    defer gpa.free(labels_path);
+    const labels_json = try std.Io.Dir.cwd().readFileAlloc(testing.io, labels_path, gpa, .limited(1 << 20));
+    defer gpa.free(labels_json);
+    const parsed = try std.json.parseFromSlice(
+        struct { queries: []const KotlinLabel },
+        gpa,
+        labels_json,
+        .{ .ignore_unknown_fields = true },
+    );
+    defer parsed.deinit();
+
+    var found = try semidx.source.discovery.scan(gpa, testing.io, cross_dir, .{});
+    defer found.deinit();
+    var index = try semidx.Index.initWithOptions(gpa, cross_dir, .{
+        .kotlin_closed_roots = &.{ "compilation_a", "compilation_b" },
+    });
+    defer index.deinit();
+    _ = try index.applyScan(found);
+    var snapshot = try index.publish();
+    defer snapshot.deinit();
+
+    var checked: usize = 0;
+    for (parsed.value.queries) |label| {
+        if (!std.mem.eql(u8, label.rule, "rule1_signature_type")) continue;
+        errdefer std.debug.print("label: {s}\n", .{label.id});
+        const dot = std.mem.indexOfScalar(u8, label.source_callable, '.');
+        const container = if (dot) |at| label.source_callable[0..at] else null;
+        const name = if (dot) |at| label.source_callable[at + 1 ..] else label.source_callable;
+        const from = definitionIn(&snapshot, label.source_path, container, name).?;
+
+        const one = [_]KotlinLabelTarget{label.expected_target orelse undefined};
+        const targets: []const KotlinLabelTarget = label.expected_targets orelse
+            if (label.expected_target != null) &one else &.{};
+        const fact = std.mem.eql(u8, label.expected_category, "fact");
+        try testing.expect(fact == (targets.len > 0));
+
+        var symbols = std.mem.splitScalar(u8, label.symbol_written, ',');
+        var position: usize = 0;
+        while (symbols.next()) |written| : (position += 1) {
+            var claims = snapshot.relationships(.{ .kind = .references, .source = from.id });
+            var seen: usize = 0;
+            while (claims.next()) |claim| {
+                if (!std.mem.eql(u8, claim.evidence.?.text, written)) continue;
+                seen += 1;
+                const target = claim.relationship().?.target;
+                if (fact) {
+                    const expected = targets[position];
+                    try testing.expect(claim.resolution.isFact());
+                    try testing.expect(target == .entity);
+                    const entity = snapshot.entityById(target.entity).?;
+                    try testing.expectEqualStrings(expected.name, entity.identity.name.?);
+                    try testing.expectEqualStrings(expected.role, entity.identity.role);
+                    try testing.expectEqualStrings(expected.path, snapshot.unit(entity.identity.scope.unit).?.path);
+                    try testing.expectEqual(expected.line, entity.evidence.?.range.start_row + 1);
+                } else {
+                    try testing.expect(target == .designator);
+                    try testing.expect(claim.resolution.category() == .unresolved);
+                    const bare = std.mem.trimEnd(u8, written, "?");
+                    try testing.expectEqualStrings(bare, target.designator.name);
+                    const reason = claim.resolution.unresolved.explanation;
+                    if (kotlinLabelReason(label.id)) |fragment| {
+                        if (std.mem.indexOf(u8, reason, fragment) == null) {
+                            std.debug.print("reason: {s}\n", .{reason});
+                            return error.TestUnexpectedResult;
+                        }
+                    }
+                }
+            }
+            try testing.expect(seen > 0);
+        }
+        checked += 1;
+    }
+    // 9 Stage 0 rule 1 queries and 7 added with the rule 1 amendment.
+    try testing.expectEqual(@as(usize, 16), checked);
+
+    // A fact reads its provider, so the reader depends on it.
+    try testing.expect(dependsOn(&index, "compilation_a/src/sample/app/Callers.kt", "compilation_a/src/sample/lib/Library.kt"));
+    try testing.expect(dependsOn(&index, "compilation_b/src/sample/app/Callers.kt", "compilation_b/src/sample/lib/Library.kt"));
+    try testing.expect(!dependsOn(&index, "compilation_b/src/sample/app/Callers.kt", "compilation_a/src/sample/lib/Library.kt"));
+}
+
+/// Every Kotlin `REFERENCES` claim of `snapshot`, one sorted line each, named
+/// by paths and names rather than entity ids so two indexes compare: source
+/// definition, target definition or designator, resolution and its reason,
+/// freshness, and evidence location and text.
+fn kotlinReferenceLines(gpa: std.mem.Allocator, snapshot: *const semidx.Snapshot) !std.ArrayList([]u8) {
+    var lines: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (lines.items) |line| gpa.free(line);
+        lines.deinit(gpa);
+    }
+    var claims = snapshot.relationships(.{ .kind = .references, .freshness = null });
+    while (claims.next()) |claim| {
+        if (!std.mem.eql(u8, claim.producer.name, "frontend.kotlin")) continue;
+        const relationship = claim.relationship().?;
+        const source = snapshot.entityById(relationship.source).?;
+        var target_buf: [512]u8 = undefined;
+        const target = switch (relationship.target) {
+            .entity => |id| blk: {
+                const entity = snapshot.entityById(id).?;
+                break :blk try std.fmt.bufPrint(&target_buf, "{s}:{s}:{s}", .{
+                    snapshot.unit(entity.identity.scope.unit).?.path,
+                    entity.identity.role,
+                    entity.identity.name.?,
+                });
+            },
+            .designator => |designator| try std.fmt.bufPrint(&target_buf, "?{s}", .{designator.name}),
+        };
+        const resolution = switch (claim.resolution) {
+            .fact => |fact| fact.method,
+            .unresolved => |unresolved| unresolved.explanation,
+            .approximate => |approximate| approximate.basis,
+        };
+        const evidence = claim.evidence.?;
+        const container = if (source.identity.container_path.len > 0) source.identity.container_path[0] else "";
+        try lines.append(gpa, try std.fmt.allocPrint(gpa, "{s}:{s}.{s} -> {s} [{s}: {s}] {s} @{d}:{d}-{d}:{d} '{s}'", .{
+            snapshot.unit(source.identity.scope.unit).?.path,
+            container,
+            source.identity.name.?,
+            target,
+            @tagName(claim.resolution.category()),
+            resolution,
+            @tagName(snapshot.assertionFreshness(claim)),
+            evidence.range.start_row,
+            evidence.range.start_column,
+            evidence.range.end_row,
+            evidence.range.end_column,
+            evidence.text,
+        }));
+    }
+    std.mem.sort([]u8, lines.items, {}, struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    return lines;
+}
+
+fn freeLines(gpa: std.mem.Allocator, lines: *std.ArrayList([]u8)) void {
+    for (lines.items) |line| gpa.free(line);
+    lines.deinit(gpa);
+}
+
+fn hasLine(lines: []const []u8, fragments: []const []const u8) bool {
+    outer: for (lines) |line| {
+        for (fragments) |fragment| {
+            if (std.mem.indexOf(u8, line, fragment) == null) continue :outer;
+        }
+        return true;
+    }
+    return false;
+}
+
+const kotlin_parity_roots: []const []const u8 = &.{ "a/src", "b/src" };
+
+/// Rescans `tree`, indexes the same files afresh with the same roots, and
+/// requires both to publish the same Kotlin references. Returns the lines.
+fn expectKotlinParity(tree: *Tree) !std.ArrayList([]u8) {
+    const gpa = testing.allocator;
+    _ = try tree.rescan();
+    var fresh = try semidx.Index.initWithOptions(gpa, "tree", .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer fresh.deinit();
+    var found = try semidx.source.discovery.scanDir(gpa, testing.io, tree.tmp.dir, "tree", .{});
+    defer found.deinit();
+    _ = try fresh.applyScan(found);
+
+    var incremental_snap = try tree.index.publish();
+    defer incremental_snap.deinit();
+    var fresh_snap = try fresh.publish();
+    defer fresh_snap.deinit();
+    var incremental = try kotlinReferenceLines(gpa, &incremental_snap);
+    errdefer freeLines(gpa, &incremental);
+    var rebuilt = try kotlinReferenceLines(gpa, &fresh_snap);
+    defer freeLines(gpa, &rebuilt);
+    errdefer {
+        std.debug.print("incremental:\n", .{});
+        for (incremental.items) |line| std.debug.print("  {s}\n", .{line});
+        std.debug.print("fresh:\n", .{});
+        for (rebuilt.items) |line| std.debug.print("  {s}\n", .{line});
+    }
+    try testing.expectEqual(rebuilt.items.len, incremental.items.len);
+    for (rebuilt.items, incremental.items) |want, got| try testing.expectEqualStrings(want, got);
+    return incremental;
+}
+
+test "Kotlin signature references match a fresh index across provider, closure, chain and root edits" {
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+
+    const reader = "a/src/app/Reader.kt";
+    try tree.write(reader,
+        \\package app
+        \\
+        \\import lib.Token as Alias
+        \\
+        \\fun take(t: Alias, p: Peer?): Peer = p!!
+        \\
+        \\class Sub : Base() {
+        \\    fun keep(x: Peer): Alias? = null
+        \\}
+        \\
+    );
+    try tree.write("a/src/app/Peer.kt", "package app\n\nclass Peer\n");
+    try tree.write("a/src/app/Base.kt", "package app\n\nopen class Base\n");
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token\n");
+    // A second compilation reusing every name.
+    try tree.write("b/src/app/Peer.kt", "package app\n\nclass Peer\n");
+    try tree.write("b/src/app/Reader.kt", "package app\n\nfun take(p: Peer): Peer = p\n");
+
+    const token_fact = [_][]const u8{ "a/src/app/Reader.kt:.take -> a/src/lib/Lib.kt:class:Token [fact", "'Alias'" };
+    const peer_nullable_fact = [_][]const u8{ "a/src/app/Reader.kt:.take -> a/src/app/Peer.kt:class:Peer [fact", "'Peer?'" };
+    const keep_peer_fact = [_][]const u8{ "a/src/app/Reader.kt:Sub.keep -> a/src/app/Peer.kt:class:Peer [fact", "'Peer'" };
+    const keep_alias_fact = [_][]const u8{ "a/src/app/Reader.kt:Sub.keep -> a/src/lib/Lib.kt:class:Token [fact", "'Alias?'" };
+    const b_fact = [_][]const u8{"b/src/app/Reader.kt:.take -> b/src/app/Peer.kt:class:Peer [fact"};
+
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+        try testing.expect(hasLine(lines.items, &peer_nullable_fact));
+        try testing.expect(hasLine(lines.items, &keep_peer_fact));
+        try testing.expect(hasLine(lines.items, &keep_alias_fact));
+        try testing.expect(hasLine(lines.items, &b_fact));
+    }
+
+    // A body edit keeps the provider's identity, and the reader's target.
+    var token_snap = try tree.index.publish();
+    const token_id = token_snap.findDefinition("a/src/lib/Lib.kt", "Token").?.id;
+    token_snap.deinit();
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token {\n    fun v(): Int = 1\n}\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+        var after = try tree.index.publish();
+        defer after.deinit();
+        try testing.expectEqual(token_id, after.findDefinition("a/src/lib/Lib.kt", "Token").?.id);
+    }
+
+    // A classifier nested in the superclass now shadows `Peer` in `Sub` only.
+    // Nothing `Sub` resolved lives in `Base.kt`, so only the chain hint
+    // reaches it.
+    try tree.write("a/src/app/Base.kt", "package app\n\nopen class Base {\n    class Peer\n}\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(!hasLine(lines.items, &keep_peer_fact));
+        try testing.expect(hasLine(lines.items, &.{ "Sub.keep -> ?Peer [unresolved", "nested in a superclass" }));
+        try testing.expect(hasLine(lines.items, &peer_nullable_fact));
+        try testing.expect(hasLine(lines.items, &keep_alias_fact));
+    }
+    try tree.write("a/src/app/Base.kt", "package app\n\nopen class Base\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &keep_peer_fact));
+    }
+
+    // Rename, removal and re-addition of the imported provider.
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Tokenized\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Alias [unresolved", "declares no top-level classifier" }));
+    }
+    // The reader resolved nothing, so it depends on nothing: only the name
+    // hint brings it back when the provider is renamed in place.
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+    }
+    try tree.remove("a/src/lib/Lib.kt");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Alias [unresolved", "outside the closed root" }));
+    }
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+    }
+
+    // A competing declaration of the package, then its removal.
+    try tree.write("a/src/app/Twin.kt", "package app\n\nclass Peer\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Peer [unresolved", "more than one top-level Kotlin declaration" }));
+        try testing.expect(hasLine(lines.items, &b_fact));
+    }
+    try tree.remove("a/src/app/Twin.kt");
+
+    // A unit that does not parse opens root `a` alone; repairing it closes it.
+    try tree.write("a/src/app/Broken.kt", "package app\n\nclass Broken {\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(!hasLine(lines.items, &token_fact));
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Alias [unresolved", "pending or stale" }));
+        try testing.expect(hasLine(lines.items, &b_fact));
+    }
+    try tree.write("a/src/app/Broken.kt", "package app\n\nclass Broken\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+    }
+
+    // The reader and its provider change in one scan: whichever is analyzed
+    // first sees the other stale, and the batch must still settle.
+    try tree.write(reader,
+        \\package app
+        \\
+        \\import lib.Token as Alias
+        \\
+        \\fun take(t: Alias, p: Peer?): Peer = p!!
+        \\
+        \\class Sub : Base() {
+        \\    fun keep(x: Peer): Alias? = null
+        \\}
+        \\// edited together with its provider
+        \\
+    );
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token {\n    fun w(): Int = 2\n}\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+        try testing.expect(hasLine(lines.items, &keep_peer_fact));
+    }
+
+    // The provider moves to the other root, and back.
+    try tree.move("a/src/lib/Lib.kt", "b/src/lib/Lib.kt");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Alias [unresolved", "outside the closed root" }));
+    }
+    try tree.move("b/src/lib/Lib.kt", "a/src/lib/Lib.kt");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+    }
+
+    // An import edit rebinds the written name.
+    try tree.write(reader,
+        \\package app
+        \\
+        \\import lib.Token
+        \\
+        \\fun take(t: Token, p: Peer?): Peer = p!!
+        \\
+        \\class Sub : Exception() {
+        \\    fun keep(x: Peer): Token? = null
+        \\}
+        \\
+    );
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> a/src/lib/Lib.kt:class:Token [fact", "'Token'" }));
+        // A superclass outside the root leaves every name in `Sub` open.
+        try testing.expect(hasLine(lines.items, &.{ "Sub.keep -> ?Token [unresolved", "outside the closed root and may declare" }));
+    }
 }
