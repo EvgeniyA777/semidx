@@ -172,6 +172,127 @@
       "kotlinc_oracle": "descriptor (Lsample/lib/Token;)Lsample/lib/Token;"
     },
     {
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/Callers.kt",
+      "id": "r1-nullable-import-alias",
+      "source_callable": "rule1Nullable",
+      "source_line": 47,
+      "symbol_written": "Alias?",
+      "satisfies_closed_root": true,
+      "expected_category": "fact",
+      "expected_target": {
+        "path": "compilation_a/src/sample/lib/Library.kt",
+        "role": "class",
+        "name": "Token",
+        "line": 3
+      },
+      "kotlinc_oracle": "descriptor (Lsample/lib/Token;)Lsample/lib/Token; (same as r1-comp-a-import-alias)"
+    },
+    {
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/Callers.kt",
+      "id": "r1-nullable-same-package",
+      "source_callable": "rule1SamePackageNullable",
+      "source_line": 153,
+      "symbol_written": "PeerFinal?",
+      "satisfies_closed_root": true,
+      "expected_category": "fact",
+      "expected_target": {
+        "path": "compilation_a/src/sample/app/Peer.kt",
+        "role": "class",
+        "name": "PeerFinal",
+        "line": 3
+      },
+      "kotlinc_oracle": "descriptor (Lsample/app/PeerFinal;)Lsample/app/PeerFinal; (same as r1-same-package)"
+    },
+    {
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/Callers.kt",
+      "id": "r1-neg-type-param-shadow-nullable",
+      "source_callable": "rule1TypeParamShadowNullable",
+      "source_line": 157,
+      "symbol_written": "PeerFinal?",
+      "satisfies_closed_root": false,
+      "expected_category": "unresolved",
+      "expected_fallback_reason": "type parameter shadows same-package PeerFinal",
+      "kotlinc_oracle": "descriptor (Ljava/lang/Object;)Ljava/lang/Object; generic <PeerFinal>(PeerFinal)PeerFinal"
+    },
+    {
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/Callers.kt",
+      "id": "r1-neg-inherited-nested",
+      "source_callable": "InheritsNested.rule1InheritedNestedShadow",
+      "source_line": 167,
+      "symbol_written": "PeerFinal",
+      "satisfies_closed_root": false,
+      "expected_category": "unresolved",
+      "expected_fallback_reason": "nested classifier inherited from superclass NestedHolder shadows same-package PeerFinal",
+      "kotlinc_oracle": "descriptor (Lsample/app/NestedHolder$PeerFinal;)Lsample/app/NestedHolder$PeerFinal;"
+    },
+    {
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/Callers.kt",
+      "id": "r1-neg-inherited-nested-beats-import",
+      "source_callable": "InheritsNested.rule1InheritedNestedBeatsImport",
+      "source_line": 169,
+      "symbol_written": "ConfigObj",
+      "satisfies_closed_root": false,
+      "expected_category": "unresolved",
+      "expected_fallback_reason": "nested classifier inherited from superclass NestedHolder shadows explicitly imported sample.lib.ConfigObj",
+      "kotlinc_oracle": "descriptor (Lsample/app/NestedHolder$ConfigObj;)Lsample/app/NestedHolder$ConfigObj;"
+    },
+    {
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/Callers.kt",
+      "id": "r1-inherited-chain-positive",
+      "source_callable": "InheritsNested.rule1InheritedChainPositive",
+      "source_line": 171,
+      "symbol_written": "Alias?,ExplicitFinal",
+      "satisfies_closed_root": true,
+      "expected_category": "fact",
+      "expected_targets": [
+        {
+          "path": "compilation_a/src/sample/lib/Library.kt",
+          "role": "class",
+          "name": "Token",
+          "line": 3
+        },
+        {
+          "path": "compilation_a/src/sample/lib/Library.kt",
+          "role": "class",
+          "name": "ExplicitFinal",
+          "line": 17
+        }
+      ],
+      "kotlinc_oracle": "descriptor (Lsample/lib/Token;)Lsample/lib/ExplicitFinal;"
+    },
+    {
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/Callers.kt",
+      "id": "r1-neg-outside-superclass",
+      "source_callable": "OutsideSuper.rule1OutsideSuperclass",
+      "source_line": 178,
+      "symbol_written": "PeerFinal",
+      "satisfies_closed_root": false,
+      "expected_category": "unresolved",
+      "expected_fallback_reason": "superclass kotlin.Exception is outside the closed root and may declare a nested classifier; conservative fallback where the compiler selects sample.app.PeerFinal",
+      "kotlinc_oracle": "descriptor (Lsample/app/PeerFinal;)Lsample/app/PeerFinal;"
+    },
+    {
       "id": "r2-comp-a-import-alias",
       "root": "compilation_a",
       "rule": "rule2_top_level_call",

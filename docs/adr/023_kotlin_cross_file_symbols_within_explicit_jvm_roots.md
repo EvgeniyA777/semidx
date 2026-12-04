@@ -4,7 +4,7 @@ doc_type: "adr"
 lifecycle: "active"
 status: "accepted"
 agent_action: "reference_for_context"
-updated: "2026-12-03"
+updated: "2026-12-04"
 ---
 
 # 023: Resolve Kotlin Cross-File Symbols Within Explicit JVM Roots
@@ -92,10 +92,20 @@ paths to the scope-local declarations under the source ownership premise above.
 
 1. **Signature type references.** A simple written type name in a parameter or
    return type of a covered Kotlin callable may resolve to a top-level
-   class, interface, or object in the configured scope. Admit an explicit
+   class, interface, or object in the configured scope. The name may carry
+   one nullability marker: `T` and `T?` use the same lookup and the same
+   guards, the relationship targets the declaration of `T`, and the evidence
+   keeps the written text, `T?` included. Admit an explicit
    import, including an alias, or a same-package declaration. Reject a
    competing import, wildcard imports, type parameters or nested classifiers
    of the same name, type aliases, and incomplete visibility evidence.
+   Nested classifiers include those the enclosing type declares, those its
+   companion object declares, and those any class in its superclass chain
+   declares, whatever their visibility. An inherited one takes precedence
+   over an explicit import. A superclass the configured scope cannot settle,
+   such as one from the standard library or the JDK, may supply one of any
+   name, so it leaves the lookup in that type unresolved. Interface
+   supertypes and a superclass's companion object contribute none.
    The `REFERENCES` source is the callable and its evidence is the type use.
 2. **Top-level calls.** In an ordinary covered top-level function, admit bare
    `f()` when explicit imports or the caller's package establish one eligible
@@ -108,7 +118,8 @@ paths to the scope-local declarations under the source ownership premise above.
    enter the blocker inventory as applicable to their lookup level.
 3. **Calls on explicitly typed parameters.** In the same caller subset,
    admit `r.m()` when `r` is an unshadowed parameter with a non-null, simple,
-   explicitly written type settled by rule 1, and `r` remains proven unrefined
+   explicitly written type settled by rule 1 (rule 1's nullable form does not
+   qualify a receiver), and `r` remains proven unrefined
    along every execution path from the start of the caller's `function_body` to
    `r.m()` (paralleling ADR 017 condition 7: any cast, type check, equality
    check, external/unresolved call, non-local property read, `object_literal`
@@ -198,3 +209,29 @@ zero compiler warnings), and inside `if (token == alt)` (with zero compiler
 warnings). Rule 3 above was narrowed accordingly before acceptance. The
 [Kotlin specification](https://kotlinlang.org/spec/overload-resolution.html)
 describes the order of applicable candidate sets.
+
+### Rule 1 amendment, 2026-12-04
+
+ADR 023 said nothing about nullability, while rule 3 requires a non-null
+type. Real-project evidence for Stage 2 contained `oamPixel: Pixel?`. The operator
+decided to admit `T?` under rule 1 with the lookup of `T`. Rule 3 keeps its
+non-null receiver. Probes with `kotlinc-jvm 2.4.21` and `javap -s -p` then
+checked the lookup order rule 1 relies on. The results are below.
+
+| Probe | Written in | Compiler-selected type |
+| --- | --- | --- |
+| `p: Pixel` and `p: Pixel?`, same-package class | top-level function | `Pixel` in both descriptors; `Pixel??` warns and also selects `Pixel` |
+| `fun <PeerFinal> f(x: PeerFinal?)` beside a same-package class `PeerFinal` | top-level function | `java/lang/Object`: the type parameter |
+| `N` with a same-package `N` and an `N` nested in the superclass | method of the subclass | the superclass's nested `N`; also through two superclasses and in an `object` |
+| `N` with an explicit `import other.N` and an `N` nested in the superclass | method of the subclass | the superclass's nested `N` |
+| `N` nested `private` in the superclass | method of the subclass | the nested `N`, then a visibility error |
+| `State` with a same-package `State`, superclass `Thread` | method of the subclass | `java/lang/Thread$State` |
+| `N` declared in the type's own companion object | method of the type | the companion's `N` |
+| `M` declared in the superclass's companion object | method of the subclass | the same-package `M` |
+| `N` nested in an implemented interface | method of the class | the same-package `N` |
+| bare superclass `Base` in a class with only secondary constructors | method of the subclass | `Base`'s nested `N` |
+| same-package `N` and `import other.*` supplying `N` | top-level function | the same-package `N` |
+
+Rule 1 above records the resulting precedence. The Plan 026 fixture keeps a
+compiled twin for the nullable, type-parameter, inherited, import-precedence
+and out-of-root-superclass cases in `labeled_queries.json`.

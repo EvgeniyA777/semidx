@@ -146,3 +146,34 @@ fun rule3ParamEqualityRefinement(token: Alias, alt: AltI): String {
     }
     return "no"
 }
+
+// Rule 1 nullable controls (operator decision, 2026-12-04): `T` and `T?` use
+// one lookup and name one declaration; `rule1Nullable` above is the
+// explicit-import twin of `rule1ImportedAlias`.
+fun rule1SamePackageNullable(p: PeerFinal?): PeerFinal? = p
+
+// Rule 1 negative: a type parameter named like a same-package class shadows it,
+// nullable or not.
+fun <PeerFinal> rule1TypeParamShadowNullable(x: PeerFinal?): PeerFinal? = x
+
+// Rule 1 nested-classifier precedence: a superclass's nested classifier wins
+// over a same-package class and over an explicit import inside a subclass.
+open class NestedHolder {
+    class PeerFinal
+    class ConfigObj
+}
+
+class InheritsNested : NestedHolder() {
+    fun rule1InheritedNestedShadow(p: PeerFinal): PeerFinal = p
+
+    fun rule1InheritedNestedBeatsImport(c: ConfigObj): ConfigObj = c
+
+    fun rule1InheritedChainPositive(t: Alias?): ExplicitFinal = ExplicitFinal()
+}
+
+// Rule 1 negative: a superclass outside the closed root may declare a nested
+// classifier of any name, so the lookup stays unresolved even where the
+// compiler selects the same-package class.
+class OutsideSuper : Exception() {
+    fun rule1OutsideSuperclass(p: PeerFinal): PeerFinal = p
+}

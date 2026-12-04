@@ -593,7 +593,7 @@ output.
 | G10 | `memory/io/graphics/PixelRenderer.kt:16`, `PixelRendererCGB.renderPixel`, `bgPixel: Pixel` | same package | `fact` -> `Pixel.kt:3` | same descriptor |
 | G11 | `memory/io/graphics/PixelRenderer.kt:35`, `PixelRendererDMG.renderPixel`, `bgPixel: Pixel` | same package | `fact` -> `Pixel.kt:3` | same descriptor |
 | G12 | `memory/Register.kt:11`, `Register.inc`, return `Register` | same file | `fact` -> `memory/Register.kt:5` (`open class`) | `()Lnl/stanroelofs/gameboy/memory/Register;` |
-| G13 | `memory/io/graphics/PixelRenderer.kt:4`, `:16`, `:35`, `oamPixel: Pixel?` | nullable written type | `unresolved` under the conservative reading; **open question below** | second parameter `Lnl/stanroelofs/gameboy/memory/io/graphics/Pixel;` |
+| G13 | `memory/io/graphics/PixelRenderer.kt:4`, `:16`, `:35`, `oamPixel: Pixel?` | nullable written type, same package | `fact` -> `Pixel.kt:3` after the [rule 1 amendment](#adr-023-rule-1-amendment-2026-12-04); `unresolved` before it | second parameter `Lnl/stanroelofs/gameboy/memory/io/graphics/Pixel;` |
 | G14 | `cpu/InstructionsPool.kt:6`, `getInstruction`, `opcode: Int` | stdlib | `unresolved` (classpath type outside the closed root) | `(I)...` |
 | G15 | `memory/io/graphics/Ppu.kt:142`, `Ppu.getMode`, return `ModeEnum` | nested `enum class` in `Ppu` | `unresolved` (nested classifier; enum uncovered) | `()Lnl/stanroelofs/gameboy/memory/io/graphics/Ppu$ModeEnum;` |
 | G16 | `memory/cartridge/MBC.kt:15`, `MBC.loadRom`, `Buffer<Byte>` | explicit import, type arguments | `unresolved` (not a simple written type) | `(Lnl/stanroelofs/gameboy/utils/Buffer;)V` |
@@ -616,7 +616,8 @@ output.
   rule 3 explicitly requires a non-null type. A nullable type such as `Pixel?`
   names the same classifier, and the compiler emits `Pixel` in the
   descriptor. Until the operator decides, G13 is counted outside acceptance
-  and the conservative reading (unresolved) applies.
+  and the conservative reading (unresolved) applies. **Resolved** by the
+  operator on 2026-12-04; see the next section.
 
 #### Candidate screening
 
@@ -652,3 +653,49 @@ inspection:
   `moirai-lang/moirai-kt`, `mrjameshamilton/klox`, `korlibs/ktcc`,
   `Rhovas/Interpreter`: compiler plugins, multiplatform targets, ANTLR
   generation or external dependencies.
+
+### ADR 023 rule 1 amendment, 2026-12-04
+
+- **Operator decision:** admit nullable signature types under rule 1 (option
+  A). `T` and `T?` use the same lookup and guards, the `REFERENCES` target is
+  the declaration of `T`, and the evidence keeps the written `T?`. Rule 3 keeps
+  its non-null receiver; admitting nullable receivers for `CALLS` is a separate
+  decision this step does not need. The operator's rationale: Kotlin Symbol
+  Processing models a resolved type as a declaration plus a nullability flag,
+  and keeps the written type reference separately. Acceptance: `Pixel` and
+  `Pixel?` reach one declaration under the same visibility conditions, and a
+  `T?` whose `T` is a type parameter shadowing a same-name class does not.
+  `Buffer<Byte>` and `Array<SpritePosition?>` stay outside current coverage.
+- **Compiler probes before the amendment.** `kotlinc-jvm 2.4.21` probes,
+  read with `javap -s -p`, checked the lookup order rule 1 relies on. They
+  found a gap in the accepted text. Inside a subclass method, a nested
+  classifier of any class in the superclass chain takes precedence over a
+  same-package class and over an explicit import, even when it is `private`.
+  A JDK superclass does the same: under `Thread`, `State` is
+  `Thread$State`. The type's own companion contributes its nested classifiers;
+  a superclass's companion and implemented interfaces contribute none.
+  [ADR 023](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md#rule-1-amendment-2026-12-04)
+  records the probe table, and rule 1 now names these sources and leaves a
+  lookup in a type whose superclass is outside the root unresolved.
+- **Fixture twins.** `compilation_a/src/sample/app/Callers.kt` gains, after
+  its last existing line so no labeled line moves,
+  `rule1SamePackageNullable(p: PeerFinal?)`,
+  `<PeerFinal> rule1TypeParamShadowNullable(x: PeerFinal?)`, a superclass
+  `NestedHolder` with nested `PeerFinal` and `ConfigObj`, a subclass
+  `InheritsNested` with an inherited-shadow method, an
+  inherited-beats-explicit-import method and a chain positive
+  (`t: Alias?` -> `Token`, return `ExplicitFinal`), and
+  `OutsideSuper : Exception()`. The existing `rule1Nullable(t: Alias?)` is the
+  explicit-import nullable twin. All compile with the pinned compiler; the
+  only warning is the existing `this cast can never succeed` at line 134.
+  `labeled_queries.json` gains seven rule 1 queries (55 in all) with their
+  descriptors: `r1-nullable-import-alias`, `r1-nullable-same-package`,
+  `r1-neg-type-param-shadow-nullable`, `r1-neg-inherited-nested`,
+  `r1-neg-inherited-nested-beats-import`, `r1-inherited-chain-positive` and
+  `r1-neg-outside-superclass`. The last is a conservative fallback: the
+  compiler selects `sample.app.PeerFinal` there.
+- **Real-project labels.** G13 becomes 3 eligible positives, so `gameboy-lib`
+  has 15 eligible rule 1 positives. The superclass chains of the labeled
+  callers stay inside the root: `PaletteDMG` and `PaletteCGB` extend the
+  same-package `Palette`, which declares no nested classifier, and the
+  other callers implement interfaces or declare no supertype.

@@ -4,7 +4,7 @@ doc_type: "plan"
 lifecycle: "active"
 status: "in_progress"
 agent_action: "reference_for_context"
-updated: "2026-12-03"
+updated: "2026-12-04"
 ---
 
 # 026: Kotlin Cross-File Symbols Within Explicit JVM Roots
@@ -64,7 +64,7 @@ and frontend-specific work can proceed independently.
 | --- | --- | --- | --- | --- |
 | Scope and launch input | File from another compilation supplies a target | Scope and MCP | Two disjoint explicit roots, including subdirectories | Omitted option, overlap, duplicate, invalid path, symlink, segment-prefix twin, same names in another root |
 | Complete declaration surface | Hidden competitor makes a fact unsound | Frontend and index | Current provider and clean package-only unit | Pending, broken or unreadable sibling, unclassified declaration, type alias, uncovered overload, source root becomes unavailable |
-| Signature type references | Import or type parameter resolves to the wrong type | Index and compiler | Explicit import alias and same-package lookup across files | Wildcard, alias/type-parameter collision, private provider, repeated visible name, unsupported classpath type |
+| Signature type references | Import, type parameter or nested classifier resolves to the wrong type | Index and compiler | Explicit import alias and same-package lookup across files, each written as `T` and as `T?` with one target, and a subclass method whose in-root superclass chain declares no nested classifier of the name | Wildcard, alias/type-parameter collision (also as `T?`), nested classifier of the type, its companion or its superclass chain (also over an explicit import), superclass outside the root, private provider, repeated visible name, unsupported classpath type |
 | Top-level call facts | Scope precedence or applicability yields a wrong callee | Index and compiler | Explicit import alias and same-package zero-parameter call | Local binding, higher-priority import, property or constructor competitor, hidden annotation, default/vararg overload, value or type arguments, nested callable |
 | Calls on typed parameters | Extension, type inference or inheritance changes the target | Index and compiler | Visible zero-parameter member of a final class in another file | Nullable, inferred or shadowed receiver, open hierarchy, competing members, inapplicable member and applicable extension |
 | Freshness and reader wake-up | An old fact persists or a new provider stays invisible | Index and MCP | Add a provider for an unresolved reader, preserve identity after a body edit | Removal, rename, move between roots, import edit, overload added/removed, break and repair parse, recovery with the same scope options |
@@ -109,14 +109,18 @@ and frontend-specific work can proceed independently.
 
 - Add signature `REFERENCES` under ADR 023 rule 1, including reasoned
   unresolved claims when a written simple type occurrence is eligible for
-  analysis. Integrate provider dependencies and lookup hints for type names.
+  analysis. `T` and `T?` share the lookup; generic, qualified, function and
+  annotated types stay outside it and record no claim. Integrate provider
+  dependencies and lookup hints for type names, including the classes a
+  superclass chain walk reads.
 - The vertical-slice test compares the incremental graph with a fresh index
   after provider addition, edit, rename, removal, closure loss and movement
   between configured roots. Compare by definition identity, path and source
   location, resolution, reason and freshness.
-- Exit when both explicit import and same-package fixtures resolve to the
-  compiler-confirmed provider and the same-name neighboring compilation stays
-  isolated.
+- Exit when both explicit import and same-package fixtures, each as `T` and
+  `T?`, resolve to the compiler-confirmed provider, the type-parameter and
+  nested-classifier negatives stay unresolved, and the same-name neighboring
+  compilation stays isolated. Re-run the `gameboy-lib` rule 1 labels.
 
 ### Stage 3: Top-Level Calls
 
