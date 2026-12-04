@@ -147,7 +147,147 @@ default options (ADR 017 behavior, no `--kotlin-closed-root` yet):
   - `peerTop`: 2 targets, 0 relationships, 2 `unresolved_mentions`
   - `ping`: 3 targets, 0 relationships, 3 `unresolved_mentions`
 
-### Separate Corpus Baselines & Open Corpus Note
+### Pinned External Kotlin/JVM Corpus & Separate Baselines
+
+#### Pinned Pure-JVM Corpus: `pinterest/ktlint`
+
+- **Repository and revision:** `https://github.com/pinterest/ktlint` pinned at
+  commit `a6d2533acb1836e1010af3f7842731f32133ec72`.
+- **Composition:** **417 `.kt` files, 0 `.java` files**, and 0 multiplatform
+  source sets, organized across 20 Gradle subprojects (`build-logic` + 19
+  `ktlint-*` modules; 38 Kotlin source/resource directories).
+- **Screened alternatives rejected before selection:**
+  - `square/kotlinpoet` (`4a62bdeae052bb535830c4e1c238e65714af483a`): rejected
+    because `kotlinpoet/build.gradle.kts` now uses `kotlin("multiplatform")`
+    rather than pure single-target Kotlin/JVM.
+  - `cbeust/klaxon` (`1173bdc568a6d339b45cf24a6a9c5c2f6847f42d`): rejected
+    because `klaxon/src/main/java` mixes Java source input (`1 .java`) and the
+    repository has 0 shared top-level type or function names across packages or
+    subprojects.
+
+#### Compilation Boundaries & Closed-Root Assumptions Audit
+
+- **Compilation roots:** `build-logic/src/main/kotlin` (6 `.kt`) plus 19
+  `ktlint-*` Gradle subprojects whose `src/main/kotlin` and `src/test/kotlin`
+  source sets compile separately, plus 6 `.kt` test fixture files under
+  `ktlint-cli/src/test/resources` (`2 .kt`) and
+  `ktlint-rule-engine/src/test/resources` (`4 .kt`).
+- **Shared names across separate compilations:** **17 shared top-level type
+  names** (`ASTNodeExtensionTest`, `AutocorrectDecision`, `CodeStyleValue`,
+  `Color`, `CommaSeparatedListValueParser`,
+  `DeprecatedEditorConfigPropertyException`, `DummyRule`, `EditorConfig`,
+  `EditorConfigProperty`, `ElementType`, `IdNamingPolicy`,
+  `MetaInfServicesTest`, `NoVarRule`, `RuleExecution`, `RuleId`, `RuleSetId`,
+  `SafeEnumValueParser`) and **40 shared top-level function names**
+  (`afterCodeSibling`, `beforeCodeSibling`, `betweenCodeSiblings`, `cast`,
+  `color`, `createDummyKtFile`, `createRuleExecutionEditorConfigProperty`,
+  `createRuleSetExecutionEditorConfigProperty`, `defaultValue`,
+  `dropTrailingEolComment`, `dummyPsiElement`, `findChildByTypeRecursively`,
+  `findParentByType`, `hasModifier`, `hasNewLineInClosedRange`,
+  `indentInternal`, `isPartOf`, `isPsiType`, `ktLintRuleExecutionPropertyName`,
+  `ktLintRuleSetExecutionPropertyName`, etc.) — notably duplicated between
+  `ktlint-rule-engine-core` and
+  `ktlint-com-pinterest-backward-compatibility`, and between
+  `ktlint-cli-reporter-plain` and `ktlint-cli-reporter-format`.
+- **Closed-root assumptions audit (against ADR 023 build-input contract):**
+  - *Compiler plugin:* `build-logic/src/main/kotlin/KotlinCommonPlugin.kt`
+    applies `org.jetbrains.kotlin.jvm` and the `dev.drewhamilton.poko` compiler
+    plugin across subprojects; `@Poko` appears in 11 `.kt` files across
+    `ktlint-cli-reporter-core`, `ktlint-rule-engine-core`,
+    `ktlint-com-pinterest-backward-compatibility`, `ktlint-rule-engine`, and
+    `ktlint-test`.
+  - *External and inter-project classpath dependencies:* 18 of 19 `ktlint-*`
+    modules declare inter-project (`projects.ktlint*`) and/or Maven classpath
+    dependencies (`kotlin-analysis-api`, `ec4j`, `clikt`, `slf4j`/`kotlin-logging`,
+    `sarif4k`, `junit5`, `assertj`, `janino`, `jimfs`). Only
+    `ktlint-cli-reporter-core/src/main/kotlin` (`4 .kt`) has zero Maven/project
+    dependencies, and it uses `@Poko` on `KtlintCliError`.
+  - *Parser closure (`tree-sitter-kotlin` v1.1.0):* 31 of 38 directories parse
+    100% `current`; 7 directories contain `analysis_failed` units
+    (`build-logic/src/main/kotlin` 4/6, `ktlint-cli/src/main/kotlin` 2/15,
+    `ktlint-rule-engine-core/src/main/kotlin` 1/27,
+    `ktlint-rule-engine/src/main/kotlin` 2/29,
+    `ktlint-ruleset-standard/src/main/kotlin` 1/112,
+    `ktlint-ruleset-standard/src/test/kotlin` 11/114,
+    `ktlint-test/src/main/kotlin` 1/5 — e.g. Kotlin 2.2 `context(...)`
+    parameters and multi-dollar `$$` string interpolation).
+  - *Eligibility verdict:* **0/19 labeled queries in `pinterest/ktlint`**
+    satisfy ADR 023's strict closed-root build-input contract (stdlib and JDK
+    only, no compiler plugins, no external/inter-project classpath
+    dependencies). Stage 0 therefore pairs `fixtures/kotlin-cross-file/`
+    (strict closed-root oracle: 17 eligible positives + 31 nearby negatives)
+    with `pinterest/ktlint@a6d2533acb1836e1010af3f7842731f32133ec72`
+    (real-world multi-module JVM corpus exercising cross-compilation shared
+    names, external classpath shadowing, parser gaps, and ADR 023 fallback
+    boundaries for Stage 5 comparison).
+
+#### Live MCP Baseline on `pinterest/ktlint`
+
+Ran `zig-out/bin/semidx-mcp` against the pinned `pinterest/ktlint` checkout
+with default options (ADR 017 behavior):
+
+- **Sync and parse verification (`tree-sitter-kotlin` v1.1.0):**
+  `working_copy.status = "in_sync"`, `snapshot.revision = 418`,
+  `source_state_id = 316fbbe03c6848b6392db11d729d20d4427f2a570d595f83f1f7e05c8fd95b22`,
+  **417 total units** (`417` Kotlin, `0` Java), **395 `current`**, **22
+  `pending`**, **0 `stale`**.
+- **Diagnostics:** `analysis_unavailable = 0`, `analysis_failed = 22`,
+  `unsupported_construct = 732`, `confirmed_absence = 37`.
+- **Graph totals (`semidx_health detail="full"`):** **2,094 definitions**,
+  **15,122 recorded assertions** (**5,023 `fact`**, **10,099 `unresolved`**,
+  **0 `approximate`**).
+
+#### Labeled Query Set & Baseline Results on `pinterest/ktlint` (19 Queries)
+
+| ID | Rule | Source location (`path:line`, callable, written symbol) | Expected target or fallback | Closed-root eligible? | Observed MCP baseline |
+| --- | --- | --- | --- | --- | --- |
+| Q01 | Rule 1 | `ktlint-cli-reporter-core/.../ReporterV2.kt:26`, `onLintError`, `KtlintCliError` | `ktlint-cli-reporter-core/.../KtlintCliError.kt:16` | No (`poko` plugin; `@Poko` on provider) | `absent` (def `onLintError` L24–27 found, 0 `fact`, 0 `unresolved`) |
+| Q02 | Rule 1 | `ktlint-cli-reporter-plain/.../PlainReporterProvider.kt:12`, `get`, `PlainReporter` | `ktlint-cli-reporter-plain/.../PlainReporter.kt:20` | No (`projects.ktlintCliReporterCore` + `poko`) | `absent` (def `get` L9–19 found, 0 `fact`, 0 `unresolved`) |
+| Q03 | Rule 1 | `ktlint-cli-reporter-plain/.../PlainReporterProvider.kt:23`, `getColor`, `Color` (shared #1) | `ktlint-cli-reporter-plain/.../Color.kt:7` (`enum class`) | No (`projects.ktlintCliReporterCore` + `poko`; `enum class` uncovered) | `absent` (def `getColor` L23–24 found, 0 `fact`, 0 `unresolved`) |
+| Q04 | Rule 1 | `ktlint-cli-reporter-format/.../FormatReporterProvider.kt:22`, `getColor`, `Color` (shared #2) | `ktlint-cli-reporter-format/.../Color.kt:7` (`enum class`) | No (`projects.ktlintCliReporterCore` + `poko`; `enum class` uncovered) | `absent` (def `getColor` L22–23 found, 0 `fact`, 0 `unresolved`) |
+| Q05 | Rule 1 | `ktlint-com-pinterest-backward-compatibility/.../Rule.kt:93`, `beforeFirstNode`, `EditorConfig` (shared #1) | `ktlint-com-pinterest-backward-compatibility/.../EditorConfig.kt:20` | No (external deps + `poko`; `@Poko` on provider) | `absent` (def `beforeFirstNode` L93 found, 0 `fact`, 0 `unresolved`) |
+| Q06 | Rule 1 | `ktlint-rule-engine-core/.../Rule.kt:99`, `beforeFirstNode`, `EditorConfig` (shared #2) | `ktlint-rule-engine-core/.../EditorConfig.kt:17` | No (external deps + `poko` + 1/27 `analysis_failed` in root; `@Poko` on provider) | `absent` (def `beforeFirstNode` L99 found, 0 `fact`, 0 `unresolved`) |
+| Q07 | Rule 1 | `ktlint-com-pinterest-backward-compatibility/.../Rule.kt:332`, `beforeFirstNode`, `EditorConfigIoGithubKtlint` | Cross-module `ktlint-rule-engine-core/.../EditorConfig.kt:17` (import alias) | No (cross-module dep + `poko`; inside `object_literal`, `@Poko` on provider) | `absent` (no enclosing def inside `object_literal`) |
+| Q08 | Rule 1 | `ktlint-rule-engine/.../CodeFormatter.kt:30`, `format`, `Code` | `ktlint-rule-engine/.../Code.kt:17` | No (external deps + `poko` + 2/29 `analysis_failed` in root) | `absent` (def `format` L29–90 found, 0 `fact`, 0 `unresolved`) |
+| Q09 | Rule 1 | `ktlint-rule-engine/.../ThreadSafeEditorConfigCache.kt:29`, `get`, `EditorConfigLoader` | External `org.ec4j.core.EditorConfigLoader` (explicit import shadows same-package `internal/EditorConfigLoader.kt:39`) | No (external `ec4j` dep + `poko` + 2/29 `analysis_failed` in root) | `absent` (def `get` L27–46 found, 0 `fact`, 0 `unresolved`) |
+| Q10 | Rule 2 | `ktlint-cli/.../GitHookCliktCommand.kt:28`, `installGitHook`, `exitKtLintProcess(...)` | `ktlint-cli/.../ExitCode.kt:5` (1 parameter; member caller) | No (external deps + `poko` + 2/15 `analysis_failed` in root) | `unresolved` (`Kotlin call passes value arguments whose types are unverified`) |
+| Q11 | Rule 2 | `ktlint-cli/.../KtlintCommandLine.kt:324`, `ruleProviders` initializer, `loadRuleProviders(...)` | `ktlint-cli/.../LoadRuleProviders.kt:17` (1 parameter; property initializer) | No (external deps + `poko` + 2/15 `analysis_failed` in root) | `absent` (property initializer uncovered; enclosing def is `KtlintCommandLine`) |
+| Q12 | Rule 2 | `ktlint-cli/.../ReporterAggregator.kt:58`, `aggregatedReporter`, `loadReporters(it)` | `ktlint-cli/.../LoadReporterProviders.kt:7` (1 parameter; nested lambda) | No (external deps + `poko` + 2/15 `analysis_failed` in root) | `unresolved` (`Kotlin call is inside a lambda, anonymous function, or local function declaration`) |
+| Q13 | Rule 2 | `ktlint-ruleset-standard/.../ImportOrderingRule.kt:242`, `companion object` property, `parseImportsLayout(value)` | `ktlint-ruleset-standard/.../ImportLayoutParser.kt:10` (1 parameter; `companion object`) | No (external deps + `poko` + 1/112 `analysis_failed` in root) | `absent` (`companion object` uncovered; enclosing def is `ImportOrderingRule`) |
+| Q14 | Rule 2 | `ktlint-rule-engine/.../RuleExecutionContext.kt:274`, `createRuleExecutionContext`, `buildPositionInTextLocator(normalizedText)` | `ktlint-rule-engine/.../PositionInTextLocator.kt:8` (1 parameter; caller unit failed parse) | No (external deps + `poko` + caller `analysis_failed`) | `absent` (`RuleExecutionContext.kt` is `pending` / `analysis_failed`, 0 defs) |
+| Q15 | Rule 2 | `ktlint-ruleset-standard/.../WrappingRule.kt:157`, `beforeVisitBlock`, `hasNewLineInClosedRange(...)` (shared fn) | Cross-module `ktlint-rule-engine-core/.../ASTNodeExtension.kt:472` (distinct from backward-compat L707) | No (cross-module dep + `poko` + 1/112 `analysis_failed`; extension caller, 2 params) | `absent` (extension method uncovered; enclosing def is `WrappingRule`) |
+| Q16 | Rule 3 | `ktlint-rule-engine/.../CodeFormatter.kt:35`, `format`, `code.fileNameOrStdin()` (`code: Code`) | `ktlint-rule-engine/.../Code.kt:24` (`Code` has companion; lambda in member fn) | No (external deps + `poko` + 2/29 `analysis_failed`) | `unresolved` (`Kotlin navigation or safe call has an unestablished receiver`) |
+| Q17 | Rule 3 | `ktlint-rule-engine/.../CodeFormatter.kt:61`, `format`, `code.filePathOrStdin()` (`code: Code`) | `ktlint-rule-engine/.../Code.kt:31` (`Code` has companion; lambda + loop) | No (external deps + `poko` + 2/29 `analysis_failed`) | `unresolved` (`Kotlin navigation or safe call has an unestablished receiver`) |
+| Q18 | Rule 3 | `ktlint-rule-engine/.../CodeFormatter.kt:117`, `hasLintErrorsThatCanBeAutocorrectedAfterFormat`, `noAutocorrectHandler.autocorrectDecision(...)` | `ktlint-rule-engine/.../AutocorrectHandler.kt:20` (extension caller; supertype `AutocorrectHandler`; 1 param) | No (external deps + `poko` + 2/29 `analysis_failed`) | `absent` (extension method uncovered; enclosing def is `CodeFormatter`) |
+| Q19 | Rule 3 | `ktlint-rule-engine/.../ThreadSafeEditorConfigCache.kt:57`, `reloadIfExists`, `cacheValue.editorConfigLoader.load(resource)` | External `org.ec4j.core.EditorConfigLoader.load` (chained property in nested lambdas, 1 param) | No (external `ec4j` dep + `poko` + 2/29 `analysis_failed`) | `unresolved` (`Kotlin navigation or safe call has an unestablished receiver`) |
+
+Baseline summary across the 19 `ktlint` queries:
+
+| Rule | Queries | Closed-root eligible | Baseline `fact` | Baseline `unresolved` | Baseline `absent` (`analysis_failed`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rule 1 (`REFERENCES`) | 9 | 0 | 0 | 0 | 9 (0) |
+| Rule 2 (top-level `CALLS`) | 6 | 0 | 0 | 2 | 4 (1) |
+| Rule 3 (typed-param `CALLS`) | 4 | 0 | 0 | 3 | 1 (0) |
+| **Total** | **19** | **0** | **0** | **5** | **14 (1)** |
+
+#### Shared-Symbol Incoming `semidx_references` Baseline (`pinterest/ktlint`)
+
+- `EditorConfig`: 2 targets, 0 relationships, 36 `unresolved_mentions`
+- `EditorConfigProperty`: 2 targets, 0 relationships, 2 `unresolved_mentions`
+- `ElementType`: 2 targets, 0 relationships, 0 `unresolved_mentions`
+- `RuleId`: 2 targets, 0 relationships, 3 `unresolved_mentions`
+- `RuleSetId`: 2 targets, 0 relationships, 0 `unresolved_mentions`
+- `AutocorrectDecision`: 0 targets (`enum class` uncovered), 0 relationships, 0 `unresolved_mentions`
+- `Color`: 0 targets (`enum class` uncovered), 0 relationships, 0 `unresolved_mentions`
+- `NoVarRule`: 2 targets, 0 relationships, 3 `unresolved_mentions`
+- `hasNewLineInClosedRange`: 2 targets, 0 relationships, 2 `unresolved_mentions`
+- `Code`: 1 target, 0 relationships, 0 `unresolved_mentions`
+- `EditorConfigLoader`: 1 target
+  (`io.github.ktlint.core.rule.engine.internal.EditorConfigLoader`, distinct
+  from external `org.ec4j.core.EditorConfigLoader`), 0 relationships, 2
+  `unresolved_mentions`
+
+#### Retained Plan 020 Multiplatform Baseline
 
 - **Retained Plan 020 multiplatform baseline (`kotlinx.coroutines` 1.10.2,
   111 common files under `kotlinx-coroutines-core/common/src`):** 109 current +
@@ -156,20 +296,20 @@ default options (ADR 017 behavior, no `--kotlin-closed-root` yet):
   ([Plan 020 log](020_minimal_kotlin_frontend_progress.md#computed-call-fix-2026-12-01)).
   Retained separately because common multiplatform sources do not satisfy
   ADR 023's source-only JVM closed-root assumptions.
-- **External pinned JVM corpus:** No external pure-JVM Kotlin repository is
-  checked out locally in this offline environment. The self-contained
-  two-compilation `fixtures/kotlin-cross-file/` suite and its 48 labeled queries
-  supply the reproducible Stage 0 JVM baseline. If an additional external
-  pinned JVM repository is desired for Stage 5 comparison, operator approval of
-  the external repo/revision can be recorded before Stage 5.
 
 ### Stage 0 Verification & Handoff
 
 - Compiler oracle: both `compilation_a` and `compilation_b` compiled with
   `kotlinc-jvm 2.4.21`, executed via `java -cp`, and inspected with `javap -c -p`.
-- Live MCP baseline: `zig-out/bin/semidx-mcp --root fixtures/kotlin-cross-file`
+- Live MCP baseline (fixtures): `zig-out/bin/semidx-mcp --root fixtures/kotlin-cross-file`
   served `semidx_sync`, `semidx_health`, `semidx_find_definitions`,
   `semidx_context`, and `semidx_references` over all 48 queries and exited 0.
+- Live MCP baseline (external JVM corpus): `zig-out/bin/semidx-mcp` indexed the
+  pinned `pinterest/ktlint@a6d2533acb1836e1010af3f7842731f32133ec72` checkout
+  and served `semidx_sync`, `semidx_health`, `semidx_repo_map`,
+  `semidx_find_definitions`, `semidx_context`, and `semidx_references` over all
+  19 labeled queries; no third-party repository files were added to this
+  workspace.
 - Full repository lanes with the new committed fixtures in place:
   - `zig fmt --check build.zig src tests` — passed.
   - `zig build test test-mcp preview-gate --summary all` — passed, 37/37 steps,
