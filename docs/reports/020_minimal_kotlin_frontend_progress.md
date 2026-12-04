@@ -580,7 +580,12 @@ v1.1.0 splits `"$propUncond${m()}"` into `string_content("$")`,
   items from the 2026-12-02 review: one-line type body parser failure (P2) and
   detached `annotated_expression` diagnostic (P3).
 
-### Independent review findings for `8242414`, 2026-12-03
+### Independent review of `8242414`, 2026-12-03
+
+- **Receiver-refinement P1, fix cycle 1:** independently verified and closed.
+  The open-class smart casts, external contracts, and final-class and object
+  casts that selected a different declaration now produce `unresolved`.
+  Ordinary member calls and unaffected sibling branches preserve their facts.
 
 - **P2, confirmed, open: calls in local declaration annotations disappear.**
   `kotlinc-jvm 2.4.21` accepts `annotation class Marker(val labels: Array<String>)`
@@ -608,3 +613,9 @@ v1.1.0 splits `"$propUncond${m()}"` into `string_content("$")`,
   source state, target name, range, resolution, explanation, and freshness.
 - `zig build test test-mcp preview-gate --summary all` exited successfully.
   All 37 steps passed, with 455 tests passed and two skipped.
+- **Implementation: 7/8 (8.9/10).** Semantic correctness 2, supported coverage
+  1, incremental equivalence 2, failure handling 2. The open P2 is a coverage
+  regression introduced by this fix cycle.
+- **P1 fix: 8/8 (10/10).** Root cause 2, before and after 2, neighboring
+  counterexamples 2, positive controls 2. This score covers the P1 correction
+  in `8242414`.
