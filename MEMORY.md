@@ -232,8 +232,8 @@ documents that own history, rationale, and evidence.
 - No admitted shared-core `module` or `IMPORTS`.
 - Fixture coverage for Java, Clojure, Zig, Python, Elixir, Kotlin, and Swift is
   scoped in the [preview capability matrix](docs/spec/capability_matrix.md).
-- Python intentional non-scope: arbitrary runtime-mutating decorators, untyped
-  value receivers, dynamic `importlib`/`__getattr__`, `.venv` packages.
+- Python intentional non-scope: runtime-mutating decorators, untyped value receivers, dynamic
+  `importlib`/`__getattr__`, `.venv` packages. Open gap: `X | None` on `TypedDict`/`NamedTuple` ([Follow-up 027](docs/followups/027_python_union_annotations_on_typeddict_and_namedtuple.md)).
 - No Elixir framework/custom `use` (`Phoenix.*`, `Ecto.*`, `Plug.*`, `__using__/1`),
   `import Kernel, only:`, `Record`, `defoverridable`, `@callback` entities,
   runtime `defimpl` dispatch on `Proto.fun(x)`, templates, or cross-umbrella
