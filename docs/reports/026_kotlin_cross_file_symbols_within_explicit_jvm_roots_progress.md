@@ -853,3 +853,39 @@ caller:
 - **Deferred to Stage 5 per the plan:** the capability matrix, `SPEC.md` and
   corpus totals. `MEMORY.md` gained one line for the opt-in behavior.
 - **Not started:** Stage 3.
+
+### Independent Stage 2 review of `b0090f0`, 2026-12-04
+
+- **P1, confirmed, open: a same-file import alias can publish a false type
+  reference.** Put `import demo.Pixel as Alias`, `class Pixel`, `class Alias`,
+  and `fun aliased(x: Alias?): Alias? = x` in one file in package `demo` under
+  an explicit closed root. `kotlinc-jvm 2.4.21` compiles it and `javap -s -p`
+  shows `(Ldemo/Pixel;)Ldemo/Pixel;`. Both recorded MCP `REFERENCES` facts
+  target `demo.Alias`. Removing `class Alias` makes both occurrences unresolved,
+  although `kotlinc` still selects `Pixel`. Moving `Pixel` to a separate file
+  in the same compilation restores both correct facts. In
+  `kotlin_types.Resolver.admit`, the payload-free `.local` discards the
+  resolved classifier name. `kotlin.recordSignatureTypes` then looks up the
+  spelling at the use site in `type_indices`. Retain the resolved declaration
+  through local references and use the written alias only as evidence. Cover
+  same-file aliases with and without a collision, the existing cross-file
+  positive, and a transfer back and forth with `sync` and a fresh index.
++- **P3, confirmed, open: the G16 expected outcome is inconsistent.** The
+  real-project table labels `Buffer<Byte>` `unresolved`. The Stage 2 results
+  and MCP omit the occurrence because its type has arguments. Use `absent`
+  for G16 and G17 in the Stage 5 comparison oracle so a skipped occurrence
+  cannot be counted as a recorded unresolved claim.
++- A live transfer of `Pixel` into the reader's file and back kept the callable
+  ID and matched a fresh MCP index on all three source states. The two claims
+  followed `Pixel -> Alias -> Pixel`; the middle target is wrong in both the
+  incremental and fresh indexes.
++- Independently compiled the pinned 183-file `gameboy-lib` scope with
+  `kotlinc-jvm 2.4.21` and rechecked the `renderPixel` descriptors. Live MCP
+  matched all 15 labeled positive targets. The cold scoped run also reproduced
+  260 analyses for 183 units. `zig fmt --check build.zig src tests` and
+  `zig build test test-mcp preview-gate --summary all` passed (37/37 steps,
+  474 tests passed, two skipped).
++- **Stage 2 acceptance: `blocked`.** Implementation 6/8 (7.8/10): semantic
+  correctness 0, supported coverage 2, incremental equivalence 2, failure
+  handling 2. The P1 was introduced by the initial Stage 2 implementation.
+  Keep Stage 3 pending until the Stage 2 correction is independently reviewed.
