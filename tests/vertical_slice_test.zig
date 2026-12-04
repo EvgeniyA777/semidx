@@ -744,6 +744,13 @@ const Tree = struct {
         };
     }
 
+    fn initWithOptions(gpa: std.mem.Allocator, options: semidx.Index.Options) !Tree {
+        return .{
+            .tmp = testing.tmpDir(.{ .iterate = true }),
+            .index = try semidx.Index.initWithOptions(gpa, "tree", options),
+        };
+    }
+
     fn deinit(self: *Tree) void {
         self.index.deinit();
         self.tmp.cleanup();
@@ -8659,4 +8666,150 @@ test "Swift SwiftPM-shaped indexing records closed-type facts and never resolves
     var stale_calls = member_calls;
     stale_calls.freshness = .stale;
     try testing.expectEqual(@as(usize, 2), broken.countRelationships(stale_calls));
+}
+
+test "Kotlin closed roots isolate compilations, inventory declarations and blockers, and keep ADR 017 facts" {
+    const cross_dir = try std.fs.path.join(testing.allocator, &.{
+        std.fs.path.dirname(build_options.fixtures_dir).?,
+        "kotlin-cross-file",
+    });
+    defer testing.allocator.free(cross_dir);
+
+    var found = try semidx.source.discovery.scan(testing.allocator, testing.io, cross_dir, .{});
+    defer found.deinit();
+    try testing.expectEqual(@as(usize, 10), found.units.len);
+
+    var scoped = try semidx.Index.initWithOptions(testing.allocator, cross_dir, .{
+        .kotlin_closed_roots = &.{ "compilation_a", "compilation_b" },
+    });
+    defer scoped.deinit();
+    _ = try scoped.applyScan(found);
+
+    var baseline = try semidx.Index.init(testing.allocator, cross_dir);
+    defer baseline.deinit();
+    _ = try baseline.applyScan(found);
+
+    // Stage 1 keeps published ADR 017 facts unchanged.
+    var scoped_snap = try scoped.publish();
+    defer scoped_snap.deinit();
+    var baseline_snap = try baseline.publish();
+    defer baseline_snap.deinit();
+    try testing.expectEqual(
+        baseline_snap.countRelationships(.{ .kind = .references }),
+        scoped_snap.countRelationships(.{ .kind = .references }),
+    );
+    try testing.expectEqual(
+        baseline_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }),
+        scoped_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }),
+    );
+    try testing.expectEqual(@as(usize, 0), scoped_snap.countRelationships(.{ .kind = .references }));
+
+    try testing.expectEqual(@as(usize, 2), scoped.kotlinClosedRoots().len);
+    try testing.expectEqualStrings("compilation_a", scoped.kotlinClosedRoots()[0]);
+    try testing.expectEqualStrings("compilation_b", scoped.kotlinClosedRoots()[1]);
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, scoped.kotlinClosureStatus(0));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, scoped.kotlinClosureStatus(1));
+
+    const lib_a = scoped.graph.unitByPath("compilation_a/src/sample/lib/Library.kt").?;
+    const lib_b = scoped.graph.unitByPath("compilation_b/src/sample/lib/Library.kt").?;
+    try testing.expectEqual(@as(?u32, 0), scoped.analyzer.kotlin_scope.scopeOfUnit(lib_a));
+    try testing.expectEqual(@as(?u32, 1), scoped.analyzer.kotlin_scope.scopeOfUnit(lib_b));
+
+    const inv_a = scoped.analyzer.kotlin_scope.inventoryOf(lib_a).?;
+    try testing.expect(inv_a.parse_clean and !inv_a.opens_scope and !inv_a.opens_package);
+    try testing.expectEqualStrings("sample.lib", inv_a.package);
+    try testing.expect(inv_a.findType("Token").?.ordinary_final_class);
+    try testing.expect(inv_a.findType("ExplicitFinal").?.ordinary_final_class);
+    try testing.expect(inv_a.findType("InternalToken").?.ordinary_final_class);
+    try testing.expect(inv_a.findType("ServiceIface").?.eligible);
+    try testing.expect(!inv_a.findType("ServiceIface").?.ordinary_final_class);
+    try testing.expect(inv_a.findType("ConfigObj").?.eligible);
+    try testing.expect(!inv_a.findType("OpenBox").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("DataBox").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("WithSuper").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("WithCompanion").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("WithNested").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("PrivateLibType").?.eligible);
+    try testing.expect(!inv_a.findType("AliasType").?.eligible);
+
+    const token_cls = inv_a.findClass("Token").?;
+    try testing.expect(token_cls.findMember("value").?.eligible);
+    try testing.expect(!token_cls.findMember("secret").?.eligible);
+    try testing.expect(!token_cls.findMember("dup").?.eligible);
+    try testing.expect(!token_cls.findMember("suspendMember").?.eligible);
+    try testing.expect(!token_cls.findMember("genMember").?.eligible);
+    try testing.expect(!token_cls.findMember("withDefault").?.eligible);
+    try testing.expect(!token_cls.findMember("withVararg").?.eligible);
+    try testing.expect(!token_cls.findMember("hiddenMember").?.eligible);
+
+    const inv_b = scoped.analyzer.kotlin_scope.inventoryOf(lib_b).?;
+    try testing.expectEqualStrings("sample.lib", inv_b.package);
+    try testing.expect(inv_b.findType("Token").?.ordinary_final_class);
+}
+
+test "Kotlin closed-root closure responds to empty, broken, Java, scan-blocked, unavailable, and moved units" {
+    const Scope = semidx.frontends.kotlin_scope;
+    var tree = try Tree.initWithOptions(testing.allocator, .{
+        .kotlin_closed_roots = &.{ "mod_a/src", "mod_b/src" },
+    });
+    defer tree.deinit();
+
+    // Clean package-only file + comment-only file preserve closure.
+    try tree.write("mod_a/src/EmptyPkg.kt", "package a\n// nothing here\n");
+    try tree.write("mod_b/src/EmptyDefault.kt", "/* empty */\n");
+    try tree.write("outside/Helper.java", "class Helper {}\n");
+    _ = try tree.rescan();
+
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+    try testing.expect(tree.index.analyzer.kotlin_scope.isPackageClosed(&tree.index.graph, 0, "a"));
+
+    var snap0 = try tree.index.publish();
+    defer snap0.deinit();
+    const empty_u = tree.index.graph.unitByPath("mod_a/src/EmptyPkg.kt").?;
+    try testing.expect(tree.index.analyzer.kotlin_scope.inventoryOf(empty_u).?.isEmptySurface());
+
+    // Java file inside mod_a opens mod_a without affecting mod_b.
+    try tree.write("mod_a/src/Interop.java", "package a;\nclass Interop {}\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.java_input, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+
+    // Move Java file to mod_b: mod_a closes, mod_b opens.
+    try tree.move("mod_a/src/Interop.java", "mod_b/src/Interop.java");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.java_input, tree.index.kotlinClosureStatus(1));
+
+    try tree.remove("mod_b/src/Interop.java");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+
+    // Broken Kotlin syntax inside mod_a opens mod_a only; repairing closes it.
+    try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken {\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.unclosed_unit, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+
+    try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+
+    // Scan blocker inside mod_a opens mod_a; symlink diagnostic on mod_a opens mod_a.
+    tree.tmp.dir.symLink(testing.io, ".", "mod_a/src/loop", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.Unexpected => return error.SkipZigTest,
+        else => return err,
+    };
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.scan_incomplete, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+    try tree.tmp.dir.deleteFile(testing.io, "mod_a/src/loop");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+
+    // Root availability transition opens and closes the affected scope.
+    try tree.index.setKotlinRootAvailable(1, false);
+    try testing.expectEqual(Scope.ClosureBlocker.root_unavailable, tree.index.kotlinClosureStatus(1));
+    try tree.index.setKotlinRootAvailable(1, true);
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
 }

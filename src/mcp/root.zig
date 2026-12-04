@@ -33,6 +33,9 @@ pub const Options = struct {
     /// Opt-in: tool results may carry the source text producers recorded as
     /// evidence for each claim, bounded per claim.
     evidence_text: bool = false,
+    /// Opt-in: explicit root-relative directories that each declare an
+    /// independent Kotlin/JVM compilation (ADR 023).
+    kotlin_closed_roots: []const []const u8 = &.{},
     /// Validated Jev ranking outbound consent (ADR 013 D2), or null when
     /// `--enable-jev-ranking` was absent or consent was incomplete. Never
     /// carries the API key: its value is read and checked for presence in
@@ -56,6 +59,9 @@ pub const Server = struct {
     gpa: Allocator,
     io: Io,
     options: Options,
+    /// Normalized Kotlin closed-root paths owned by the server across sync
+    /// rebuilds (ADR 023).
+    owned_kotlin_closed_roots: [][]const u8,
     /// Diagnostics for the operator. Never stdout.
     log: *Writer,
     index: semidx.Index,
@@ -99,8 +105,35 @@ pub const Server = struct {
     /// it is never stored anywhere but the adapter this constructs, and never
     /// appears in `options`, logs, or any result.
     pub fn init(gpa: Allocator, io: Io, options: Options, log: *Writer, jev_api_key: ?[]const u8) !Server {
-        var index = try semidx.Index.init(gpa, options.root);
+        var index = semidx.Index.initWithOptions(gpa, options.root, .{
+            .kotlin_closed_roots = options.kotlin_closed_roots,
+        }) catch |err| {
+            try log.print("semidx-mcp: invalid --kotlin-closed-root configuration: {t}\n", .{err});
+            try log.flush();
+            return err;
+        };
         errdefer index.deinit();
+
+        const normalized_roots = index.kotlinClosedRoots();
+        for (normalized_roots) |rel| {
+            const dir_status = semidx.source.discovery.checkRelativeDirectory(io, options.root, rel);
+            if (dir_status != .ok) {
+                try log.print("semidx-mcp: invalid --kotlin-closed-root {s}: {t}\n", .{ rel, dir_status });
+                try log.flush();
+                return error.InvalidKotlinClosedRoot;
+            }
+        }
+
+        const owned_kotlin_closed_roots = try gpa.alloc([]const u8, normalized_roots.len);
+        var owned_count: usize = 0;
+        errdefer {
+            for (owned_kotlin_closed_roots[0..owned_count]) |item| gpa.free(item);
+            gpa.free(owned_kotlin_closed_roots);
+        }
+        for (normalized_roots) |rel| {
+            owned_kotlin_closed_roots[owned_count] = try gpa.dupe(u8, rel);
+            owned_count += 1;
+        }
 
         var found = try semidx.source.discovery.scan(gpa, io, options.root, .{});
         defer found.deinit();
@@ -129,6 +162,7 @@ pub const Server = struct {
             .gpa = gpa,
             .io = io,
             .options = options,
+            .owned_kotlin_closed_roots = owned_kotlin_closed_roots,
             .log = log,
             .index = index,
             .snapshot = snapshot,
@@ -158,6 +192,8 @@ pub const Server = struct {
         self.snapshot.deinit();
         if (self.retired) |*retired| retired.deinit();
         self.index.deinit();
+        for (self.owned_kotlin_closed_roots) |rel| self.gpa.free(rel);
+        if (self.owned_kotlin_closed_roots.len > 0) self.gpa.free(self.owned_kotlin_closed_roots);
         self.* = undefined;
     }
 
@@ -473,6 +509,7 @@ pub const Server = struct {
             .rebuilds = &self.rebuilds,
             .last_scan = &self.last_scan,
             .source_state_id = &self.source_state_id,
+            .kotlin_closed_roots = self.owned_kotlin_closed_roots,
         });
         switch (outcome) {
             .scan_failed => |err| return ctx.fail("refresh could not scan the root: {t}; the index was not changed and snapshot revision {d} is still published", .{ err, previous }),
@@ -2770,4 +2807,94 @@ test "the java class-shape and modifier labels reach a tool result" {
         }
     }
     try testing.expectEqual(@as(usize, 4), checked);
+}
+
+test "Server validates kotlin_closed_roots, preserves source_state_id, tracks availability, and keeps options across rebuild" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(test_io, "comp_a/src/pkg");
+    try tmp.dir.createDirPath(test_io, "comp_b/src/pkg");
+    try tmp.dir.createDirPath(test_io, "build/gen");
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "comp_a/src/pkg/Lib.kt", .data = "package pkg\nclass Token {\n    fun value() = 1\n}\n" });
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "comp_b/src/pkg/Lib.kt", .data = "package pkg\nclass Token {\n    fun value() = 2\n}\n" });
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "plain.kt", .data = "fun loose() {}\n" });
+
+    const root = try tmp.dir.realPathFileAlloc(test_io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+
+    var log_plain: Writer.Allocating = .init(testing.allocator);
+    defer log_plain.deinit();
+    var srv_plain = try Server.init(testing.allocator, test_io, .{ .root = root }, &log_plain.writer, null);
+    defer srv_plain.deinit();
+
+    var log_scoped: Writer.Allocating = .init(testing.allocator);
+    defer log_scoped.deinit();
+    var srv_scoped = try Server.init(
+        testing.allocator,
+        test_io,
+        .{ .root = root, .kotlin_closed_roots = &.{ "comp_a/src", "comp_b/src" } },
+        &log_scoped.writer,
+        null,
+    );
+    defer srv_scoped.deinit();
+
+    // Option never changes source_state_id over the same tree.
+    try testing.expect(semidx.source.identity.same(srv_plain.source_state_id, srv_scoped.source_state_id));
+    try testing.expectEqual(@as(usize, 2), srv_scoped.owned_kotlin_closed_roots.len);
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(0));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(1));
+
+    // Reject overlap, duplicate, excluded, missing, file-not-dir, and symlink.
+    var log_err: Writer.Allocating = .init(testing.allocator);
+    defer log_err.deinit();
+    try testing.expectError(error.OverlappingRoots, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{ "comp_a", "comp_a/src" } }, &log_err.writer, null));
+    try testing.expectError(error.DuplicateRoot, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{ "comp_a/src", "./comp_a/src/" } }, &log_err.writer, null));
+    try testing.expectError(error.ExcludedDirectory, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{"build/gen"} }, &log_err.writer, null));
+    try testing.expectError(error.InvalidKotlinClosedRoot, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{"missing_dir"} }, &log_err.writer, null));
+    try testing.expectError(error.InvalidKotlinClosedRoot, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{"plain.kt"} }, &log_err.writer, null));
+
+    tmp.dir.symLink(test_io, "comp_a", "sym_comp", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.Unexpected => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expectError(error.InvalidKotlinClosedRoot, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{"sym_comp/src"} }, &log_err.writer, null));
+    tmp.dir.deleteFile(test_io, "sym_comp") catch {};
+
+    // Root removed after startup: sync marks scope root_unavailable; restoring closes it.
+    try tmp.dir.rename("comp_b/src", tmp.dir, "comp_b_moved_src", test_io);
+    var out1: Writer.Allocating = .init(testing.allocator);
+    defer out1.deinit();
+    try srv_scoped.handleLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{" ++ modern_meta ++ ",\"name\":\"semidx_sync\",\"arguments\":{}}}",
+        &out1.writer,
+    );
+    try testing.expect(!srv_scoped.index.kotlinRootAvailable(1));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.root_unavailable, srv_scoped.index.kotlinClosureStatus(1));
+    try testing.expect(srv_scoped.index.kotlinRootAvailable(0));
+
+    try tmp.dir.rename("comp_b_moved_src", tmp.dir, "comp_b/src", test_io);
+    var out2: Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    try srv_scoped.handleLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{" ++ modern_meta ++ ",\"name\":\"semidx_sync\",\"arguments\":{}}}",
+        &out2.writer,
+    );
+    try testing.expect(srv_scoped.index.kotlinRootAvailable(1));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(1));
+
+    // Poisoned rebuild preserves kotlin_closed_roots on the replacement Index.
+    srv_scoped.poisoned = true;
+    var out3: Writer.Allocating = .init(testing.allocator);
+    defer out3.deinit();
+    try srv_scoped.handleLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{" ++ modern_meta ++ ",\"name\":\"semidx_sync\",\"arguments\":{}}}",
+        &out3.writer,
+    );
+    try testing.expect(!srv_scoped.poisoned);
+    try testing.expectEqual(@as(u32, 1), srv_scoped.rebuilds);
+    try testing.expectEqual(@as(usize, 2), srv_scoped.index.kotlinClosedRoots().len);
+    try testing.expectEqualStrings("comp_a/src", srv_scoped.index.kotlinClosedRoots()[0]);
+    try testing.expectEqualStrings("comp_b/src", srv_scoped.index.kotlinClosedRoots()[1]);
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(0));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(1));
 }

@@ -42,6 +42,7 @@ pub const Target = struct {
     rebuilds: *u32,
     last_scan: *semidx.Index.ScanOutcome,
     source_state_id: *SourceStateId,
+    kotlin_closed_roots: []const []const u8 = &.{},
 };
 
 /// What a rebuild-then-reconcile step failed at, and whether the emergency
@@ -104,6 +105,19 @@ pub fn preflight(gpa: Allocator, io: Io, root: []const u8, retained: SourceState
     };
 }
 
+fn checkRootAvailability(
+    gpa: Allocator,
+    io: Io,
+    root: []const u8,
+    kotlin_closed_roots: []const []const u8,
+) Allocator.Error![]bool {
+    const avail = try gpa.alloc(bool, kotlin_closed_roots.len);
+    for (kotlin_closed_roots, avail) |rel, *slot| {
+        slot.* = semidx.source.discovery.checkRelativeDirectory(io, root, rel) == .ok;
+    }
+    return avail;
+}
+
 /// Runs one scan/compare/apply/publish cycle against `target`.
 pub fn run(target: Target) Error!Outcome {
     var found = semidx.source.discovery.scan(target.gpa, target.io, target.root, .{}) catch |err| {
@@ -113,17 +127,35 @@ pub fn run(target: Target) Error!Outcome {
 
     const observed = try identity.calculate(target.gpa, found);
 
-    if (!target.poisoned.* and identity.same(target.source_state_id.*, observed)) {
+    const avail = if (target.kotlin_closed_roots.len > 0)
+        try checkRootAvailability(target.gpa, target.io, target.root, target.kotlin_closed_roots)
+    else
+        &[_]bool{};
+    defer if (avail.len > 0) target.gpa.free(avail);
+
+    var availability_changed = false;
+    for (avail, 0..) |ok, idx| {
+        if (target.index.kotlinRootAvailable(@intCast(idx)) != ok) {
+            availability_changed = true;
+            break;
+        }
+    }
+
+    if (!target.poisoned.* and !availability_changed and identity.same(target.source_state_id.*, observed)) {
         return .unchanged;
     }
 
-    if (target.poisoned.* and !try rebuild(target, found)) {
+    if (target.poisoned.* and !try rebuild(target, found, avail)) {
         return .rebuild_retry_failed;
     }
 
+    for (avail, 0..) |ok, idx| {
+        target.index.setKotlinRootAvailable(@intCast(idx), ok) catch |err| return reconcileFailed(target, found, avail, "updating root availability", err);
+    }
+
     const previous = target.snapshot.revision;
-    const outcome = target.index.applyScan(found) catch |err| return reconcileFailed(target, found, "applying the scan", err);
-    const next = target.index.publish() catch |err| return reconcileFailed(target, found, "publishing", err);
+    const outcome = target.index.applyScan(found) catch |err| return reconcileFailed(target, found, avail, "applying the scan", err);
+    const next = target.index.publish() catch |err| return reconcileFailed(target, found, avail, "publishing", err);
 
     const rebuilt = target.retired.* != null;
     target.snapshot.deinit();
@@ -142,25 +174,36 @@ pub fn run(target: Target) Error!Outcome {
     } };
 }
 
-fn reconcileFailed(target: Target, found: semidx.source.SourceScan, stage: []const u8, err: anyerror) Error!Outcome {
+fn reconcileFailed(target: Target, found: semidx.source.SourceScan, avail: []const bool, stage: []const u8, err: anyerror) Error!Outcome {
     try target.log.print("semidx-mcp: sync: {s} failed: {t}; rebuilding the index\n", .{ stage, err });
     try target.log.flush();
     target.poisoned.* = true;
-    const rebuilt = try rebuild(target, found);
+    const rebuilt = try rebuild(target, found, avail);
     return .{ .reconcile_failed = .{ .stage = stage, .err = err, .rebuilt = rebuilt } };
 }
 
 /// Builds a fresh index from `found` above the current index's ids. On
 /// success it becomes the index; the index the published snapshot borrows
 /// from stays alive until a snapshot of the new one replaces it.
-fn rebuild(target: Target, found: semidx.source.SourceScan) Error!bool {
+fn rebuild(target: Target, found: semidx.source.SourceScan, avail: []const bool) Error!bool {
     const floor = target.index.graph.idFloor();
-    var fresh = semidx.Index.initAfter(target.gpa, target.root, floor) catch |err| {
+    var fresh = semidx.Index.initAfterWithOptions(target.gpa, target.root, floor, .{
+        .kotlin_closed_roots = target.kotlin_closed_roots,
+    }) catch |err| {
         try target.log.print("semidx-mcp: sync: recovery: creating a fresh index failed: {t}\n", .{err});
         try target.log.flush();
         target.poisoned.* = true;
         return false;
     };
+    for (avail, 0..) |ok, idx| {
+        fresh.setKotlinRootAvailable(@intCast(idx), ok) catch |err| {
+            try target.log.print("semidx-mcp: sync: recovery: setting root availability failed: {t}\n", .{err});
+            try target.log.flush();
+            fresh.deinit();
+            target.poisoned.* = true;
+            return false;
+        };
+    }
     _ = fresh.applyScan(found) catch |err| {
         try target.log.print("semidx-mcp: sync: recovery: indexing the scan into a fresh index failed: {t}\n", .{err});
         try target.log.flush();

@@ -2,7 +2,7 @@
 title: "Kotlin cross-file symbols within explicit JVM roots"
 doc_type: "plan"
 lifecycle: "active"
-status: "blocked"
+status: "in_progress"
 agent_action: "reference_for_context"
 updated: "2026-12-03"
 ---

@@ -24,6 +24,7 @@ pub const python_identifiers = @import("python_identifiers.zig");
 pub const elixir = @import("elixir.zig");
 pub const elixir_modules = @import("elixir_modules.zig");
 pub const kotlin = @import("kotlin.zig");
+pub const kotlin_scope = @import("kotlin_scope.zig");
 pub const swift = @import("swift.zig");
 
 const model = core.model;
@@ -80,6 +81,9 @@ pub const Analyzer = struct {
     /// Superset hints of Python module providers and readers, re-read from the
     /// graph on every cross-unit lookup.
     python_modules: python_modules.Modules,
+    /// Explicit Kotlin/JVM compilation roots, declaration & blocker
+    /// inventories, closure state, and reader invalidation hints (ADR 023).
+    kotlin_scope: kotlin_scope.Scope,
 
     pub const default_budget: ts.Budget = .{ .max_bytes = 8 << 20 };
 
@@ -93,6 +97,28 @@ pub const Analyzer = struct {
             .java_members = java_members.Members.init(gpa),
             .elixir_modules = elixir_modules.Modules.init(gpa),
             .python_modules = python_modules.Modules.init(gpa),
+            .kotlin_scope = kotlin_scope.Scope.init(gpa),
+        };
+    }
+
+    pub fn initWithKotlinRoots(
+        gpa: Allocator,
+        budget: ?ts.Budget,
+        kotlin_closed_roots: []const []const u8,
+        excluded_directories: []const []const u8,
+    ) kotlin_scope.ConfigError!Analyzer {
+        var scope = try kotlin_scope.Scope.initWithRoots(gpa, kotlin_closed_roots, excluded_directories);
+        errdefer scope.deinit();
+        return .{
+            .gpa = gpa,
+            .parsers = @splat(null),
+            .budget = budget,
+            .invocations = 0,
+            .java_packages = java_packages.Packages.init(gpa),
+            .java_members = java_members.Members.init(gpa),
+            .elixir_modules = elixir_modules.Modules.init(gpa),
+            .python_modules = python_modules.Modules.init(gpa),
+            .kotlin_scope = scope,
         };
     }
 
@@ -105,6 +131,7 @@ pub const Analyzer = struct {
         self.java_members.deinit();
         self.elixir_modules.deinit();
         self.python_modules.deinit();
+        self.kotlin_scope.deinit();
         self.* = undefined;
     }
 
@@ -140,6 +167,9 @@ pub const Analyzer = struct {
         self.invocations += 1;
 
         const parser = self.parserFor(language) catch {
+            if (graph != null and language == .kotlin and self.kotlin_scope.scopeOfUnit(input.unit.id) != null) {
+                try self.kotlin_scope.noteUnavailable(input.unit.id);
+            }
             try builder.addDiagnostic(.analysis_unavailable, try builder.print(
                 "no {s} parser is available in this build, so the unit was not analyzed",
                 .{language.tag()},
@@ -148,6 +178,9 @@ pub const Analyzer = struct {
         };
 
         var tree = parser.parse(input.unit.bytes, self.budget) catch {
+            if (graph != null and language == .kotlin and self.kotlin_scope.scopeOfUnit(input.unit.id) != null) {
+                try self.kotlin_scope.noteUnavailable(input.unit.id);
+            }
             try builder.addDiagnostic(.analysis_unavailable, try builder.print(
                 "the {s} parser produced no tree for this source unit, so it was not analyzed",
                 .{language.tag()},
@@ -198,7 +231,13 @@ pub const Analyzer = struct {
                     elixir.Context.empty;
                 try elixir.analyze(builder, input, tree, context);
             },
-            .kotlin => try kotlin.analyze(builder, input, tree),
+            .kotlin => {
+                if (graph != null and self.kotlin_scope.scopeForPath(input.unit.path) != null) {
+                    const inv = try kotlin.extractUnitInventory(self.gpa, tree.root(), input.unit.bytes);
+                    try self.kotlin_scope.noteInventory(input.unit.id, inv);
+                }
+                try kotlin.analyze(builder, input, tree);
+            },
             .swift => try swift.analyze(builder, input, tree),
         }
     }
@@ -5869,4 +5908,9 @@ test "Swift signatures keep overload identities across body edits and report cha
     defer snapshot.deinit();
     try testing.expectEqual(@as(usize, 1), snapshot.countDiagnostics(.analysis_failed));
     try testing.expect(snapshot.findDefinition("Sample.swift", "Crate") == null);
+}
+
+test {
+    _ = kotlin_scope;
+    _ = kotlin;
 }

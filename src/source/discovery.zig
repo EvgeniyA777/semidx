@@ -30,6 +30,92 @@ pub const Error = error{
     RootUnavailable,
 } || Allocator.Error;
 
+pub const DirectoryStatus = enum {
+    ok,
+    missing,
+    not_directory,
+    symlink,
+    unreadable,
+};
+
+fn classifySegmentError(io: Io, parent: Io.Dir, segment: []const u8, err: anyerror) DirectoryStatus {
+    if (parent.statFile(io, segment, .{ .follow_symlinks = false })) |st| {
+        if (st.kind == .sym_link) return .symlink;
+        if (st.kind != .directory) return .not_directory;
+    } else |_| {}
+    return classifyOpenDirError(err);
+}
+
+fn classifyOpenDirError(err: anyerror) DirectoryStatus {
+    return switch (err) {
+        error.FileNotFound => .missing,
+        error.NotDir => .not_directory,
+        error.SymLinkLoop => .symlink,
+        else => .unreadable,
+    };
+}
+
+/// Checks whether a normalized root-relative directory path exists as a
+/// readable non-symlink directory under `root`.
+pub fn checkRelativeDirectory(
+    io: Io,
+    root: []const u8,
+    normalized_rel: []const u8,
+) DirectoryStatus {
+    var root_dir = Io.Dir.cwd().openDir(io, root, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch |err| return classifyOpenDirError(err);
+    defer root_dir.close(io);
+
+    return checkRelativeDirectoryAt(io, root_dir, normalized_rel);
+}
+
+/// Checks whether a normalized root-relative directory path exists as a
+/// readable non-symlink directory under an already-open `root_dir`.
+pub fn checkRelativeDirectoryAt(
+    io: Io,
+    root_dir: Io.Dir,
+    normalized_rel: []const u8,
+) DirectoryStatus {
+    if (std.mem.eql(u8, normalized_rel, ".")) {
+        var check = root_dir.openDir(io, ".", .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch |err| return classifyOpenDirError(err);
+        defer check.close(io);
+        var it = check.iterate();
+        _ = it.next(io) catch return .unreadable;
+        return .ok;
+    }
+
+    var current = root_dir;
+    var owns_current = false;
+    defer if (owns_current) current.close(io);
+
+    var segments = std.mem.splitScalar(u8, normalized_rel, '/');
+    while (segments.next()) |segment| {
+        if (segment.len == 0) continue;
+        if (current.statFile(io, segment, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return .symlink;
+            if (st.kind != .directory) return .not_directory;
+        } else |stat_err| {
+            if (stat_err == error.FileNotFound) return .missing;
+        }
+        const next = current.openDir(io, segment, .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch |err| return classifySegmentError(io, current, segment, err);
+        if (owns_current) current.close(io);
+        current = next;
+        owns_current = true;
+    }
+
+    var it = current.iterate();
+    _ = it.next(io) catch return .unreadable;
+    return .ok;
+}
+
 /// Walks `root` and returns everything it found and everything it declined.
 pub fn scan(
     gpa: Allocator,
@@ -561,4 +647,33 @@ test "a scan finds SwiftPM units and skips interfaces and Swift build outputs by
     try testing.expectEqualStrings("Sources/App/Main.swift", found.units[1].path);
     for (found.units) |unit| try testing.expectEqual(model.Language.swift, unit.language);
     try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
+}
+
+test "checkRelativeDirectoryAt validates directories, symlinks, files, and missing paths" {
+    var tree = Tree.init();
+    defer tree.deinit();
+
+    try tree.directory("mod_a/src");
+    try tree.file("mod_a/src/Main.kt", "fun main() = Unit\n");
+    try tree.file("plain_file.txt", "not a dir\n");
+    try tree.directory("real_dir");
+
+    try testing.expectEqual(DirectoryStatus.ok, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "."));
+    try testing.expectEqual(DirectoryStatus.ok, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "mod_a/src"));
+    try testing.expectEqual(DirectoryStatus.missing, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "missing/src"));
+    try testing.expectEqual(DirectoryStatus.not_directory, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "plain_file.txt"));
+
+    tree.tmp.dir.symLink(test_io, "real_dir", "sym_root", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.Unexpected => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expectEqual(DirectoryStatus.symlink, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "sym_root"));
+    try testing.expectEqual(DirectoryStatus.symlink, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "sym_root/nested"));
+
+    tree.tmp.dir.symLink(test_io, "plain_file.txt", "sym_file", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.Unexpected => return error.SkipZigTest,
+        else => return err,
+    };
+    const sym_file_status = checkRelativeDirectoryAt(test_io, tree.tmp.dir, "sym_file");
+    try testing.expect(sym_file_status == .symlink or sym_file_status == .not_directory);
 }

@@ -7,17 +7,20 @@ const std = @import("std");
 const mcp = @import("semidx_mcp");
 
 const usage =
-    \\usage: semidx-mcp [--root <dir>] [--allow-evidence-text] [--version]
+    \\usage: semidx-mcp [--root <dir>] [--kotlin-closed-root <dir>]...
+    \\                  [--allow-evidence-text] [--version]
     \\                  [--enable-jev-ranking --jev-endpoint <https-url>
     \\                   --jev-model <versioned-id> --jev-send <categories>]
     \\
     \\Indexes <dir> (default: the current directory) into an in-memory semantic
     \\graph and serves it as an MCP server over stdio.
     \\
-    \\  --root <dir>              source tree to index; result paths are relative to it
-    \\  --allow-evidence-text     let tool results include the source text producers
-    \\                            recorded as evidence, bounded per claim; off by default
-    \\  --version                 print the product version to stdout and exit
+    \\  --root <dir>                  source tree to index; result paths are relative to it
+    \\  --kotlin-closed-root <dir>    repeatable root-relative directory declaring an
+    \\                                independent Kotlin/JVM compilation ("." for whole root)
+    \\  --allow-evidence-text         let tool results include the source text producers
+    \\                                recorded as evidence, bounded per claim; off by default
+    \\  --version                     print the product version to stdout and exit
     \\
     \\Optional Jev ranking projection (ADR 013; off by default, no outbound
     \\attempt unless all four inputs below are present and valid):
@@ -43,6 +46,11 @@ pub fn main(init: std.process.Init) !void {
     var options: mcp.Options = .{ .root = "." };
     var root_owned: ?[]u8 = null;
     defer if (root_owned) |root| gpa.free(root);
+    var kotlin_closed_roots: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (kotlin_closed_roots.items) |dir| gpa.free(dir);
+        kotlin_closed_roots.deinit(gpa);
+    }
 
     var enable_jev_ranking = false;
     var jev_endpoint: []const u8 = "";
@@ -58,6 +66,10 @@ pub fn main(init: std.process.Init) !void {
             if (root_owned) |previous| gpa.free(previous);
             root_owned = try gpa.dupe(u8, root);
             options.root = root_owned.?;
+        } else if (std.mem.eql(u8, argument, "--kotlin-closed-root")) {
+            const dir = arguments.next() orelse return fail(log, "--kotlin-closed-root needs a root-relative directory");
+            try kotlin_closed_roots.append(gpa, try gpa.dupe(u8, dir));
+            options.kotlin_closed_roots = kotlin_closed_roots.items;
         } else if (std.mem.eql(u8, argument, "--allow-evidence-text")) {
             options.evidence_text = true;
         } else if (std.mem.eql(u8, argument, "--enable-jev-ranking")) {
@@ -106,6 +118,10 @@ pub fn main(init: std.process.Init) !void {
     };
     defer server.deinit();
     server.wireJevProvider();
+    if (server.owned_kotlin_closed_roots.len > 0) {
+        try log.print("semidx-mcp: Kotlin closed roots enabled ({d}) for {s}\n", .{ server.owned_kotlin_closed_roots.len, options.root });
+        try log.flush();
+    }
     if (options.evidence_text) {
         try log.print("semidx-mcp: evidence text is enabled for {s}\n", .{options.root});
         try log.flush();

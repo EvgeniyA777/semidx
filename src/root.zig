@@ -75,17 +75,78 @@ pub const Index = struct {
     graph: Graph,
     analyzer: Analyzer,
 
+    pub const Options = struct {
+        kotlin_closed_roots: []const []const u8 = &.{},
+        excluded_directories: []const []const u8 = &source.scan.default_excluded_directories,
+    };
+
     pub fn init(gpa: Allocator, repository_path: []const u8) !Index {
         return initAfter(gpa, repository_path, .{});
+    }
+
+    pub fn initWithOptions(
+        gpa: Allocator,
+        repository_path: []const u8,
+        options: Options,
+    ) !Index {
+        return initAfterWithOptions(gpa, repository_path, .{}, options);
     }
 
     /// An empty index that issues none of the ids an earlier index for the same
     /// consumer issued. See `Graph.IdFloor`.
     pub fn initAfter(gpa: Allocator, repository_path: []const u8, floor: Graph.IdFloor) !Index {
+        return initAfterWithOptions(gpa, repository_path, floor, .{});
+    }
+
+    pub fn initAfterWithOptions(
+        gpa: Allocator,
+        repository_path: []const u8,
+        floor: Graph.IdFloor,
+        options: Options,
+    ) !Index {
+        var analyzer = try Analyzer.initWithKotlinRoots(
+            gpa,
+            Analyzer.default_budget,
+            options.kotlin_closed_roots,
+            options.excluded_directories,
+        );
+        errdefer analyzer.deinit();
+        const graph = try Graph.initAfter(gpa, repository_path, floor);
         return .{
-            .graph = try Graph.initAfter(gpa, repository_path, floor),
-            .analyzer = Analyzer.init(gpa, Analyzer.default_budget),
+            .graph = graph,
+            .analyzer = analyzer,
         };
+    }
+
+    pub fn kotlinClosedRoots(self: *const Index) []const []u8 {
+        return self.analyzer.kotlin_scope.roots.items;
+    }
+
+    pub fn kotlinClosureStatus(
+        self: *const Index,
+        scope_id: frontends.kotlin_scope.ScopeId,
+    ) frontends.kotlin_scope.ClosureBlocker {
+        return self.analyzer.kotlin_scope.closureStatus(&self.graph, scope_id);
+    }
+
+    pub fn kotlinRootAvailable(
+        self: *const Index,
+        scope_id: frontends.kotlin_scope.ScopeId,
+    ) bool {
+        return self.analyzer.kotlin_scope.rootAvailable(scope_id);
+    }
+
+    pub fn setKotlinRootAvailable(
+        self: *Index,
+        scope_id: frontends.kotlin_scope.ScopeId,
+        available: bool,
+    ) !void {
+        if (!self.analyzer.kotlin_scope.setRootAvailable(scope_id, available)) return;
+        var upkeep = try Upkeep.begin(self, &.{});
+        defer upkeep.deinit();
+        upkeep.step += 1;
+        try upkeep.noteChangedKotlinScope(scope_id);
+        try upkeep.finish(null);
     }
 
     pub fn deinit(self: *Index) void {
@@ -117,6 +178,7 @@ pub const Index = struct {
         upkeep: *Upkeep,
     ) !model.SourceUnitId {
         const unit = try self.graph.addSourceUnit(path, language, bytes);
+        try self.analyzer.kotlin_scope.trackUnit(unit, language, path);
         try self.analyzeAdded(unit, upkeep);
         return unit;
     }
@@ -126,6 +188,7 @@ pub const Index = struct {
         upkeep.before.clearRetainingCapacity();
         upkeep.shape_before.clearRetainingCapacity();
         upkeep.elixir_shape_before.clearRetainingCapacity();
+        frontends.kotlin_scope.freeAspects(self.graph.gpa, &upkeep.kotlin_shape_before);
         _ = try self.analyzer.indexUnit(&self.graph, unit);
         try upkeep.recordAnalysis(unit);
     }
@@ -233,11 +296,31 @@ pub const Index = struct {
         var upkeep = try Upkeep.begin(self, seeds.items);
         defer upkeep.deinit();
 
+        const kt_count = self.analyzer.kotlin_scope.rootCount();
+        const prev_kt_scan_blocked = if (kt_count > 0)
+            try gpa.dupe(bool, self.analyzer.kotlin_scope.scan_blocked)
+        else
+            &.{};
+        defer if (kt_count > 0) gpa.free(prev_kt_scan_blocked);
+        if (kt_count > 0) {
+            self.analyzer.kotlin_scope.resetScanBlockers();
+            for (found.diagnostics) |diagnostic| {
+                self.analyzer.kotlin_scope.noteScanDiagnostic(diagnostic.path, diagnostic.message);
+            }
+            for (prev_kt_scan_blocked, self.analyzer.kotlin_scope.scan_blocked, 0..) |was, now, sid| {
+                if (was != now) {
+                    upkeep.step += 1;
+                    try upkeep.noteChangedKotlinScope(@intCast(sid));
+                }
+            }
+        }
+
         for (correspondence.decisions) |decision| {
             switch (decision) {
                 .removed => |id| {
                     try upkeep.captureBefore(id);
                     try self.graph.removeSourceUnit(id);
+                    self.analyzer.kotlin_scope.untrackUnit(id);
                     try upkeep.recordRemoval();
                     outcome.removed += 1;
                 },
@@ -255,13 +338,17 @@ pub const Index = struct {
             for (moved_old_py_mods.items) |m| gpa.free(m);
             moved_old_py_mods.deinit(gpa);
         }
+        var moved_kt_scopes: std.ArrayList(frontends.kotlin_scope.ScopeId) = .empty;
+        defer moved_kt_scopes.deinit(gpa);
         for (correspondence.decisions) |decision| {
             switch (decision) {
                 .renamed => |match| {
                     const destination = found.units[match.scan_index].path;
                     const rec = self.graph.unit(match.id);
                     const origin = if (rec) |r| r.path else "";
-                    const is_python = if (rec) |r| r.language == .python else false;
+                    const lang: model.Language = if (rec) |r| r.language else .java;
+                    const is_python = lang == .python;
+                    const old_kt_scope = self.analyzer.kotlin_scope.scopeOfUnit(match.id);
                     // For Python, the filename stem IS the module name, so any
                     // path change (even in the same directory) changes the module
                     // name and must notify readers of both old and new names.
@@ -271,8 +358,16 @@ pub const Index = struct {
                         }
                     }
 
+                    try self.analyzer.kotlin_scope.moveUnit(match.id, lang, destination);
+                    const new_kt_scope = self.analyzer.kotlin_scope.scopeOfUnit(match.id);
+                    if (old_kt_scope != new_kt_scope) {
+                        if (old_kt_scope) |sid| try moved_kt_scopes.append(gpa, sid);
+                        if (new_kt_scope) |sid| try moved_kt_scopes.append(gpa, sid);
+                    }
+
                     const relocated = relocatedPath(origin, destination) or
-                        (is_python and !std.mem.eql(u8, origin, destination));
+                        (is_python and !std.mem.eql(u8, origin, destination)) or
+                        old_kt_scope != new_kt_scope;
                     _ = try self.graph.setSourceUnitPath(match.id, destination);
                     outcome.renamed += 1;
                     if (relocated) try moved.append(gpa, match.id);
@@ -289,7 +384,9 @@ pub const Index = struct {
             switch (decision) {
                 .added => |scan_index| {
                     const unit = found.units[scan_index];
-                    try added.append(gpa, try self.graph.addSourceUnit(unit.path, unit.language, unit.bytes));
+                    const uid = try self.graph.addSourceUnit(unit.path, unit.language, unit.bytes);
+                    try self.analyzer.kotlin_scope.trackUnit(uid, unit.language, unit.path);
+                    try added.append(gpa, uid);
                 },
                 else => {},
             }
@@ -322,7 +419,9 @@ pub const Index = struct {
                 _ = try self.analyzer.indexUnit(&self.graph, unit);
                 outcome.analyzed += 1;
             }
-            try upkeep.recordRenames(moved.items, moved_old_py_mods.items);
+            try upkeep.recordRenames(moved.items, moved_old_py_mods.items, moved_kt_scopes.items);
+        } else if (moved_kt_scopes.items.len != 0) {
+            try upkeep.recordRenames(&.{}, &.{}, moved_kt_scopes.items);
         }
 
         try upkeep.finish(&outcome);
@@ -382,22 +481,41 @@ pub const Index = struct {
     ) !void {
         const rec = self.graph.unit(unit);
         const origin = if (rec) |r| r.path else "";
-        const is_python = if (rec) |r| r.language == .python else false;
+        const lang: model.Language = if (rec) |r| r.language else .java;
+        const is_python = lang == .python;
         const old_py_mod = if (is_python)
             try frontends.python_modules.anyModuleNameOf(&self.graph, unit, self.graph.gpa)
         else
             null;
         defer if (old_py_mod) |m| self.graph.gpa.free(m);
 
+        const old_kt_scope = self.analyzer.kotlin_scope.scopeOfUnit(unit);
+        try self.analyzer.kotlin_scope.moveUnit(unit, lang, path);
+        const new_kt_scope = self.analyzer.kotlin_scope.scopeOfUnit(unit);
+
+        var kt_scopes_buf: [2]frontends.kotlin_scope.ScopeId = undefined;
+        var kt_scopes_len: usize = 0;
+        if (old_kt_scope != new_kt_scope) {
+            if (old_kt_scope) |sid| {
+                kt_scopes_buf[kt_scopes_len] = sid;
+                kt_scopes_len += 1;
+            }
+            if (new_kt_scope) |sid| {
+                kt_scopes_buf[kt_scopes_len] = sid;
+                kt_scopes_len += 1;
+            }
+        }
+
         const relocated = relocatedPath(origin, path) or
-            (is_python and !std.mem.eql(u8, origin, path));
+            (is_python and !std.mem.eql(u8, origin, path)) or
+            old_kt_scope != new_kt_scope;
         var upkeep = try Upkeep.begin(self, &.{unit});
         defer upkeep.deinit();
         _ = try self.graph.setSourceUnitPath(unit, path);
         if (relocated) {
             _ = try self.analyzer.indexUnit(&self.graph, unit);
             const old_slice: []const []const u8 = if (old_py_mod) |m| &.{m} else &.{};
-            try upkeep.recordRenames(&.{unit}, old_slice);
+            try upkeep.recordRenames(&.{unit}, old_slice, kt_scopes_buf[0..kt_scopes_len]);
         }
         try upkeep.finish(null);
     }
@@ -409,6 +527,7 @@ pub const Index = struct {
         defer upkeep.deinit();
         try upkeep.captureBefore(unit);
         try self.graph.removeSourceUnit(unit);
+        self.analyzer.kotlin_scope.untrackUnit(unit);
         try upkeep.recordRemoval();
         try upkeep.finish(null);
     }
@@ -517,6 +636,12 @@ const Upkeep = struct {
     python_shape_after: std.ArrayList(frontends.python_modules.Aspect),
     /// Dotted Python module names whose export surface changed, and when.
     changed_python_modules: std.StringHashMapUnmanaged(u64),
+    /// Explicit-root Kotlin scope, package, declaration, and member shapes.
+    kotlin_shape_before: std.ArrayList(frontends.kotlin_scope.Aspect),
+    kotlin_shape_after: std.ArrayList(frontends.kotlin_scope.Aspect),
+    changed_kotlin_scopes: std.AutoHashMapUnmanaged(frontends.kotlin_scope.ScopeId, u64),
+    changed_kotlin_names: std.StringHashMapUnmanaged(u64),
+    changed_kotlin_members: std.StringHashMapUnmanaged(u64),
     /// Units owed reanalysis because a unit they read is changing.
     dependents: []const model.SourceUnitId,
     exhausted: bool,
@@ -548,6 +673,11 @@ const Upkeep = struct {
             .python_shape_before = .empty,
             .python_shape_after = .empty,
             .changed_python_modules = .empty,
+            .kotlin_shape_before = .empty,
+            .kotlin_shape_after = .empty,
+            .changed_kotlin_scopes = .empty,
+            .changed_kotlin_names = .empty,
+            .changed_kotlin_members = .empty,
             .dependents = dependents,
             .exhausted = exhausted,
         };
@@ -571,6 +701,17 @@ const Upkeep = struct {
         var py_it = self.changed_python_modules.keyIterator();
         while (py_it.next()) |key| self.gpa.free(key.*);
         self.changed_python_modules.deinit(self.gpa);
+        frontends.kotlin_scope.freeAspects(self.gpa, &self.kotlin_shape_before);
+        self.kotlin_shape_before.deinit(self.gpa);
+        frontends.kotlin_scope.freeAspects(self.gpa, &self.kotlin_shape_after);
+        self.kotlin_shape_after.deinit(self.gpa);
+        self.changed_kotlin_scopes.deinit(self.gpa);
+        var kt_name_it = self.changed_kotlin_names.keyIterator();
+        while (kt_name_it.next()) |key| self.gpa.free(key.*);
+        self.changed_kotlin_names.deinit(self.gpa);
+        var kt_mem_it = self.changed_kotlin_members.keyIterator();
+        while (kt_mem_it.next()) |key| self.gpa.free(key.*);
+        self.changed_kotlin_members.deinit(self.gpa);
         self.gpa.free(self.dependents);
         self.* = undefined;
     }
@@ -586,6 +727,8 @@ const Upkeep = struct {
         try frontends.elixir_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.elixir_shape_before);
         frontends.python_modules.freeAspects(self.gpa, &self.python_shape_before);
         try frontends.python_modules.aspectsOf(&self.index.graph, &self.index.analyzer.python_modules, unit, self.gpa, &self.python_shape_before);
+        frontends.kotlin_scope.freeAspects(self.gpa, &self.kotlin_shape_before);
+        try frontends.kotlin_scope.aspectsOf(&self.index.graph, &self.index.analyzer.kotlin_scope, unit, self.gpa, &self.kotlin_shape_before);
     }
 
     /// The captured unit left the index and exports nothing now.
@@ -595,6 +738,7 @@ const Upkeep = struct {
         self.shape_after.clearRetainingCapacity();
         self.elixir_shape_after.clearRetainingCapacity();
         frontends.python_modules.freeAspects(self.gpa, &self.python_shape_after);
+        frontends.kotlin_scope.freeAspects(self.gpa, &self.kotlin_shape_after);
         try self.markChanges();
     }
 
@@ -611,6 +755,8 @@ const Upkeep = struct {
         try frontends.elixir_modules.aspectsOf(&self.index.graph, unit, self.gpa, &self.elixir_shape_after);
         frontends.python_modules.freeAspects(self.gpa, &self.python_shape_after);
         try frontends.python_modules.aspectsOf(&self.index.graph, &self.index.analyzer.python_modules, unit, self.gpa, &self.python_shape_after);
+        frontends.kotlin_scope.freeAspects(self.gpa, &self.kotlin_shape_after);
+        try frontends.kotlin_scope.aspectsOf(&self.index.graph, &self.index.analyzer.kotlin_scope, unit, self.gpa, &self.kotlin_shape_after);
         try self.markChanges();
     }
 
@@ -630,10 +776,18 @@ const Upkeep = struct {
     /// places of all of them. Numbering them in sequence would make each one
     /// owe the ones analyzed before it a second pass for a change none of them
     /// can see.
-    fn recordRenames(self: *Upkeep, units: []const model.SourceUnitId, old_py_mods: []const []const u8) !void {
+    fn recordRenames(
+        self: *Upkeep,
+        units: []const model.SourceUnitId,
+        old_py_mods: []const []const u8,
+        moved_kt_scopes: []const frontends.kotlin_scope.ScopeId,
+    ) !void {
         self.step += 1;
         for (old_py_mods) |old_mod| {
             try self.noteMovedPythonModule(old_mod);
+        }
+        for (moved_kt_scopes) |sid| {
+            try self.noteChangedKotlinScope(sid);
         }
         var elixir_names: std.ArrayList([]const u8) = .empty;
         defer elixir_names.deinit(self.gpa);
@@ -662,6 +816,60 @@ const Upkeep = struct {
             if (try frontends.python_modules.anyModuleNameOf(&self.index.graph, unit, self.gpa)) |py_mod| {
                 defer self.gpa.free(py_mod);
                 try self.noteMovedPythonModule(py_mod);
+            }
+
+            if (self.index.analyzer.kotlin_scope.scopeOfUnit(unit)) |sid| {
+                try self.noteChangedKotlinScope(sid);
+            }
+        }
+    }
+
+    fn noteChangedKotlinScope(self: *Upkeep, scope_id: frontends.kotlin_scope.ScopeId) !void {
+        try self.changed_kotlin_scopes.put(self.gpa, scope_id, self.step);
+    }
+
+    fn noteChangedKotlinName(
+        self: *Upkeep,
+        scope_id: frontends.kotlin_scope.ScopeId,
+        package: []const u8,
+        name: []const u8,
+    ) !void {
+        const key = try std.fmt.allocPrint(self.gpa, "{d}\x00{s}\x00{s}", .{ scope_id, package, name });
+        const gop = try self.changed_kotlin_names.getOrPut(self.gpa, key);
+        if (gop.found_existing) {
+            self.gpa.free(key);
+        }
+        gop.value_ptr.* = self.step;
+    }
+
+    fn noteChangedKotlinMember(
+        self: *Upkeep,
+        scope_id: frontends.kotlin_scope.ScopeId,
+        package: []const u8,
+        owner: []const u8,
+        member: []const u8,
+    ) !void {
+        const key = try std.fmt.allocPrint(self.gpa, "{d}\x00{s}\x00{s}\x00{s}", .{ scope_id, package, owner, member });
+        const gop = try self.changed_kotlin_members.getOrPut(self.gpa, key);
+        if (gop.found_existing) {
+            self.gpa.free(key);
+        }
+        gop.value_ptr.* = self.step;
+    }
+
+    fn markKotlinShapeMissing(
+        self: *Upkeep,
+        from: []const frontends.kotlin_scope.Aspect,
+        against: []const frontends.kotlin_scope.Aspect,
+    ) !void {
+        outer: for (from) |candidate| {
+            for (against) |other| {
+                if (candidate.eql(other)) continue :outer;
+            }
+            switch (candidate.kind) {
+                .unit_scope, .package_surface => try self.noteChangedKotlinScope(candidate.scope),
+                .top_type, .top_callable, .class_shape => try self.noteChangedKotlinName(candidate.scope, candidate.package, candidate.name),
+                .class_member => try self.noteChangedKotlinMember(candidate.scope, candidate.package, candidate.name, candidate.member),
             }
         }
     }
@@ -710,6 +918,8 @@ const Upkeep = struct {
         try self.markElixirShapeMissing(self.elixir_shape_after.items, self.elixir_shape_before.items);
         try self.markPythonShapeMissing(self.python_shape_before.items, self.python_shape_after.items);
         try self.markPythonShapeMissing(self.python_shape_after.items, self.python_shape_before.items);
+        try self.markKotlinShapeMissing(self.kotlin_shape_before.items, self.kotlin_shape_after.items);
+        try self.markKotlinShapeMissing(self.kotlin_shape_after.items, self.kotlin_shape_before.items);
     }
 
     /// Every aspect present on one side and not answered identically on the
@@ -872,6 +1082,7 @@ const Upkeep = struct {
                 }
             }
         }
+        try self.collectKotlinOwed(0, &owed, graph);
 
         // Reanalysis used to settle a batch in one round, because the only
         // thing it could change was a claim, and a claim reaches its readers
@@ -944,6 +1155,7 @@ const Upkeep = struct {
                     }
                 }
             }
+            try self.collectKotlinOwed(round_start, &owed, graph);
         }
 
         if (self.exhausted) {
@@ -954,6 +1166,42 @@ const Upkeep = struct {
                 "invalidation stopped at its propagation budget; units further " ++
                     "along the dependency chain were not reanalyzed",
             );
+        }
+    }
+
+    fn collectKotlinOwed(
+        self: *Upkeep,
+        round_start: u64,
+        owed: *std.ArrayList(model.SourceUnitId),
+        graph: *Graph,
+    ) !void {
+        var kt_scope_it = self.changed_kotlin_scopes.iterator();
+        while (kt_scope_it.next()) |entry| {
+            if (entry.value_ptr.* <= round_start) continue;
+            for (self.index.analyzer.kotlin_scope.readersOfScope(entry.key_ptr.*)) |unit| {
+                if ((self.analyzed_at.get(unit) orelse 0) >= entry.value_ptr.*) continue;
+                try appendOwed(self.gpa, owed, graph, unit);
+            }
+        }
+        var kt_name_it = self.changed_kotlin_names.iterator();
+        while (kt_name_it.next()) |entry| {
+            if (entry.value_ptr.* <= round_start) continue;
+            if (self.index.analyzer.kotlin_scope.name_readers.get(entry.key_ptr.*)) |list| {
+                for (list.items) |unit| {
+                    if ((self.analyzed_at.get(unit) orelse 0) >= entry.value_ptr.*) continue;
+                    try appendOwed(self.gpa, owed, graph, unit);
+                }
+            }
+        }
+        var kt_mem_it = self.changed_kotlin_members.iterator();
+        while (kt_mem_it.next()) |entry| {
+            if (entry.value_ptr.* <= round_start) continue;
+            if (self.index.analyzer.kotlin_scope.member_readers.get(entry.key_ptr.*)) |list| {
+                for (list.items) |unit| {
+                    if ((self.analyzed_at.get(unit) orelse 0) >= entry.value_ptr.*) continue;
+                    try appendOwed(self.gpa, owed, graph, unit);
+                }
+            }
         }
     }
 

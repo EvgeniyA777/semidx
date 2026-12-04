@@ -6,6 +6,7 @@ const core = @import("semidx_core");
 const ts = @import("semidx_tree_sitter");
 const model = core.model;
 const contract = core.contract;
+const kotlin_scope = @import("kotlin_scope.zig");
 
 pub const grammar: ts.Grammar = .kotlin;
 /// Compiler release used to verify the frontend's resolution rules (ADR 017).
@@ -170,6 +171,568 @@ fn unsupportedForm(node: ts.Node, source: []const u8) []const u8 {
     if (modifier(node, source, "class_modifier", "enum")) return "enum class";
     if (modifier(node, source, "class_modifier", "annotation")) return "annotation class";
     return node.kind();
+}
+
+fn canonicalPackageName(gpa: Allocator, root: ts.Node, source: []const u8) Allocator.Error!struct { ok: bool, name: []u8 } {
+    const header = child(root, "package_header") orelse return .{ .ok = true, .name = try gpa.dupe(u8, "") };
+    const path = child(header, "qualified_identifier") orelse return .{ .ok = false, .name = &.{} };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var parts = path.namedChildren();
+    while (parts.next()) |part| {
+        if (isComment(part)) continue;
+        if (kind(part, "identifier")) {
+            if (buf.items.len > 0) try buf.append(gpa, '.');
+            try buf.appendSlice(gpa, identifierText(part, source));
+        }
+    }
+    if (buf.items.len == 0) return .{ .ok = false, .name = &.{} };
+    return .{ .ok = true, .name = try buf.toOwnedSlice(gpa) };
+}
+
+fn hasModifierWord(node: ts.Node, source: []const u8, word: []const u8) bool {
+    const modifiers = child(node, "modifiers") orelse return false;
+    var items = modifiers.namedChildren();
+    while (items.next()) |item| {
+        if (isComment(item) or kind(item, "annotation")) continue;
+        if (eql(u8, item.text(source), word)) return true;
+    }
+    return false;
+}
+
+fn visibilityOf(node: ts.Node, source: []const u8) kotlin_scope.Visibility {
+    const mods = child(node, "modifiers") orelse return .public;
+    const vis = child(mods, "visibility_modifier") orelse return .public;
+    const text = vis.text(source);
+    if (eql(u8, text, "private")) return .private;
+    if (eql(u8, text, "internal")) return .internal;
+    if (eql(u8, text, "protected")) return .protected;
+    return .public;
+}
+
+fn isAnnotated(node: ts.Node) bool {
+    const mods = child(node, "modifiers") orelse return false;
+    return child(mods, "annotation") != null;
+}
+
+fn callableHasValueParams(node: ts.Node) bool {
+    const params = child(node, "function_value_parameters") orelse return true;
+    return child(params, "parameter") != null;
+}
+
+fn recoverableDeclName(node: ts.Node, source: []const u8) ?[]const u8 {
+    if (node.childByFieldName("name")) |id| return identifierText(id, source);
+    if (node.childByFieldName("type")) |id| return identifierText(id, source);
+    if (child(node, "identifier")) |id| return identifierText(id, source);
+    return null;
+}
+
+fn extractClassInventory(
+    gpa: Allocator,
+    owner_node: ts.Node,
+    class_name: []const u8,
+    has_supertypes: bool,
+    type_eligible: bool,
+    source: []const u8,
+) Allocator.Error!kotlin_scope.ClassInventory {
+    var members: std.ArrayList(kotlin_scope.ClassMember) = .empty;
+    errdefer {
+        for (members.items) |*m| m.deinit(gpa);
+        members.deinit(gpa);
+    }
+
+    var fn_name_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    defer fn_name_counts.deinit(gpa);
+    var sig_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    defer {
+        var sit = sig_counts.keyIterator();
+        while (sit.next()) |k| gpa.free(k.*);
+        sig_counts.deinit(gpa);
+    }
+    var property_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer property_names.deinit(gpa);
+
+    var members_complete = true;
+    var has_companion = false;
+    var has_nested_type = false;
+
+    if (child(owner_node, "primary_constructor")) |constructor| {
+        if (child(constructor, "class_parameters")) |params| {
+            var nodes = params.namedChildren();
+            while (nodes.next()) |param| {
+                if (isComment(param) or !kind(param, "class_parameter")) continue;
+                if (child(param, "val") != null or child(param, "var") != null) {
+                    if (child(param, "identifier")) |id| {
+                        const prop_name = identifierText(id, source);
+                        try property_names.put(gpa, prop_name, {});
+                        try members.append(gpa, .{
+                            .name = try gpa.dupe(u8, prop_name),
+                            .kind = .property,
+                            .visibility = visibilityOf(param, source),
+                            .annotated = isAnnotated(param),
+                        });
+                    } else {
+                        members_complete = false;
+                    }
+                }
+            }
+        }
+    }
+
+    if (child(owner_node, "class_body")) |body| {
+        var nodes = body.namedChildren();
+        while (nodes.next()) |node| {
+            if (isComment(node) or kind(node, "secondary_constructor") or kind(node, "anonymous_initializer")) continue;
+            if (kind(node, "companion_object")) {
+                has_companion = true;
+                continue;
+            }
+            if (kind(node, "class_declaration") or kind(node, "object_declaration")) {
+                has_nested_type = true;
+                continue;
+            }
+            if (kind(node, "function_declaration")) {
+                const name_node = node.childByFieldName("name") orelse {
+                    members_complete = false;
+                    continue;
+                };
+                const mname = identifierText(name_node, source);
+                const vis = visibilityOf(node, source);
+                const ann = isAnnotated(node);
+                const has_val_params = callableHasValueParams(node);
+                const has_type_params = child(node, "type_parameters") != null;
+                const is_suspend = hasModifierWord(node, source, "suspend");
+                if (isExtension(node, name_node)) {
+                    try members.append(gpa, .{
+                        .name = try gpa.dupe(u8, mname),
+                        .kind = .extension,
+                        .visibility = vis,
+                        .annotated = ann,
+                        .has_value_params = has_val_params,
+                        .has_type_params = has_type_params,
+                        .is_suspend = is_suspend,
+                    });
+                    continue;
+                }
+                const cnt = try fn_name_counts.getOrPut(gpa, mname);
+                if (!cnt.found_existing) cnt.value_ptr.* = 0;
+                cnt.value_ptr.* += 1;
+
+                const sig = try signatureAlloc(gpa, node, mname, source);
+                const sig_entry = try sig_counts.getOrPut(gpa, sig);
+                if (sig_entry.found_existing) {
+                    gpa.free(sig);
+                    sig_entry.value_ptr.* += 1;
+                } else {
+                    sig_entry.value_ptr.* = 1;
+                }
+
+                try members.append(gpa, .{
+                    .name = try gpa.dupe(u8, mname),
+                    .signature = try gpa.dupe(u8, sig_entry.key_ptr.*),
+                    .kind = .method,
+                    .visibility = vis,
+                    .annotated = ann,
+                    .has_value_params = has_val_params,
+                    .has_type_params = has_type_params,
+                    .is_suspend = is_suspend,
+                    // Provisional eligibility; refined after scanning all members.
+                    .eligible = !hasModifierWord(node, source, "expect") and
+                        !hasModifierWord(node, source, "actual") and
+                        !hasModifierWord(node, source, "external"),
+                });
+                continue;
+            }
+            if (kind(node, "property_declaration")) {
+                var pnames: NameSet = .empty;
+                defer pnames.deinit(gpa);
+                try addVariableNames(&pnames, gpa, node, source);
+                if (pnames.count() == 0) {
+                    members_complete = false;
+                } else {
+                    var pit = pnames.keyIterator();
+                    while (pit.next()) |p| {
+                        try property_names.put(gpa, p.*, {});
+                        try members.append(gpa, .{
+                            .name = try gpa.dupe(u8, p.*),
+                            .kind = .property,
+                            .visibility = visibilityOf(node, source),
+                            .annotated = isAnnotated(node),
+                        });
+                    }
+                }
+                continue;
+            }
+            if (recoverableDeclName(node, source)) |bname| {
+                try members.append(gpa, .{
+                    .name = try gpa.dupe(u8, bname),
+                    .kind = .unclassified,
+                });
+            } else {
+                members_complete = false;
+            }
+        }
+    }
+
+    for (members.items) |*m| {
+        if (m.kind != .method) {
+            m.eligible = false;
+            continue;
+        }
+        const name_count = fn_name_counts.get(m.name) orelse 0;
+        const sig_count = if (m.signature) |sig| (sig_counts.get(sig) orelse 0) else 0;
+        const vis_ok = m.visibility == .public or m.visibility == .internal;
+        m.eligible = m.eligible and
+            vis_ok and
+            !m.annotated and
+            !m.has_value_params and
+            !m.has_type_params and
+            !m.is_suspend and
+            name_count == 1 and
+            sig_count == 1 and
+            !property_names.contains(m.name);
+    }
+
+    const ordinary_final = type_eligible and
+        members_complete and
+        !has_supertypes and
+        !has_companion and
+        !has_nested_type and
+        !hasModifierWord(owner_node, source, "open") and
+        !hasModifierWord(owner_node, source, "abstract") and
+        !hasModifierWord(owner_node, source, "sealed") and
+        !hasModifierWord(owner_node, source, "inner") and
+        !hasModifierWord(owner_node, source, "data") and
+        !hasModifierWord(owner_node, source, "value") and
+        !hasModifierWord(owner_node, source, "inline") and
+        !hasModifierWord(owner_node, source, "expect") and
+        !hasModifierWord(owner_node, source, "actual") and
+        !hasModifierWord(owner_node, source, "external");
+
+    return .{
+        .name = try gpa.dupe(u8, class_name),
+        .ordinary_final_class = ordinary_final,
+        .members_complete = members_complete,
+        .has_companion = has_companion,
+        .has_nested_type = has_nested_type,
+        .has_supertypes = has_supertypes,
+        .members = try members.toOwnedSlice(gpa),
+    };
+}
+
+fn signatureAlloc(gpa: Allocator, node: ts.Node, name: []const u8, source: []const u8) Allocator.Error![]u8 {
+    var types: std.ArrayList(u8) = .empty;
+    defer types.deinit(gpa);
+    var first = true;
+    var is_vararg = false;
+    const parameters = child(node, "function_value_parameters") orelse return std.fmt.allocPrint(gpa, "{s}()", .{name});
+    var items = parameters.namedChildren();
+    while (items.next()) |item| {
+        if (kind(item, "parameter_modifiers")) {
+            var mods = item.namedChildren();
+            while (mods.next()) |mod| {
+                if (kind(mod, "parameter_modifier") and eql(u8, mod.text(source), "vararg")) is_vararg = true;
+            }
+        }
+        if (!kind(item, "parameter")) continue;
+        if (!first) try types.append(gpa, ',');
+        first = false;
+        if (is_vararg) try types.appendSlice(gpa, "vararg ");
+        is_vararg = false;
+        var parameter_children = item.namedChildren();
+        while (parameter_children.next()) |part| {
+            if (part.startByte() < child(item, ":").?.endByte() or isComment(part)) continue;
+            try appendType(&types, gpa, part, source);
+            break;
+        }
+    }
+    return std.fmt.allocPrint(gpa, "{s}({s})", .{ name, types.items });
+}
+
+/// Extracts top-level declarations, blockers, and class member surfaces for a
+/// parsed Kotlin unit (ADR 023). Pure read of `root` and `source`.
+pub fn extractUnitInventory(
+    gpa: Allocator,
+    root: ts.Node,
+    source: []const u8,
+) Allocator.Error!kotlin_scope.UnitInventory {
+    if (root.hasError()) return .{ .parse_clean = false, .opens_scope = true };
+
+    const pkg_res = try canonicalPackageName(gpa, root, source);
+    if (!pkg_res.ok) return .{ .parse_clean = false, .opens_scope = true };
+    errdefer gpa.free(pkg_res.name);
+
+    var bindings = try UnitBindings.collect(gpa, root, source);
+    defer bindings.deinit(gpa);
+    if (bindings.unsupported_context) {
+        gpa.free(pkg_res.name);
+        return .{ .parse_clean = false, .opens_scope = true };
+    }
+
+    var types: std.ArrayList(kotlin_scope.TopLevelType) = .empty;
+    errdefer {
+        for (types.items) |*t| t.deinit(gpa);
+        types.deinit(gpa);
+    }
+    var callables: std.ArrayList(kotlin_scope.TopLevelCallable) = .empty;
+    errdefer {
+        for (callables.items) |*c| c.deinit(gpa);
+        callables.deinit(gpa);
+    }
+    var classes: std.ArrayList(kotlin_scope.ClassInventory) = .empty;
+    errdefer {
+        for (classes.items) |*cl| cl.deinit(gpa);
+        classes.deinit(gpa);
+    }
+
+    var type_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    defer type_counts.deinit(gpa);
+    var fn_name_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    defer fn_name_counts.deinit(gpa);
+    var sig_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    defer {
+        var sit = sig_counts.keyIterator();
+        while (sit.next()) |k| gpa.free(k.*);
+        sig_counts.deinit(gpa);
+    }
+
+    var opens_package = false;
+
+    // First pass: count top-level type and function names so collisions enter
+    // both blocker and eligibility flags accurately.
+    var forms = root.namedChildren();
+    while (forms.next()) |node| {
+        if (isComment(node) or kind(node, "shebang_line") or kind(node, "file_annotation") or
+            kind(node, "package_header") or kind(node, "import")) continue;
+        if (kind(node, "class_declaration") or kind(node, "object_declaration")) {
+            if (node.childByFieldName("name")) |id| {
+                const name = identifierText(id, source);
+                const e = try type_counts.getOrPut(gpa, name);
+                if (!e.found_existing) e.value_ptr.* = 0;
+                e.value_ptr.* += 1;
+            }
+        } else if (kind(node, "type_alias")) {
+            const id = node.childByFieldName("type") orelse child(node, "identifier");
+            if (id) |tid| {
+                const name = identifierText(tid, source);
+                const e = try type_counts.getOrPut(gpa, name);
+                if (!e.found_existing) e.value_ptr.* = 0;
+                e.value_ptr.* += 1;
+            }
+        } else if (kind(node, "function_declaration")) {
+            if (node.childByFieldName("name")) |id| {
+                if (!isExtension(node, id)) {
+                    const name = identifierText(id, source);
+                    const e = try fn_name_counts.getOrPut(gpa, name);
+                    if (!e.found_existing) e.value_ptr.* = 0;
+                    e.value_ptr.* += 1;
+
+                    const sig = try signatureAlloc(gpa, node, name, source);
+                    const se = try sig_counts.getOrPut(gpa, sig);
+                    if (se.found_existing) {
+                        gpa.free(sig);
+                        se.value_ptr.* += 1;
+                    } else {
+                        se.value_ptr.* = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Second pass: inventory all declarations and blockers.
+    forms = root.namedChildren();
+    while (forms.next()) |node| {
+        if (isComment(node) or kind(node, "shebang_line") or kind(node, "file_annotation") or
+            kind(node, "package_header") or kind(node, "import")) continue;
+
+        if (kind(node, "class_declaration") or kind(node, "object_declaration")) {
+            const id = node.childByFieldName("name") orelse {
+                opens_package = true;
+                continue;
+            };
+            const name = identifierText(id, source);
+            const vis = visibilityOf(node, source);
+            const ann = isAnnotated(node);
+            const has_supertypes = child(node, "delegation_specifiers") != null;
+            const tkind: kotlin_scope.TypeKind = if (kind(node, "object_declaration"))
+                .object
+            else if (child(node, "interface") != null)
+                .interface
+            else if (hasModifierWord(node, source, "enum"))
+                .enum_class
+            else if (hasModifierWord(node, source, "annotation"))
+                .annotation_class
+            else
+                .class;
+
+            const covered_role = tkind == .class or tkind == .interface or tkind == .object;
+            const vis_ok = vis == .public or vis == .internal;
+            const tcount = type_counts.get(name) orelse 0;
+            const eligible = covered_role and
+                vis_ok and
+                !ann and
+                tcount == 1 and
+                !hasModifierWord(node, source, "expect") and
+                !hasModifierWord(node, source, "actual") and
+                !hasModifierWord(node, source, "external");
+
+            var ordinary_final = false;
+            if (tkind == .class and tcount == 1) {
+                const cinv = try extractClassInventory(gpa, node, name, has_supertypes, eligible, source);
+                ordinary_final = cinv.ordinary_final_class;
+                try classes.append(gpa, cinv);
+            }
+
+            try types.append(gpa, .{
+                .name = try gpa.dupe(u8, name),
+                .kind = tkind,
+                .visibility = vis,
+                .annotated = ann,
+                .has_supertypes = has_supertypes,
+                .eligible = eligible,
+                .ordinary_final_class = ordinary_final,
+            });
+            // Classifier also competes as a bare callable (constructor / invoke).
+            try callables.append(gpa, .{
+                .name = try gpa.dupe(u8, name),
+                .kind = .constructor,
+                .visibility = vis,
+                .annotated = ann,
+                .eligible = false,
+            });
+            continue;
+        }
+
+        if (kind(node, "type_alias")) {
+            const id = node.childByFieldName("type") orelse child(node, "identifier") orelse {
+                opens_package = true;
+                continue;
+            };
+            const name = identifierText(id, source);
+            const vis = visibilityOf(node, source);
+            const ann = isAnnotated(node);
+            try types.append(gpa, .{
+                .name = try gpa.dupe(u8, name),
+                .kind = .type_alias,
+                .visibility = vis,
+                .annotated = ann,
+                .eligible = false,
+            });
+            try callables.append(gpa, .{
+                .name = try gpa.dupe(u8, name),
+                .kind = .type_alias,
+                .visibility = vis,
+                .annotated = ann,
+                .eligible = false,
+            });
+            continue;
+        }
+
+        if (kind(node, "function_declaration")) {
+            const id = node.childByFieldName("name") orelse {
+                opens_package = true;
+                continue;
+            };
+            const name = identifierText(id, source);
+            const vis = visibilityOf(node, source);
+            const ann = isAnnotated(node);
+            const has_val_params = callableHasValueParams(node);
+            const has_type_params = child(node, "type_parameters") != null;
+            const is_suspend = hasModifierWord(node, source, "suspend");
+
+            if (isExtension(node, id)) {
+                try callables.append(gpa, .{
+                    .name = try gpa.dupe(u8, name),
+                    .kind = .extension,
+                    .visibility = vis,
+                    .annotated = ann,
+                    .has_value_params = has_val_params,
+                    .has_type_params = has_type_params,
+                    .is_suspend = is_suspend,
+                    .eligible = false,
+                });
+                continue;
+            }
+
+            const sig = try signatureAlloc(gpa, node, name, source);
+            errdefer gpa.free(sig);
+            const ncount = fn_name_counts.get(name) orelse 0;
+            const scount = sig_counts.get(sig) orelse 0;
+            const vis_ok = vis == .public or vis == .internal;
+            const eligible = vis_ok and
+                !ann and
+                !has_val_params and
+                !has_type_params and
+                !is_suspend and
+                ncount == 1 and
+                scount == 1 and
+                !hasModifierWord(node, source, "expect") and
+                !hasModifierWord(node, source, "actual") and
+                !hasModifierWord(node, source, "external");
+
+            try callables.append(gpa, .{
+                .name = try gpa.dupe(u8, name),
+                .signature = sig,
+                .kind = .function,
+                .visibility = vis,
+                .annotated = ann,
+                .has_value_params = has_val_params,
+                .has_type_params = has_type_params,
+                .is_suspend = is_suspend,
+                .eligible = eligible,
+            });
+            continue;
+        }
+
+        if (kind(node, "property_declaration")) {
+            var pnames: NameSet = .empty;
+            defer pnames.deinit(gpa);
+            try addVariableNames(&pnames, gpa, node, source);
+            if (pnames.count() == 0) {
+                opens_package = true;
+                continue;
+            }
+            const vis = visibilityOf(node, source);
+            const ann = isAnnotated(node);
+            var pit = pnames.keyIterator();
+            while (pit.next()) |p| {
+                try callables.append(gpa, .{
+                    .name = try gpa.dupe(u8, p.*),
+                    .kind = .property,
+                    .visibility = vis,
+                    .annotated = ann,
+                    .eligible = false,
+                });
+            }
+            continue;
+        }
+
+        if (recoverableDeclName(node, source)) |bname| {
+            try types.append(gpa, .{
+                .name = try gpa.dupe(u8, bname),
+                .kind = .unclassified,
+                .eligible = false,
+            });
+            try callables.append(gpa, .{
+                .name = try gpa.dupe(u8, bname),
+                .kind = .unclassified,
+                .eligible = false,
+            });
+        } else {
+            opens_package = true;
+        }
+    }
+
+    return .{
+        .parse_clean = true,
+        .opens_scope = false,
+        .opens_package = opens_package,
+        .package = pkg_res.name,
+        .types = try types.toOwnedSlice(gpa),
+        .callables = try callables.toOwnedSlice(gpa),
+        .classes = try classes.toOwnedSlice(gpa),
+    };
 }
 
 pub fn analyze(builder: *contract.BatchBuilder, input: contract.FrontendInput, tree: ts.Tree) !void {
@@ -1695,4 +2258,140 @@ test "Kotlin withholds colliding type identities and their method scopes" {
     try testing.expectEqualStrings("remaining", batch.entities.items[0].identity.name.?);
     try testing.expectEqual(@as(usize, 1), batch.relationships.items.len);
     try testing.expectEqual(@as(usize, 1), diagnosticCount(batch, .unsupported_construct, "type name collision"));
+}
+
+fn testInventory(source: []const u8) !kotlin_scope.UnitInventory {
+    var parser = try ts.Parser.init(grammar);
+    defer parser.deinit();
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+    return extractUnitInventory(testing.allocator, tree.root(), source);
+}
+
+test "Kotlin inventory captures empty surfaces, blockers, and final-class eligibility" {
+    var empty_inv = try testInventory("/* header comment */\npackage sample.empty\n");
+    defer empty_inv.deinit(testing.allocator);
+    try testing.expect(empty_inv.parse_clean);
+    try testing.expect(!empty_inv.opens_scope);
+    try testing.expect(!empty_inv.opens_package);
+    try testing.expectEqualStrings("sample.empty", empty_inv.package);
+    try testing.expect(empty_inv.isEmptySurface());
+
+    var file_annot_inv = try testInventory("@file:Suppress(\"UNUSED\")\npackage sample.annot\n");
+    defer file_annot_inv.deinit(testing.allocator);
+    try testing.expect(file_annot_inv.parse_clean);
+    try testing.expect(!file_annot_inv.opens_package);
+    try testing.expect(file_annot_inv.isEmptySurface());
+
+    var broken_inv = try testInventory("package sample.broken\nclass {\n");
+    defer broken_inv.deinit(testing.allocator);
+    try testing.expect(!broken_inv.parse_clean);
+    try testing.expect(broken_inv.opens_scope);
+
+    var lib_inv = try testInventory(
+        \\package sample.lib
+        \\final class Token {
+        \\    fun value(): String = "ok"
+        \\    internal fun internalValue(): String = "int"
+        \\    private fun secret(): String = "priv"
+        \\    fun dup(): String = "0"
+        \\    fun dup(x: Int): String = "1"
+        \\    suspend fun susp(): String = "s"
+        \\    fun <X> gen(): String = "g"
+        \\    @Deprecated("x") fun ann(): String = "a"
+        \\}
+        \\open class OpenBox {
+        \\    fun value(): String = "open"
+        \\}
+        \\data class DataBox(val x: Int) {
+        \\    fun value(): String = "data"
+        \\}
+        \\class WithCompanion {
+        \\    companion object {
+        \\        fun h() = "h"
+        \\    }
+        \\    fun value() = "c"
+        \\}
+        \\class WithNested {
+        \\    class Inner
+        \\    fun value() = "n"
+        \\}
+        \\class WithSuper : Iface {
+        \\    fun value() = "s"
+        \\}
+        \\private class HiddenType {
+        \\    fun value() = "p"
+        \\}
+        \\interface Iface
+        \\object Obj
+        \\enum class Kind { A }
+        \\annotation class Marker
+        \\typealias TokenAlias = Token
+        \\fun top(): String = "t"
+        \\internal fun internalTop(): String = "it"
+        \\private fun privTop(): String = "pt"
+        \\fun ov(): String = "o0"
+        \\fun ov(x: Int): String = "o1"
+        \\val compProp: Int = 1
+        \\fun Token.ext(): String = "ext"
+        \\
+    );
+    defer lib_inv.deinit(testing.allocator);
+    try testing.expect(lib_inv.parse_clean);
+    try testing.expect(!lib_inv.opens_scope);
+    try testing.expect(!lib_inv.opens_package);
+    try testing.expectEqualStrings("sample.lib", lib_inv.package);
+
+    const token_type = lib_inv.findType("Token").?;
+    try testing.expect(token_type.eligible);
+    try testing.expect(token_type.ordinary_final_class);
+
+    const token_class = lib_inv.findClass("Token").?;
+    try testing.expect(token_class.ordinary_final_class);
+    try testing.expect(token_class.members_complete);
+    try testing.expect(token_class.findMember("value").?.eligible);
+    try testing.expect(token_class.findMember("internalValue").?.eligible);
+    try testing.expect(!token_class.findMember("secret").?.eligible);
+    try testing.expect(!token_class.findMember("dup").?.eligible);
+    try testing.expect(!token_class.findMember("susp").?.eligible);
+    try testing.expect(!token_class.findMember("gen").?.eligible);
+    try testing.expect(!token_class.findMember("ann").?.eligible);
+
+    try testing.expect(!lib_inv.findType("OpenBox").?.ordinary_final_class);
+    try testing.expect(lib_inv.findType("OpenBox").?.eligible);
+    try testing.expect(!lib_inv.findType("DataBox").?.ordinary_final_class);
+    try testing.expect(!lib_inv.findType("WithCompanion").?.ordinary_final_class);
+    try testing.expect(!lib_inv.findType("WithNested").?.ordinary_final_class);
+    try testing.expect(!lib_inv.findType("WithSuper").?.ordinary_final_class);
+    try testing.expect(!lib_inv.findType("HiddenType").?.eligible);
+    try testing.expect(lib_inv.findType("Iface").?.eligible);
+    try testing.expect(lib_inv.findType("Obj").?.eligible);
+    try testing.expect(!lib_inv.findType("Kind").?.eligible);
+    try testing.expect(!lib_inv.findType("Marker").?.eligible);
+    try testing.expect(!lib_inv.findType("TokenAlias").?.eligible);
+
+    var seen_top = false;
+    var seen_ov = false;
+    var seen_priv = false;
+    var seen_prop = false;
+    var seen_ext = false;
+    for (lib_inv.callables) |c| {
+        if (eql(u8, c.name, "top")) {
+            seen_top = true;
+            try testing.expect(c.eligible);
+        } else if (eql(u8, c.name, "ov")) {
+            seen_ov = true;
+            try testing.expect(!c.eligible);
+        } else if (eql(u8, c.name, "privTop")) {
+            seen_priv = true;
+            try testing.expect(!c.eligible);
+        } else if (eql(u8, c.name, "compProp")) {
+            seen_prop = true;
+            try testing.expect(!c.eligible);
+        } else if (eql(u8, c.name, "ext")) {
+            seen_ext = true;
+            try testing.expect(!c.eligible);
+        }
+    }
+    try testing.expect(seen_top and seen_ov and seen_priv and seen_prop and seen_ext);
 }
