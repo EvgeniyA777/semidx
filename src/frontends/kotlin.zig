@@ -421,6 +421,7 @@ const Member = struct {
     count: usize = 0,
     index: ?u32 = null,
     ineligible: ?[]const u8 = null,
+    may_have_contract: bool = false,
 };
 
 const ScopeCalls = struct {
@@ -473,6 +474,7 @@ const ScopeCalls = struct {
             const entry = self.members.getPtr(callable.name).?;
             entry.index = index;
             entry.ineligible = memberIneligibility(callable.node, source);
+            entry.may_have_contract = memberMayHaveContract(callable.node);
         }
     }
 };
@@ -485,6 +487,29 @@ fn memberIneligibility(node: ts.Node, source: []const u8) ?[]const u8 {
     }
     if (modifier(node, source, "function_modifier", "suspend")) return "the named Kotlin method is suspend";
     return null;
+}
+
+/// Kotlin contracts must appear as the first statement of a function body and can
+/// be enabled without an annotation via `-opt-in` or called through an aliased import.
+fn memberMayHaveContract(node: ts.Node) bool {
+    const body = child(node, "function_body") orelse return false;
+    var first = firstNamed(body) orelse return false;
+    if (kind(first, "block")) {
+        first = firstNamed(first) orelse return false;
+    }
+    while (kind(first, "annotated_expression") or kind(first, "labeled_expression") or
+        kind(first, "parenthesized_expression"))
+    {
+        var inner: ?ts.Node = null;
+        var items = first.namedChildren();
+        while (items.next()) |item| {
+            if (isComment(item) or kind(item, "annotation") or kind(item, "label")) continue;
+            inner = item;
+            break;
+        }
+        first = inner orelse return false;
+    }
+    return kind(first, "call_expression");
 }
 
 fn firstNamed(node: ts.Node) ?ts.Node {
@@ -550,7 +575,7 @@ const Callee = struct {
 };
 
 const CallDecision = union(enum) {
-    local: u32,
+    local: struct { index: u32, may_have_contract: bool },
     unresolved: []const u8,
 };
 
@@ -559,6 +584,7 @@ fn resolveCall(
     callee: Callee,
     member_context: bool,
     nested_callable: bool,
+    this_unrefined: bool,
     scope: *const ScopeCalls,
     unit: *const UnitBindings,
     locals: NameSet,
@@ -588,7 +614,79 @@ fn resolveCall(
     if (member.count != 1) return .{ .unresolved = "the enclosing Kotlin type declares multiple functions with this name" };
     const index = member.index orelse return .{ .unresolved = "the named Kotlin method is outside the covered declaration slice" };
     if (member.ineligible) |reason| return .{ .unresolved = reason };
-    return .{ .local = index };
+    if (!this_unrefined) return .{ .unresolved = "the Kotlin receiver this may be refined before this call" };
+    return .{ .local = .{ .index = index, .may_have_contract = member.may_have_contract } };
+}
+
+const SafeLocals = struct {
+    counts: std.StringHashMapUnmanaged(usize) = .empty,
+    history: std.ArrayList([]const u8) = .empty,
+
+    fn deinit(self: *SafeLocals, gpa: Allocator) void {
+        self.counts.deinit(gpa);
+        self.history.deinit(gpa);
+    }
+
+    fn push(self: *SafeLocals, gpa: Allocator, name: []const u8) !void {
+        const entry = try self.counts.getOrPut(gpa, name);
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        entry.value_ptr.* += 1;
+        try self.history.append(gpa, name);
+    }
+
+    fn popTo(self: *SafeLocals, saved_len: usize) void {
+        while (self.history.items.len > saved_len) {
+            const name = self.history.pop().?;
+            const count = self.counts.getPtr(name).?;
+            count.* -= 1;
+            if (count.* == 0) _ = self.counts.remove(name);
+        }
+    }
+
+    fn contains(self: *const SafeLocals, name: []const u8) bool {
+        return self.counts.contains(name);
+    }
+};
+
+fn trailingLambdaFragment(node: ts.Node) ?ts.Node {
+    // The grammar can wrap `m(args)` in a second call for its trailing
+    // lambda. A parenthesized or type-applied callee stays a distinct call.
+    if (child(node, "annotated_lambda") != null and
+        child(node, "value_arguments") == null and child(node, "type_arguments") == null)
+    {
+        if (firstNamed(node)) |callee| {
+            if (kind(callee, "call_expression") and child(callee, "value_arguments") != null and
+                child(callee, "annotated_lambda") == null) return callee;
+        }
+    }
+    return null;
+}
+
+fn emitCall(
+    builder: *contract.BatchBuilder,
+    from_index: u32,
+    node: ts.Node,
+    callee: Callee,
+    decision: CallDecision,
+) !void {
+    var relationship: contract.DraftRelationship = .{
+        .kind = .calls,
+        .source = .{ .entity = from_index },
+        .target = undefined,
+        .evidence = evidenceOf(builder.unit, node, try builder.dupe(callee.written)),
+        .resolution = undefined,
+    };
+    switch (decision) {
+        .local => |target| {
+            relationship.target = .{ .local = target.index };
+            relationship.resolution = .{ .fact = .{ .method = "applicable zero-parameter member in the enclosing Kotlin type" } };
+        },
+        .unresolved => |reason| {
+            relationship.target = .{ .designator = .{ .name = try builder.dupe(callee.name) } };
+            relationship.resolution = .{ .unresolved = .{ .missing = .target_entity, .explanation = reason } };
+        },
+    }
+    try builder.addRelationship(relationship);
 }
 
 fn recordCalls(
@@ -603,60 +701,492 @@ fn recordCalls(
     const body = child(from.node, "function_body") orelse return;
     var locals = if (member_context) try collectLocalBindings(builder.gpa, from.node, source) else NameSet.empty;
     defer locals.deinit(builder.gpa);
-    const Frame = struct { node: ts.Node, nested_callable: bool, call_fragment: bool = false };
-    var stack: std.ArrayList(Frame) = .empty;
-    defer stack.deinit(builder.gpa);
-    try stack.append(builder.gpa, .{ .node = body, .nested_callable = false });
-    while (stack.pop()) |frame| {
-        const node = frame.node;
-        if (isOpaqueBody(node)) {
-            try unsupported.note(builder, node.kind());
-            continue;
-        }
-        const nested_callable = frame.nested_callable or kind(node, "lambda_literal") or
-            kind(node, "anonymous_function") or kind(node, "function_declaration");
-        var call_fragment: ?ts.Node = null;
-        if (kind(node, "call_expression") and !frame.call_fragment) {
-            // The grammar can wrap `m(args)` in a second call for its trailing
-            // lambda. A parenthesized or type-applied callee stays a distinct call.
-            if (child(node, "annotated_lambda") != null and
-                child(node, "value_arguments") == null and child(node, "type_arguments") == null)
-            {
-                if (firstNamed(node)) |callee| {
-                    if (kind(callee, "call_expression") and child(callee, "value_arguments") != null and
-                        child(callee, "annotated_lambda") == null) call_fragment = callee;
+    var safe_locals: SafeLocals = .{};
+    defer safe_locals.deinit(builder.gpa);
+    if (member_context) {
+        if (child(from.node, "function_value_parameters")) |params| {
+            var items = params.namedChildren();
+            while (items.next()) |item| {
+                if (kind(item, "parameter")) {
+                    if (child(item, "identifier")) |id| {
+                        try safe_locals.push(builder.gpa, identifierText(id, source));
+                    }
                 }
             }
-            const callee = Callee.of(call_fragment orelse node, source);
-            const decision = resolveCall(node, callee, member_context, nested_callable, scope, unit, locals);
-            var relationship: contract.DraftRelationship = .{
-                .kind = .calls,
-                .source = .{ .entity = from.index.? },
-                .target = undefined,
-                .evidence = evidenceOf(builder.unit, node, try builder.dupe(callee.written)),
-                .resolution = undefined,
-            };
-            switch (decision) {
-                .local => |target| {
-                    relationship.target = .{ .local = target };
-                    relationship.resolution = .{ .fact = .{ .method = "applicable zero-parameter member in the enclosing Kotlin type" } };
-                },
-                .unresolved => |reason| {
-                    relationship.target = .{ .designator = .{ .name = try builder.dupe(callee.name) } };
-                    relationship.resolution = .{ .unresolved = .{ .missing = .target_entity, .explanation = reason } };
-                },
-            }
-            try builder.addRelationship(relationship);
         }
-        var i = node.namedChildCount();
-        while (i > 0) {
-            i -= 1;
-            const item = node.namedChild(i).?;
-            try stack.append(builder.gpa, .{
-                .node = item,
-                .nested_callable = nested_callable,
-                .call_fragment = if (call_fragment) |fragment| item.startByte() == fragment.startByte() else false,
-            });
+    }
+    const BranchState = struct { entry_unrefined: bool, joined_unrefined: bool };
+    const Step = union(enum) {
+        visit: struct { node: ts.Node, nested_callable: bool, call_fragment: bool = false },
+        taint: void,
+        add_local: []const u8,
+        pop_locals: usize,
+        if_after_cond: struct { then_node: ?ts.Node, else_node: ?ts.Node },
+        branch_next: ts.Node,
+        branch_end: void,
+        when_start: void,
+        when_entry: ts.Node,
+        when_after_conds: ?ts.Node,
+        when_after_body: void,
+        when_end: void,
+    };
+    var stack: std.ArrayList(Step) = .empty;
+    defer stack.deinit(builder.gpa);
+    var branch_stack: std.ArrayList(BranchState) = .empty;
+    defer branch_stack.deinit(builder.gpa);
+
+    var this_unrefined = member_context;
+    try stack.append(builder.gpa, .{ .visit = .{ .node = body, .nested_callable = false } });
+    while (stack.pop()) |step| {
+        switch (step) {
+            .taint => {
+                this_unrefined = false;
+                continue;
+            },
+            .add_local => |name| {
+                try safe_locals.push(builder.gpa, name);
+                continue;
+            },
+            .pop_locals => |saved_len| {
+                safe_locals.popTo(saved_len);
+                continue;
+            },
+            .if_after_cond => |branches| {
+                const cond_state = this_unrefined;
+                try branch_stack.append(builder.gpa, .{ .entry_unrefined = cond_state, .joined_unrefined = cond_state });
+                try stack.append(builder.gpa, .branch_end);
+                if (branches.then_node != null and branches.else_node != null) {
+                    try stack.append(builder.gpa, .{ .branch_next = branches.else_node.? });
+                    try stack.append(builder.gpa, .{ .visit = .{ .node = branches.then_node.?, .nested_callable = false } });
+                } else if (branches.then_node) |then_node| {
+                    try stack.append(builder.gpa, .{ .visit = .{ .node = then_node, .nested_callable = false } });
+                } else if (branches.else_node) |else_node| {
+                    try stack.append(builder.gpa, .{ .visit = .{ .node = else_node, .nested_callable = false } });
+                }
+                continue;
+            },
+            .branch_next => |next_node| {
+                const top = &branch_stack.items[branch_stack.items.len - 1];
+                top.joined_unrefined = top.joined_unrefined and this_unrefined;
+                this_unrefined = top.entry_unrefined;
+                try stack.append(builder.gpa, .{ .visit = .{ .node = next_node, .nested_callable = false } });
+                continue;
+            },
+            .branch_end => {
+                const top = branch_stack.pop().?;
+                this_unrefined = top.joined_unrefined and this_unrefined;
+                continue;
+            },
+            .when_start => {
+                try branch_stack.append(builder.gpa, .{ .entry_unrefined = this_unrefined, .joined_unrefined = true });
+                continue;
+            },
+            .when_entry => |entry| {
+                const top = branch_stack.items[branch_stack.items.len - 1];
+                this_unrefined = top.entry_unrefined;
+                const arrow = child(entry, "->");
+                var body_node: ?ts.Node = null;
+                if (arrow) |tok| {
+                    var i = entry.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = entry.namedChild(i).?;
+                        if (isComment(item)) continue;
+                        if (item.startByte() >= tok.endByte()) {
+                            body_node = item;
+                            break;
+                        }
+                    }
+                }
+                try stack.append(builder.gpa, .{ .when_after_conds = body_node });
+                if (arrow) |tok| {
+                    var i = entry.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = entry.namedChild(i).?;
+                        if (isComment(item) or item.startByte() >= tok.startByte()) continue;
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                    }
+                }
+                continue;
+            },
+            .when_after_conds => |body_node| {
+                branch_stack.items[branch_stack.items.len - 1].entry_unrefined = this_unrefined;
+                if (body_node) |target| {
+                    try stack.append(builder.gpa, .when_after_body);
+                    try stack.append(builder.gpa, .{ .visit = .{ .node = target, .nested_callable = false } });
+                }
+                continue;
+            },
+            .when_after_body => {
+                const top = &branch_stack.items[branch_stack.items.len - 1];
+                top.joined_unrefined = top.joined_unrefined and this_unrefined;
+                continue;
+            },
+            .when_end => {
+                const top = branch_stack.pop().?;
+                this_unrefined = top.entry_unrefined and top.joined_unrefined;
+                continue;
+            },
+            .visit => |frame| {
+                const node = frame.node;
+                if (isComment(node)) continue;
+                if (isOpaqueBody(node)) {
+                    try unsupported.note(builder, node.kind());
+                    if (!frame.nested_callable and kind(node, "object_literal")) this_unrefined = false;
+                    continue;
+                }
+                if (frame.nested_callable or kind(node, "lambda_literal") or
+                    kind(node, "anonymous_function") or kind(node, "function_declaration"))
+                {
+                    var call_fragment: ?ts.Node = null;
+                    if (kind(node, "call_expression") and !frame.call_fragment) {
+                        call_fragment = trailingLambdaFragment(node);
+                        const callee = Callee.of(call_fragment orelse node, source);
+                        const decision = resolveCall(node, callee, member_context, true, false, scope, unit, locals);
+                        try emitCall(builder, from.index.?, node, callee, decision);
+                    }
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = node.namedChild(i).?;
+                        try stack.append(builder.gpa, .{ .visit = .{
+                            .node = item,
+                            .nested_callable = true,
+                            .call_fragment = if (call_fragment) |fragment| item.startByte() == fragment.startByte() else false,
+                        } });
+                    }
+                    continue;
+                }
+
+                // Covered method body (`nested_callable == false`): preserve
+                // `this_unrefined` only across constructs proven unable to refine `this`.
+                if (kind(node, "call_expression")) {
+                    if (!frame.call_fragment) {
+                        const call_fragment = trailingLambdaFragment(node);
+                        const callee = Callee.of(call_fragment orelse node, source);
+                        const decision = resolveCall(node, callee, member_context, false, this_unrefined, scope, unit, locals);
+                        try emitCall(builder, from.index.?, node, callee, decision);
+                        switch (decision) {
+                            .local => |target| {
+                                if (target.may_have_contract) this_unrefined = false;
+                                continue;
+                            },
+                            .unresolved => {
+                                if (callee.shape == .bare or callee.shape == .self) {
+                                    this_unrefined = false;
+                                    var i = node.namedChildCount();
+                                    while (i > 0) {
+                                        i -= 1;
+                                        const item = node.namedChild(i).?;
+                                        try stack.append(builder.gpa, .{ .visit = .{
+                                            .node = item,
+                                            .nested_callable = false,
+                                            .call_fragment = if (call_fragment) |fragment| item.startByte() == fragment.startByte() else false,
+                                        } });
+                                    }
+                                    continue;
+                                }
+                                // Computed, navigation, or labeled-this callee executes before the
+                                // call's arguments and before the call itself can refine `this`.
+                                const first = firstNamed(node);
+                                var i = node.namedChildCount();
+                                while (i > 0) {
+                                    i -= 1;
+                                    const item = node.namedChild(i).?;
+                                    if (first) |head| {
+                                        if (item.startByte() == head.startByte()) continue;
+                                    }
+                                    try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                                }
+                                try stack.append(builder.gpa, .taint);
+                                if (first) |head| {
+                                    try stack.append(builder.gpa, .{ .visit = .{
+                                        .node = head,
+                                        .nested_callable = false,
+                                        .call_fragment = if (call_fragment) |fragment| head.startByte() == fragment.startByte() else false,
+                                    } });
+                                }
+                                continue;
+                            },
+                        }
+                    } else {
+                        const first = firstNamed(node);
+                        var i = node.namedChildCount();
+                        while (i > 0) {
+                            i -= 1;
+                            const item = node.namedChild(i).?;
+                            if (first) |head| {
+                                if (item.startByte() == head.startByte()) continue;
+                            }
+                            try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                        }
+                        try stack.append(builder.gpa, .taint);
+                        if (first) |head| {
+                            try stack.append(builder.gpa, .{ .visit = .{ .node = head, .nested_callable = false } });
+                        }
+                        continue;
+                    }
+                }
+
+                if (kind(node, "number_literal") or kind(node, "float_literal") or
+                    kind(node, "character_literal") or
+                    kind(node, "escape_sequence") or kind(node, "type_alias"))
+                {
+                    continue;
+                }
+
+                if (kind(node, "string_content")) {
+                    // The pinned grammar can split `$ident` interpolations into
+                    // `string_content("$")` + `string_content("ident")`, which may
+                    // invoke an external extension property getter with a contract.
+                    if (std.mem.indexOfScalar(u8, node.text(source), '$') != null) {
+                        this_unrefined = false;
+                    }
+                    continue;
+                }
+
+                if (kind(node, "identifier")) {
+                    const written = node.text(source);
+                    if (eql(u8, written, "true") or eql(u8, written, "false") or eql(u8, written, "null")) continue;
+                    if (safe_locals.contains(identifierText(node, source))) continue;
+                    this_unrefined = false;
+                    continue;
+                }
+
+                if (kind(node, "this_expression")) {
+                    this_unrefined = false;
+                    continue;
+                }
+
+                if (kind(node, "block")) {
+                    try stack.append(builder.gpa, .{ .pop_locals = safe_locals.history.items.len });
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = node.namedChild(i).?, .nested_callable = false } });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "function_body") or kind(node, "parenthesized_expression") or
+                    kind(node, "throw_expression") or kind(node, "string_literal") or
+                    kind(node, "multiline_string_literal") or kind(node, "interpolation") or
+                    kind(node, "range_expression") or kind(node, "try_expression") or
+                    kind(node, "finally_block"))
+                {
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = node.namedChild(i).?, .nested_callable = false } });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "return_expression")) {
+                    const label = node.childByFieldName("label");
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = node.namedChild(i).?;
+                        if (label) |lbl| {
+                            if (item.startByte() == lbl.startByte()) continue;
+                        }
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "labeled_expression")) {
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = node.namedChild(i).?;
+                        if (kind(item, "label")) continue;
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "catch_block")) {
+                    try stack.append(builder.gpa, .{ .pop_locals = safe_locals.history.items.len });
+                    if (child(node, "block")) |blk| {
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = blk, .nested_callable = false } });
+                    }
+                    if (child(node, "identifier")) |id| {
+                        try stack.append(builder.gpa, .{ .add_local = identifierText(id, source) });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "property_declaration")) {
+                    const is_plain = child(node, "property_delegate") == null and
+                        child(node, "getter") == null and child(node, "setter") == null and
+                        child(node, "multi_variable_declaration") == null;
+                    if (is_plain) {
+                        if (child(node, "variable_declaration")) |vd| {
+                            if (child(vd, "identifier")) |id| {
+                                try stack.append(builder.gpa, .{ .add_local = identifierText(id, source) });
+                            }
+                        }
+                        if (child(node, "=")) |eq| {
+                            var i = node.namedChildCount();
+                            while (i > 0) {
+                                i -= 1;
+                                const item = node.namedChild(i).?;
+                                if (item.startByte() >= eq.endByte()) {
+                                    try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    this_unrefined = false;
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = node.namedChild(i).?, .nested_callable = false } });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "assignment")) {
+                    const op = node.childByFieldName("operator");
+                    const left = node.childByFieldName("left");
+                    const right = node.childByFieldName("right");
+                    if (op != null and eql(u8, op.?.text(source), "=") and
+                        left != null and kind(left.?, "identifier") and
+                        safe_locals.contains(identifierText(left.?, source)))
+                    {
+                        if (right) |rhs| {
+                            try stack.append(builder.gpa, .{ .visit = .{ .node = rhs, .nested_callable = false } });
+                        }
+                        continue;
+                    }
+                    try stack.append(builder.gpa, .taint);
+                    if (right) |rhs| try stack.append(builder.gpa, .{ .visit = .{ .node = rhs, .nested_callable = false } });
+                    if (left) |lhs| try stack.append(builder.gpa, .{ .visit = .{ .node = lhs, .nested_callable = false } });
+                    continue;
+                }
+
+                if (kind(node, "binary_expression")) {
+                    if (node.childByFieldName("right")) |rhs| {
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = rhs, .nested_callable = false } });
+                    }
+                    if (node.childByFieldName("left")) |lhs| {
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = lhs, .nested_callable = false } });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "unary_expression")) {
+                    const op = node.childByFieldName("operator");
+                    const safe_op = if (op) |tok| blk: {
+                        const text = tok.text(source);
+                        break :blk eql(u8, text, "+") or eql(u8, text, "-") or eql(u8, text, "!") or eql(u8, text, "!!");
+                    } else false;
+                    if (!safe_op) try stack.append(builder.gpa, .taint);
+                    if (node.childByFieldName("argument")) |arg| {
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = arg, .nested_callable = false } });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "navigation_expression")) {
+                    const receiver = firstNamed(node);
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = node.namedChild(i).?;
+                        if (receiver) |head| {
+                            if (item.startByte() == head.startByte()) continue;
+                        }
+                        if (kind(item, "identifier")) continue;
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                    }
+                    try stack.append(builder.gpa, .taint);
+                    if (receiver) |head| {
+                        try stack.append(builder.gpa, .{ .visit = .{ .node = head, .nested_callable = false } });
+                    }
+                    continue;
+                }
+
+                if (kind(node, "if_expression")) {
+                    const cond = node.childByFieldName("condition") orelse {
+                        this_unrefined = false;
+                        continue;
+                    };
+                    const else_tok = child(node, "else");
+                    var then_node: ?ts.Node = null;
+                    var else_node: ?ts.Node = null;
+                    var items = node.namedChildren();
+                    while (items.next()) |item| {
+                        if (isComment(item) or item.startByte() <= cond.endByte()) continue;
+                        if (else_tok) |tok| {
+                            if (item.startByte() < tok.startByte()) {
+                                if (then_node == null) then_node = item;
+                            } else if (item.startByte() >= tok.endByte()) {
+                                if (else_node == null) else_node = item;
+                            }
+                        } else if (then_node == null) {
+                            then_node = item;
+                        }
+                    }
+                    try stack.append(builder.gpa, .{ .if_after_cond = .{ .then_node = then_node, .else_node = else_node } });
+                    try stack.append(builder.gpa, .{ .visit = .{ .node = cond, .nested_callable = false } });
+                    continue;
+                }
+
+                if (kind(node, "when_expression")) {
+                    try stack.append(builder.gpa, .{ .pop_locals = safe_locals.history.items.len });
+                    try stack.append(builder.gpa, .when_end);
+                    var i = node.namedChildCount();
+                    while (i > 0) {
+                        i -= 1;
+                        const item = node.namedChild(i).?;
+                        if (kind(item, "when_entry")) {
+                            try stack.append(builder.gpa, .{ .when_entry = item });
+                        }
+                    }
+                    try stack.append(builder.gpa, .when_start);
+                    if (child(node, "when_subject")) |subject| {
+                        if (child(subject, "=")) |eq| {
+                            if (child(subject, "variable_declaration")) |vd| {
+                                if (child(vd, "identifier")) |id| {
+                                    try stack.append(builder.gpa, .{ .add_local = identifierText(id, source) });
+                                }
+                            }
+                            var j = subject.namedChildCount();
+                            while (j > 0) {
+                                j -= 1;
+                                const item = subject.namedChild(j).?;
+                                if (item.startByte() >= eq.endByte()) {
+                                    try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                                }
+                            }
+                        } else {
+                            var j = subject.namedChildCount();
+                            while (j > 0) {
+                                j -= 1;
+                                const item = subject.namedChild(j).?;
+                                if (kind(item, "annotation")) continue;
+                                try stack.append(builder.gpa, .{ .visit = .{ .node = item, .nested_callable = false } });
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Any remaining construct (`is_expression`, `as_expression`, `in_expression`,
+                // `infix_expression`, `type_test`, loops, indexing, etc.) is not proven to
+                // leave `this` unrefined.
+                this_unrefined = false;
+                var i = node.namedChildCount();
+                while (i > 0) {
+                    i -= 1;
+                    try stack.append(builder.gpa, .{ .visit = .{ .node = node.namedChild(i).?, .nested_callable = false } });
+                }
+            },
         }
     }
 }
@@ -745,7 +1275,18 @@ test "Kotlin detects signature collisions and distinguishes parse failure from a
 }
 
 test "Kotlin resolves bare and explicit-this calls across covered owner roles and visibility" {
-    for ([_][]const u8{ "class", "interface", "object", "private class", "private interface", "private object" }) |declaration| {
+    for ([_][]const u8{
+        "class",
+        "open class",
+        "abstract class",
+        "sealed class",
+        "interface",
+        "object",
+        "private class",
+        "private open class",
+        "private interface",
+        "private object",
+    }) |declaration| {
         const source = try std.fmt.allocPrint(testing.allocator, "{s} T {{\n fun m() = 1\n fun run() = m() + this.m(/* trivia */)\n}}\n", .{declaration});
         defer testing.allocator.free(source);
         var batch = try testBatch(source);
@@ -760,6 +1301,39 @@ test "Kotlin resolves bare and explicit-this calls across covered owner roles an
             try testing.expectEqual(@as(u32, 2), call.source.entity);
         }
     }
+
+    var control_flow = try testBatch(
+        \\class SafeControls {
+        \\    fun m() = 1
+        \\    fun viaIf(flag: Boolean): Int {
+        \\        if (flag) {
+        \\            return m()
+        \\        }
+        \\        return this.m()
+        \\    }
+        \\    fun viaLocals(a: Int, b: Int): Int {
+        \\        val x = a + b
+        \\        val y = m()
+        \\        return x + y + this.m()
+        \\    }
+        \\    fun viaWhen(n: Int): Int = when (n) {
+        \\        1 -> m()
+        \\        2 -> this.m()
+        \\        else -> 0
+        \\    }
+        \\    fun viaTemplate(): String = "${m()}|${this.m()}"
+        \\}
+        \\
+    );
+    defer control_flow.deinit();
+    var call_facts: usize = 0;
+    var call_unresolved: usize = 0;
+    for (control_flow.relationships.items) |claim| {
+        if (claim.kind != .calls) continue;
+        if (claim.resolution.isFact()) call_facts += 1 else call_unresolved += 1;
+    }
+    try testing.expectEqual(@as(usize, 8), call_facts);
+    try testing.expectEqual(@as(usize, 0), call_unresolved);
 }
 
 test "Kotlin call evidence preserves reasons and designators for ineligible forms" {
@@ -860,6 +1434,7 @@ test "Kotlin never walks local class or object bodies and does not resolve top-l
         \\        class Local {
         \\            fun go() = ignoredClass()
         \\        }
+        \\        this.m()
         \\        val o = object: I {
         \\            fun go() = ignoredObject()
         \\        }
@@ -870,21 +1445,112 @@ test "Kotlin never walks local class or object bodies and does not resolve top-l
     );
     defer batch.deinit();
     var facts: usize = 0;
-    var unresolved: usize = 0;
+    var top_unresolved: usize = 0;
+    var refined_unresolved: usize = 0;
     for (batch.relationships.items) |claim| {
         if (claim.kind != .calls) continue;
         if (claim.resolution.isFact()) {
             facts += 1;
         } else {
-            unresolved += 1;
             try testing.expectEqualStrings("m", claim.target.designator.name);
-            try testing.expect(std.mem.indexOf(u8, claim.resolution.unresolved.explanation, "top-level function") != null);
+            const reason = claim.resolution.unresolved.explanation;
+            if (std.mem.indexOf(u8, reason, "top-level function") != null) {
+                top_unresolved += 1;
+            } else if (std.mem.indexOf(u8, reason, "receiver this may be refined") != null) {
+                refined_unresolved += 1;
+            } else {
+                return error.UnexpectedUnresolvedReason;
+            }
         }
     }
     try testing.expectEqual(@as(usize, 1), facts);
-    try testing.expectEqual(@as(usize, 1), unresolved);
+    try testing.expectEqual(@as(usize, 1), top_unresolved);
+    try testing.expectEqual(@as(usize, 1), refined_unresolved);
     try testing.expectEqual(@as(usize, 1), diagnosticCount(batch, .unsupported_construct, "class_declaration"));
     try testing.expectEqual(@as(usize, 1), diagnosticCount(batch, .unsupported_construct, "object_literal"));
+}
+
+test "Kotlin keeps calls unresolved when receiver this may be refined before the call" {
+    const cases = [_]struct {
+        owner: []const u8 = "class T",
+        members: []const u8 = "private fun m(): Any = 1",
+        run: []const u8,
+        refined: usize = 1,
+        facts: usize = 0,
+    }{
+        // Open class smart cast
+        .{ .owner = "open class T", .run = "fun run() = if (this is Sub) m() else \"n/a\"" },
+        .{ .owner = "open class T", .run = "fun run() = if (this is Sub) this.m() else \"n/a\"" },
+        .{ .owner = "sealed class T", .run = "fun run() = when (this) { is Sub -> m(); else -> 0 }" },
+        // External function contract (open class, final class, object)
+        .{ .owner = "open class T", .run = "fun run() = if (isSub()) m() else \"n/a\"" },
+        .{ .owner = "open class T", .run = "fun run() = if (this.isSub()) this.m() else \"n/a\"" },
+        .{ .owner = "class T", .run = "fun run() = if (isI()) m() else \"n/a\"" },
+        .{ .owner = "class T", .run = "fun run() = if (this.isI()) this.m() else \"n/a\"" },
+        .{ .owner = "class T", .run = "fun run(): Any { ensureI(); return m() }" },
+        .{ .owner = "class T", .members = "fun m(): Int = 1", .run = "fun run() = ensureI() + m()" },
+        .{ .owner = "class T", .run = "fun run(): Any { assertParam(this); return m() }" },
+        .{ .owner = "class T", .run = "fun run(): Any { this checkInfix 1; return m() }" },
+        .{ .owner = "object T", .run = "fun run() = if (isI()) m() else \"n/a\"" },
+        .{ .owner = "object T", .run = "fun run() = if (this.isI()) this.m() else \"n/a\"" },
+        // Final class and object explicit cast (`this as I`)
+        .{ .owner = "class T", .run = "fun run(): Any { this as I; return m() }" },
+        .{ .owner = "class T", .run = "fun run(): Any { this as I; return this.m() }" },
+        .{ .owner = "object T", .run = "fun run(): Any { this as I; return m() }" },
+        .{ .owner = "object T", .run = "fun run(): Any { this as I; return this.m() }" },
+        // External property getter contracts and lexical scope order
+        .{ .owner = "class T", .run = "fun run(): Any = if (propContract) m() else 0" },
+        .{ .owner = "class T", .run = "fun run(): Any { val x = propUncond; return m() }" },
+        .{ .owner = "class T", .run = "fun run(): String = \"$propUncond${m()}\"" },
+        .{ .owner = "class T", .run = "fun run(): Any { val a = propUncond; val propUncond = 1; return m() }" },
+        // Operator contracts, equality smart casts, aliases, and local boolean propagation
+        .{ .owner = "class T", .run = "fun run(): Any = if (!this) m() else 0" },
+        .{ .owner = "class T", .run = "fun run(): Any { this(); return m() }" },
+        .{ .owner = "class T", .run = "fun run(): Any = if (1 in this) m() else 0" },
+        .{ .owner = "class T", .run = "fun run(i: I): Any = if (this == i) m() else 0" },
+        .{ .owner = "open class T", .run = "fun run(s: Sub): Any = if (this === s) m() else 0" },
+        .{ .owner = "class T", .run = "fun run(i: I): Any = when (this) { i -> m(); else -> 0 }" },
+        .{ .owner = "class T", .run = "fun run(): Any { val s = this; s as I; return m() }" },
+        .{ .owner = "class T", .run = "fun run(): Any { val flag = (this as? I) != null; return if (flag) m() else 0 }" },
+        // Member contract under -opt-in: first call is a fact, second call after it is unresolved
+        .{
+            .owner = "open class T",
+            .members = "fun m(): Int { contract { returns() implies (this@T is Sub) }; return 1 }",
+            .run = "fun run(): Int = m() + this.m()",
+            .refined = 1,
+            .facts = 1,
+        },
+        // Order sensitivity and branch isolation
+        .{ .owner = "class T", .members = "fun m() = 1\nfun pick(n: Int) = n", .run = "fun run() = this.pick(\"x\") + m()", .refined = 1, .facts = 0 },
+        .{ .owner = "class T", .members = "fun m() = 1\nfun pick(n: Int) = n", .run = "fun run() = m() + this.m() + this.pick(\"x\")", .refined = 0, .facts = 2 },
+        .{ .owner = "class T", .members = "fun m() = 1", .run = "fun run(flag: Boolean): Int { if (flag) { this as I; return m() } else { return this.m() } }", .refined = 1, .facts = 1 },
+        .{ .owner = "class T", .members = "fun m() = 1", .run = "fun run(flag: Boolean): Int { if (flag) { this as I }; return m() }", .refined = 1, .facts = 0 },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(testing.allocator, "{s} {{\n{s}\n{s}\n}}\n", .{ case.owner, case.members, case.run });
+        defer testing.allocator.free(source);
+        var batch = try testBatch(source);
+        defer batch.deinit();
+        var refined: usize = 0;
+        var facts: usize = 0;
+        for (batch.relationships.items) |claim| {
+            if (claim.kind != .calls) continue;
+            if (claim.resolution.isFact()) {
+                facts += 1;
+            } else if (eql(u8, claim.target.designator.name, "m") and
+                std.mem.indexOf(u8, claim.resolution.unresolved.explanation, "receiver this may be refined") != null)
+            {
+                refined += 1;
+            }
+        }
+        if (refined != case.refined or facts != case.facts) {
+            std.debug.print("Kotlin this-refinement case {s}: expected refined={d} facts={d}, got refined={d} facts={d}\n", .{
+                case.run, case.refined, case.facts, refined, facts,
+            });
+        }
+        try testing.expectEqual(case.refined, refined);
+        try testing.expectEqual(case.facts, facts);
+    }
 }
 
 test "the pinned Kotlin parser fails closed on modern and legacy context declarations" {

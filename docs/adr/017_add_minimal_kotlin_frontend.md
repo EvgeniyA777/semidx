@@ -191,12 +191,50 @@ targeting `T`'s covered method `m` **only when all of the following hold**:
    - no explicit or aliased import introduces `m`;
    - the unit declares no top-level function, property, extension, class, or
      object named `m`.
+7. **Unrefined receiver `this`.** Along every execution path from the start of
+   the enclosing method's `function_body` to the call site (in Kotlin
+   evaluation order), the static type of `this` remains proven unrefined (`T`).
+   This holds only across a closed allowlist of constructs that cannot refine
+   `this` by type check, cast, equality, object-literal initialization, or
+   Kotlin contract:
+   - literals (`number_literal`, `float_literal`, `character_literal`,
+     unbackticked `true`/`false`/`null`, and string literals whose
+     `string_content` contains no `$` — because the pinned grammar can split
+     `$ident` interpolations into raw `string_content` — and whose
+     interpolations stay clean);
+   - bare reads of lexically in-scope parameters and earlier non-delegated,
+     non-destructured local `val`/`var` bindings (not class or external
+     properties, whose getters may carry contracts);
+   - calls that themselves resolve as facts under this rule targeting a covered
+     method of `T` whose `function_body` does not begin with a
+     `call_expression` (ruling out a member `contract { ... }` enabled via
+     `-opt-in` or an aliased import);
+   - `this` solely as the receiver of such an eligible `this.m()` call — any
+     other `this_expression` immediately ends the unrefined prefix, ruling out
+     `this is`, `this as`, `this ==`/`===`, `when (this)`, `val s = this`
+     aliases, `f(this)`, `this infix x`, `!this`, `1 in this`, and `this()`;
+   - grouping, plain `val`/`var` declarations, plain `=` assignments to
+     in-scope locals, `binary_expression`, `unary_expression` (`+`/`-`/`!`/`!!`),
+     `range_expression`, `if`/`when` (without `type_test` or `range_test`),
+     `try`/`catch`/`finally`, `return`/`throw`, and unexecuted local
+     declarations (`class`, `object`, `fun`, `typealias`, uninvoked lambdas).
+
+   Any other construct (`is`, `as`, `in`, `infix`, `object_literal`,
+   `navigation_expression` outside an eligible `this.m()`, unresolved calls,
+   external or class property reads, loops, destructuring, delegated locals, or
+   other `this_expression`) ends the unrefined prefix, so subsequent calls stay
+   unresolved with `"the Kotlin receiver this may be refined before this call"`.
 
 Each condition removes a known way for the call to leave `T.m`:
 
 - Condition 4 makes the member applicable by construction. A call with no
   arguments matches no parameters, and a member with no type parameters cannot
   fail inference.
+- Condition 7 prevents Kotlin smart casts and contracts from replacing `T` with
+  an intersection type `T & X` (such as a subclass `Sub` in an open type or an
+  interface `I` via `this as I`, `this == i`, an `object_literal` `init`, or an
+  external function/property/operator contract even in a final class or object),
+  which changes the statically selected declaration in `kotlinc`.
 - Annotations are rejected wholesale, not just `@Deprecated`. Matching
   annotation names cannot tell which annotation an aliased import
   (`import kotlin.Deprecated as D`) denotes. How the compiler treats such an
@@ -232,6 +270,10 @@ specific explanation:
 - a bare or `this.` call in a type with supertypes, a `companion object`, or
   `data`, to an overloaded method name, to a locally shadowed name, or in a
   unit with a matching or wildcard import;
+- a bare or `this.` call after a construct that may refine the receiver `this`
+  (condition 7), including `this is`, `this as`, `this ==`/`===`, external
+  function/property/operator contracts, `object_literal` initialization,
+  unresolved calls, non-local property reads, or loops;
 - a navigation call `a.b(...)` or safe call `a?.b(...)` (other than covered
   `this.m`), recorded with `name = "b"` and `qualifier = null` because nothing
   here establishes whether `a` is a value, companion, object, or package;
@@ -436,6 +478,22 @@ The same review also confirmed two shapes on the member. A non-suspend `T.m()`
 called from a `suspend` caller won against another file's `suspend` top-level
 and extension functions. A `T.m(): Int` used where `String` was expected failed
 to compile instead of selecting an extension.
+
+**Receiver-refinement revision, 2026-12-03.** Post-closure probes with
+kotlinc-jvm 2.4.21 (`javap -c` and runtime execution) showed that receiver
+refinement can redirect static resolution of `m()` and `this.m()` away from
+`T.m` not only in `open`/`sealed`/`abstract`/`interface` types (`this is Sub`,
+`this === s`, external contract `OpenBase.isSub()`), but also in `final`
+classes and `object` declarations — even for a `public fun m(): Int` with the
+same signature as `I.m(): Int` — via `this as I`, `this as? I`, `this == i`,
+`when (this)`, `val self = this; self as I`, `object : Any() { init { this@T as I } }`,
+external function contracts (`Any.isI()`, `Any.ensureI()`, `assertParam(this)`,
+`infix fun Any.checkInfix`), external property getter contracts
+(`val Any.propUncond` and `$propUncond`), operator contracts (`!this`, `this()`,
+`1 in this`), and `-opt-in` member contracts. Condition 7 closes all of these
+via an evaluation-order unrefined-`this` allowlist while preserving ordinary
+`m()` and `this.m()` calls across covered owner roles
+([progress log](../reports/020_minimal_kotlin_frontend_progress.md#receiver-refinement-p1-closure-2026-12-03)).
 
 ### Planned checks
 

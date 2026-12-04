@@ -7518,6 +7518,195 @@ test "Kotlin trailing-lambda edits withdraw the member fact and match a fresh in
     try testing.expectEqual(@as(usize, 1), restored.countRelationships(fact_filter));
 }
 
+test "Kotlin this-refinement edits withdraw facts across open, contract, final, and object forms and match a fresh index" {
+    const main_path = "src/main/kotlin/repro/A.kt";
+    const peer_path = "src/main/kotlin/repro/B.kt";
+    const peer_source =
+        \\package repro
+        \\import kotlin.contracts.ExperimentalContracts
+        \\import kotlin.contracts.contract
+        \\class Sub : OpenBase() {
+        \\    fun m(): String = "Sub"
+        \\}
+        \\interface I {
+        \\    fun m(): String
+        \\}
+        \\@OptIn(ExperimentalContracts::class)
+        \\fun OpenBase.isSub(): Boolean {
+        \\    contract { returns(true) implies (this@isSub is Sub) }
+        \\    return this is Sub
+        \\}
+        \\@OptIn(ExperimentalContracts::class)
+        \\fun Any.isI(): Boolean {
+        \\    contract { returns(true) implies (this@isI is I) }
+        \\    return this is I
+        \\}
+        \\@OptIn(ExperimentalContracts::class)
+        \\val Any.propUncond: Int
+        \\    get() {
+        \\        contract { returns() implies (this@propUncond is I) }
+        \\        return 1
+        \\    }
+        \\
+    ;
+    const plain_main =
+        \\package repro
+        \\open class OpenBase {
+        \\    private fun m(): String = "OpenBase"
+        \\    fun openBare(): String = m()
+        \\    fun openExplicit(): String = this.m()
+        \\    fun openContract(): String = m()
+        \\}
+        \\class FinalClass {
+        \\    private fun m(): Any = 1
+        \\    fun finalCast(): Any = m()
+        \\    fun finalContract(): Any = this.m()
+        \\    fun finalProp(): Any = m()
+        \\    fun finalPlain(): Any = m()
+        \\    fun finalPlainExplicit(): Any = this.m()
+        \\}
+        \\object Obj {
+        \\    private fun m(): Any = 1
+        \\    fun objCast(): Any = m()
+        \\    fun objContract(): Any = this.m()
+        \\    fun objPlain(): Any = m()
+        \\    fun objPlainExplicit(): Any = this.m()
+        \\}
+        \\
+    ;
+    const refined_main =
+        \\package repro
+        \\open class OpenBase {
+        \\    private fun m(): String = "OpenBase"
+        \\    fun openBare(): String = if (this is Sub) m() else "n/a"
+        \\    fun openExplicit(): String = if (this is Sub) this.m() else "n/a"
+        \\    fun openContract(): String = if (isSub()) m() else "n/a"
+        \\}
+        \\class FinalClass {
+        \\    private fun m(): Any = 1
+        \\    fun finalCast(): String {
+        \\        this as I
+        \\        return m()
+        \\    }
+        \\    fun finalContract(): String = if (this.isI()) this.m() else "n/a"
+        \\    fun finalProp(): String {
+        \\        val x = propUncond
+        \\        return m()
+        \\    }
+        \\    fun finalPlain(): Any = m()
+        \\    fun finalPlainExplicit(): Any = this.m()
+        \\}
+        \\object Obj {
+        \\    private fun m(): Any = 1
+        \\    fun objCast(): String {
+        \\        this as I
+        \\        return m()
+        \\    }
+        \\    fun objContract(): String = if (isI()) this.m() else "n/a"
+        \\    fun objPlain(): Any = m()
+        \\    fun objPlainExplicit(): Any = this.m()
+        \\}
+        \\
+    ;
+
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write(main_path, plain_main);
+    try tree.write(peer_path, peer_source);
+    _ = try tree.rescan();
+    var before = try tree.index.publish();
+    defer before.deinit();
+    try testing.expectEqual(@as(usize, 12), before.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+
+    const method_names = [_][]const u8{
+        "openBare",
+        "openExplicit",
+        "openContract",
+        "finalCast",
+        "finalContract",
+        "finalProp",
+        "finalPlain",
+        "finalPlainExplicit",
+        "objCast",
+        "objContract",
+        "objPlain",
+        "objPlainExplicit",
+    };
+    var saved_ids: [method_names.len]semidx.core.model.EntityId = undefined;
+    for (method_names, 0..) |name, idx| {
+        saved_ids[idx] = before.findDefinition(main_path, name).?.id;
+    }
+
+    try tree.write(main_path, refined_main);
+    const edit = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), edit.changed);
+    try testing.expectEqual(@as(usize, 1), edit.unchanged);
+    var edited = try tree.index.publish();
+    defer edited.deinit();
+
+    // Only the 4 plain controls stay facts; all 8 refined calls are unresolved.
+    try testing.expectEqual(@as(usize, 4), edited.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    for (method_names, 0..) |name, idx| {
+        try testing.expectEqual(saved_ids[idx], edited.findDefinition(main_path, name).?.id);
+    }
+
+    var fresh = try Tree.init(testing.allocator);
+    defer fresh.deinit();
+    try fresh.write(main_path, refined_main);
+    try fresh.write(peer_path, peer_source);
+    _ = try fresh.rescan();
+    var rebuilt = try fresh.index.publish();
+    defer rebuilt.deinit();
+
+    try testing.expectEqual(
+        rebuilt.countRelationships(.{ .kind = .calls, .resolution = .fact }),
+        edited.countRelationships(.{ .kind = .calls, .resolution = .fact }),
+    );
+    try testing.expectEqual(
+        rebuilt.countRelationships(.{ .kind = .calls, .resolution = .unresolved }),
+        edited.countRelationships(.{ .kind = .calls, .resolution = .unresolved }),
+    );
+
+    for (method_names) |name| {
+        const inc_def = edited.findDefinition(main_path, name).?;
+        const fresh_def = rebuilt.findDefinition(main_path, name).?;
+        var inc_calls = edited.relationships(.{ .source = inc_def.id, .kind = .calls });
+        var fresh_calls = rebuilt.relationships(.{ .source = fresh_def.id, .kind = .calls });
+        while (inc_calls.next()) |inc_call| {
+            const fresh_call = fresh_calls.next() orelse return error.MissingFreshCall;
+            try testing.expectEqual(fresh_call.resolution.category(), inc_call.resolution.category());
+            try testing.expectEqualDeep(fresh_call.evidence.?.range, inc_call.evidence.?.range);
+            switch (inc_call.resolution) {
+                .fact => {
+                    const inc_target = edited.entityById(inc_call.claim.relationship.target.entity).?;
+                    const fresh_target = rebuilt.entityById(fresh_call.claim.relationship.target.entity).?;
+                    try testing.expectEqualStrings(fresh_target.identity.name.?, inc_target.identity.name.?);
+                    try testing.expectEqualStrings(fresh_target.identity.container_path[0], inc_target.identity.container_path[0]);
+                },
+                .unresolved => |u| {
+                    try testing.expectEqualStrings(
+                        fresh_call.claim.relationship.target.designator.name,
+                        inc_call.claim.relationship.target.designator.name,
+                    );
+                    try testing.expectEqualStrings(fresh_call.resolution.unresolved.explanation, u.explanation);
+                },
+                .approximate => return error.UnexpectedApproximateAssertion,
+            }
+        }
+        try testing.expect(fresh_calls.next() == null);
+    }
+
+    // Restoring plain calls brings all 12 facts back with identical method identities.
+    try tree.write(main_path, plain_main);
+    _ = try tree.rescan();
+    var restored = try tree.index.publish();
+    defer restored.deinit();
+    try testing.expectEqual(@as(usize, 12), restored.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    for (method_names, 0..) |name, idx| {
+        try testing.expectEqual(saved_ids[idx], restored.findDefinition(main_path, name).?.id);
+    }
+}
+
 test "elixir Mix visibility keeps main/test, .exs, and umbrella boundaries honest" {
     var tree = try Tree.init(testing.allocator);
     defer tree.deinit();

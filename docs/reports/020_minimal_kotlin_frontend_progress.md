@@ -426,3 +426,156 @@ The one-line-body parser failure and the annotation diagnostic remain open.
 `check-kotlin-release.sh --latest` reported pinned and local 2.4.21 and upstream
 2.5.0. The probe uses the current pin. Recheck the compiler and grammar as a
 separate baseline before enabling new rules.
+
+## Receiver-refinement P1 closure, 2026-12-03
+
+**P1, fixed and accepted in this scope.** The open receiver-refinement P1 from
+the 2026-12-02 review and 2026-12-03 follow-up is closed. Plan 020 stages stay
+historical, and [Plan 026](../plans/026_kotlin_cross_file_symbols_within_explicit_jvm_roots.md)
+has not started.
+
+### Compiler reproduction (before fix vs after fix)
+
+Two-file same-package probes were compiled with pinned `kotlinc-jvm 2.4.21`
+(JRE 25.0.4.1), checked with `javap -c -p` and runtime execution where
+reachable, and indexed with `semidx-dev` and live `semidx-mcp` before and after
+the fix (probe sources kept outside the repository):
+
+| Variant | Probe shape | `kotlinc 2.4.21` (`javap -c` / runtime) | Pre-fix `semidx` | Post-fix `semidx` |
+| --- | --- | --- | --- | --- |
+| Open class smart cast | `open class OpenBase`: `if (this is Sub) m()` and `this.m()` | `invokevirtual repro/Sub.m`, prints `Sub\|Sub` | false `fact` -> `OpenBase.m` | `unresolved` (`receiver this may be refined`) |
+| External contract (open) | `OpenBase`: `if (isSub()) m()` and `if (this.isSub()) this.m()` via `OpenBase.isSub()` contract | `invokevirtual repro/Sub.m`, prints `Sub\|Sub` | false `fact` -> `OpenBase.m` | `unresolved` (`receiver this may be refined`) |
+| External contract (final / object) | `class FinalClass` and `object Obj`: `if (isI()) m()`, `ensureI(); return m()`, `assertParam(this); return m()`, `this checkInfix 1; return m()` | `invokeinterface I.m` (zero compiler warnings, even for `public fun m(): Int` with identical signature) | false `fact` -> `FinalClass.m` / `Obj.m` | `unresolved` (`receiver this may be refined`) |
+| Final class cast | `class FinalClass`: `this as I; return m()` and `this.m()` | `invokeinterface repro/I.m` (cast warning) | false `fact` -> `FinalClass.m` | `unresolved` (`receiver this may be refined`) |
+| Object cast | `object Obj`: `this as I; return m()` and `this.m()` | `invokeinterface repro/I.m` (cast warning) | false `fact` -> `Obj.m` | `unresolved` (`receiver this may be refined`) |
+| External property contract | `val Any.propUncond` getter contract: `if (propContract) return m()`, `val x = propUncond; return m()`, `"$propUncond${m()}"` | `invokeinterface IInt.m` (no call expression) | false `fact` -> `T.m` | `unresolved` (`receiver this may be refined`) |
+| Operator contracts & equality | `!this`, `this()`, `1 in this`, `if (this == i) return m()`, `if (this === s) return m()`, `when (this) { i -> m() }` | `invokeinterface IInt.m` / `invokevirtual SubEq.m` | false `fact` -> `T.m` | `unresolved` (`receiver this may be refined`) |
+| Aliases, `object_literal`, member contract | `val s = this; s as I; m()`, `val f = (this as? I) != null; if (f) m()`, `val o = object : Any() { init { this@T as I } }; m()`, `-opt-in` member `contract` in `m()` before `this.m()` | `invokeinterface IInt.m`; member contract compiles cleanly with `-opt-in` | false `fact` -> `T.m` | `unresolved` (`receiver this may be refined`; first `m()` before member contract remains `fact`) |
+| Positive controls | Plain `m()` and `this.m()` in `class`, `open class`, `abstract class`, `sealed class`, `interface`, `object` (public and private), plus `m() + this.m() + this.pick("x")`, safe `if`/`when`/locals/`"${m()}\\|${this.m()}"` | `invokespecial`/`invokevirtual`/`invokeinterface` on `T.m` | `fact` -> `T.m` | `fact` -> `T.m` |
+
+An additional parser edge was caught during verification: `tree-sitter-kotlin`
+v1.1.0 splits `"$propUncond${m()}"` into `string_content("$")`,
+`string_content("propUncond")`, and `interpolation(${m()})`. Any
+`string_content` containing `$` therefore ends the unrefined prefix too, while
+`"${m()}|${this.m()}"` stays clean.
+
+### Verifiable boundary implemented
+
+[ADR 017](../adr/017_add_minimal_kotlin_frontend.md#calls) now adds
+**Condition 7 (Unrefined receiver `this`)**, implemented iteratively in
+`src/frontends/kotlin.zig` (`recordCalls`, `resolveCall`, `SafeLocals`,
+`memberMayHaveContract`):
+
+- `this_unrefined` starts `true` at entry to a covered method's `function_body`,
+  with the method's parameter names in lexically scoped `safe_locals`.
+- Walking the body in Kotlin evaluation order preserves `this_unrefined = true`
+  only across a closed allowlist: literals (and string content without `$`),
+  lexically in-scope non-delegated local `val`/`var` reads, eligible same-type
+  `fact` calls whose target method body does not start with a `call_expression`,
+  `this` solely as the receiver of such an eligible `this.m()`, safe grouping,
+  plain local `val`/`var` and plain `=` assignments to `safe_locals`,
+  `binary_expression`, `unary_expression` (`+`/`-`/`!`/`!!`),
+  `range_expression`, `if`/`when` (without `type_test`/`range_test`),
+  `try`/`catch`/`finally`, `return`/`throw`, and unexecuted local declarations
+  (`class`, `object`, `fun`, `typealias`, uninvoked lambdas).
+- Any other construct (`this_expression` outside an eligible `this.m()`, `is`,
+  `as`, `in`, `infix`, `object_literal`, unresolved calls, non-local property
+  reads, navigation outside `this.m()`, loops, destructuring, delegated locals)
+  sets `this_unrefined = false`, after which otherwise eligible calls stay
+  `unresolved` with `"the Kotlin receiver this may be refined before this call"`.
+- In `fun run() = m() + this.m() + this.pick("x")`, `m()` and `this.m()` remain
+  facts because `this.pick("x")` runs afterward, whereas `this.pick("x") + m()`
+  leaves `m()` unresolved (matching `kotlinc 2.4.21` bytecode).
+
+### Coverage-loss assessment
+
+- **External corpus baseline (`kotlinx.coroutines` 1.10.2, 111 common files):**
+  recorded 0 call facts before this change and 0 after (0 facts lost).
+- **Existing repository Kotlin tests:** 16 of 17 pre-fix call facts remain
+  facts; the single removed fact (`this.m()` after `val o = object: I { ... }`
+  in `src/frontends/kotlin.zig`) was proved unsound by `kotlinc` because
+  `object_literal` `init` blocks execute immediately and can refine `this@T`.
+- **14-shape benign benchmark (22 calls satisfying ADR 017 conditions 1–6):**
+  17 of 22 calls stay facts (all plain `m()` and `this.m()` across `class`,
+  `open class`, `interface`, `object`, paired calls, prefix before
+  `this.pick("x")`, safe `if`/`when`/locals/arithmetic/templates, and after a
+  local `class` declaration). Five benign shapes move to `unresolved`: calls
+  after an unresolved external call (`log(); return m()`), after reading a
+  non-local property (`val x = k; return x + m()`), nested inside an unresolved
+  outer call (`wrap(m())`), inside loops (`while`/`for`), and after a benign
+  `object_literal`. Single-unit analysis cannot separate these from external
+  `Any` contracts or unwalked `object_literal` `init` casts without violating
+  constitution §3.
+
+### Incremental `sync` vs fresh index
+
+- **Vertical-slice test (`tests/vertical_slice_test.zig`):**
+  `Kotlin this-refinement edits withdraw facts across open, contract, final, and object forms and match a fresh index`
+  starts with 12 plain `m()`/`this.m()` facts across `OpenBase`, `FinalClass`,
+  and `Obj`, edits `A.kt` to introduce all four P1 variants plus property
+  contract while keeping 4 plain controls, rescans incrementally (`changed = 1`,
+  `unchanged = 1`, all 12 method entity IDs preserved), and verifies byte-for-byte
+  equivalence of resolution, target/designator, ranges, and explanations against
+  a fresh `Index` over the same final files, then restores plain calls and
+  confirms all 12 facts return.
+- **Live `semidx-mcp` stdio comparison:** ran `zig-out/bin/semidx-mcp` over a
+  two-file temporary root (`A.kt`, `B.kt`), synced 17 plain call facts, edited
+  `A.kt` to introduce all P1 variants plus 4 plain controls, called `semidx_sync`
+  (`in_sync`, `entity_ids_preserved = true`, `changed = 1`, `unchanged = 1`),
+  and compared normalized `semidx_context` (`detail = "full"`) across all 17
+  methods against a second fresh `semidx-mcp` process over the final directory.
+  Both processes produced identical `source_state_id` (`67ea7b929d5b3a5a...`) and
+  identical outgoing relationships: 4 `fact` controls and 13 `unresolved` calls
+  with `"the Kotlin receiver this may be refined before this call"`. Both
+  processes exited 0.
+
+### Verification
+
+- `./scripts/check-zig-version.sh`: Zig `0.16.0` matched.
+- `./scripts/check-kotlin-release.sh`: pinned and local `kotlinc` `2.4.21`.
+- `zig fmt --check build.zig src tests`: passed.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: passed, 6/6
+  steps, 113/114 tests (1 skipped: non-Debug scale test).
+- `zig build test --summary all`: passed, 22/22 steps, 448/450 tests (2 skipped:
+  non-Debug scale test and opt-in dogfood).
+- `zig build test-mcp --summary all`: passed, 11/11 steps, 85/86 tests (1
+  skipped).
+- `zig build preview-gate --summary all`: passed, 19/19 steps, 7/7 tests
+  (dogfood recovery over 106 units: 32 one-shot failure points / 27 rebuilds,
+  32 sticky failure points / 28 rebuilds).
+
+### Review quality rubric and drift control
+
+- **Scope:** Receiver-refinement P1 closure in `src/frontends/kotlin.zig`,
+  `tests/vertical_slice_test.zig`, [ADR 017](../adr/017_add_minimal_kotlin_frontend.md),
+  [capability matrix](../spec/capability_matrix.md#kotlin), and
+  [MEMORY.md](../../MEMORY.md).
+- **Acceptance decision:** `accepted` (fix cycle 1 for receiver-refinement P1;
+  separate non-blocking P2/P3 parser/diagnostic items remain open).
+- **Implementation (8/8):**
+  - Semantic correctness: **2** — `kotlinc-jvm 2.4.21` (`javap -c` + runtime)
+    and unit matrix cover all four P1 variants plus property/operator/equality/alias/`object_literal`/member-contract boundaries.
+  - Supported coverage: **2** — plain `m()` and `this.m()` preserved across all
+    covered owner roles and visibilities, safe local/control-flow shapes, and
+    prefix-before-external-call (`kotlin.zig` and `vertical_slice_test.zig`).
+  - Incremental equivalence: **2** — `vertical_slice_test.zig` and live
+    two-process `semidx-mcp` `semidx_sync` match fresh indexes identically.
+  - Failure handling: **2** — iterative explicit stack with bounded `SafeLocals`
+    deinit and `preview-gate` allocation-failure recovery (32 one-shot, 32 sticky).
+- **Fix (8/8):**
+  - Root cause: **2** — static receiver refinement via smart casts, casts,
+    equality, `object_literal` `init`, and contracts was unchecked in `recordCalls`.
+  - Before and after: **2** — pre-fix `semidx-dev` emitted false `fact`s on all
+    four P1 variants; post-fix emits `unresolved` with specific reason.
+  - Neighboring counterexample: **2** — property getter contracts, `$prop`
+    grammar split, `!this`/`this()`/`1 in this`, `this == i`, `val s = this`,
+    `object_literal` `init`, and `-opt-in` member contracts verified and covered.
+  - Positive control: **2** — ordinary `m()` and `this.m()` across `class`,
+    `open class`, `abstract class`, `sealed class`, `interface`, `object` and
+    safe prefix/branching shapes remain facts.
+- **Drift control:** Updated [ADR 017](../adr/017_add_minimal_kotlin_frontend.md),
+  [capability matrix](../spec/capability_matrix.md#kotlin),
+  [MEMORY.md](../../MEMORY.md), and this progress log. Core kinds, conformance
+  families, README stewardship, and Plan 026 remain untouched. Remaining open
+  items from the 2026-12-02 review: one-line type body parser failure (P2) and
+  detached `annotated_expression` diagnostic (P3).
