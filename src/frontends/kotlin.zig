@@ -265,7 +265,8 @@ fn extractClassInventory(
                     if (child(param, "identifier")) |id| {
                         const prop_name = identifierText(id, source);
                         try property_names.put(gpa, prop_name, {});
-                        try members.append(gpa, .{
+                        try members.ensureUnusedCapacity(gpa, 1);
+                        members.appendAssumeCapacity(.{
                             .name = try gpa.dupe(u8, prop_name),
                             .kind = .property,
                             .visibility = visibilityOf(param, source),
@@ -303,7 +304,8 @@ fn extractClassInventory(
                 const has_type_params = child(node, "type_parameters") != null;
                 const is_suspend = hasModifierWord(node, source, "suspend");
                 if (isExtension(node, name_node)) {
-                    try members.append(gpa, .{
+                    try members.ensureUnusedCapacity(gpa, 1);
+                    members.appendAssumeCapacity(.{
                         .name = try gpa.dupe(u8, mname),
                         .kind = .extension,
                         .visibility = vis,
@@ -319,7 +321,10 @@ fn extractClassInventory(
                 cnt.value_ptr.* += 1;
 
                 const sig = try signatureAlloc(gpa, node, mname, source);
-                const sig_entry = try sig_counts.getOrPut(gpa, sig);
+                const sig_entry = sig_counts.getOrPut(gpa, sig) catch |err| {
+                    gpa.free(sig);
+                    return err;
+                };
                 if (sig_entry.found_existing) {
                     gpa.free(sig);
                     sig_entry.value_ptr.* += 1;
@@ -327,8 +332,11 @@ fn extractClassInventory(
                     sig_entry.value_ptr.* = 1;
                 }
 
-                try members.append(gpa, .{
-                    .name = try gpa.dupe(u8, mname),
+                try members.ensureUnusedCapacity(gpa, 1);
+                const member_name = try gpa.dupe(u8, mname);
+                errdefer gpa.free(member_name);
+                members.appendAssumeCapacity(.{
+                    .name = member_name,
                     .signature = try gpa.dupe(u8, sig_entry.key_ptr.*),
                     .kind = .method,
                     .visibility = vis,
@@ -353,7 +361,8 @@ fn extractClassInventory(
                     var pit = pnames.keyIterator();
                     while (pit.next()) |p| {
                         try property_names.put(gpa, p.*, {});
-                        try members.append(gpa, .{
+                        try members.ensureUnusedCapacity(gpa, 1);
+                        members.appendAssumeCapacity(.{
                             .name = try gpa.dupe(u8, p.*),
                             .kind = .property,
                             .visibility = visibilityOf(node, source),
@@ -364,7 +373,8 @@ fn extractClassInventory(
                 continue;
             }
             if (recoverableDeclName(node, source)) |bname| {
-                try members.append(gpa, .{
+                try members.ensureUnusedCapacity(gpa, 1);
+                members.appendAssumeCapacity(.{
                     .name = try gpa.dupe(u8, bname),
                     .kind = .unclassified,
                 });
@@ -409,8 +419,10 @@ fn extractClassInventory(
         !hasModifierWord(owner_node, source, "actual") and
         !hasModifierWord(owner_node, source, "external");
 
+    const owned_name = try gpa.dupe(u8, class_name);
+    errdefer gpa.free(owned_name);
     return .{
-        .name = try gpa.dupe(u8, class_name),
+        .name = owned_name,
         .ordinary_final_class = ordinary_final,
         .members_complete = members_complete,
         .has_companion = has_companion,
@@ -528,7 +540,10 @@ pub fn extractUnitInventory(
                     e.value_ptr.* += 1;
 
                     const sig = try signatureAlloc(gpa, node, name, source);
-                    const se = try sig_counts.getOrPut(gpa, sig);
+                    const se = sig_counts.getOrPut(gpa, sig) catch |err| {
+                        gpa.free(sig);
+                        return err;
+                    };
                     if (se.found_existing) {
                         gpa.free(sig);
                         se.value_ptr.* += 1;
@@ -579,12 +594,14 @@ pub fn extractUnitInventory(
 
             var ordinary_final = false;
             if (tkind == .class and tcount == 1) {
+                try classes.ensureUnusedCapacity(gpa, 1);
                 const cinv = try extractClassInventory(gpa, node, name, has_supertypes, eligible, source);
                 ordinary_final = cinv.ordinary_final_class;
-                try classes.append(gpa, cinv);
+                classes.appendAssumeCapacity(cinv);
             }
 
-            try types.append(gpa, .{
+            try types.ensureUnusedCapacity(gpa, 1);
+            types.appendAssumeCapacity(.{
                 .name = try gpa.dupe(u8, name),
                 .kind = tkind,
                 .visibility = vis,
@@ -594,7 +611,8 @@ pub fn extractUnitInventory(
                 .ordinary_final_class = ordinary_final,
             });
             // Classifier also competes as a bare callable (constructor / invoke).
-            try callables.append(gpa, .{
+            try callables.ensureUnusedCapacity(gpa, 1);
+            callables.appendAssumeCapacity(.{
                 .name = try gpa.dupe(u8, name),
                 .kind = .constructor,
                 .visibility = vis,
@@ -612,14 +630,16 @@ pub fn extractUnitInventory(
             const name = identifierText(id, source);
             const vis = visibilityOf(node, source);
             const ann = isAnnotated(node);
-            try types.append(gpa, .{
+            try types.ensureUnusedCapacity(gpa, 1);
+            types.appendAssumeCapacity(.{
                 .name = try gpa.dupe(u8, name),
                 .kind = .type_alias,
                 .visibility = vis,
                 .annotated = ann,
                 .eligible = false,
             });
-            try callables.append(gpa, .{
+            try callables.ensureUnusedCapacity(gpa, 1);
+            callables.appendAssumeCapacity(.{
                 .name = try gpa.dupe(u8, name),
                 .kind = .type_alias,
                 .visibility = vis,
@@ -642,7 +662,8 @@ pub fn extractUnitInventory(
             const is_suspend = hasModifierWord(node, source, "suspend");
 
             if (isExtension(node, id)) {
-                try callables.append(gpa, .{
+                try callables.ensureUnusedCapacity(gpa, 1);
+                callables.appendAssumeCapacity(.{
                     .name = try gpa.dupe(u8, name),
                     .kind = .extension,
                     .visibility = vis,
@@ -671,7 +692,8 @@ pub fn extractUnitInventory(
                 !hasModifierWord(node, source, "actual") and
                 !hasModifierWord(node, source, "external");
 
-            try callables.append(gpa, .{
+            try callables.ensureUnusedCapacity(gpa, 1);
+            callables.appendAssumeCapacity(.{
                 .name = try gpa.dupe(u8, name),
                 .signature = sig,
                 .kind = .function,
@@ -697,7 +719,8 @@ pub fn extractUnitInventory(
             const ann = isAnnotated(node);
             var pit = pnames.keyIterator();
             while (pit.next()) |p| {
-                try callables.append(gpa, .{
+                try callables.ensureUnusedCapacity(gpa, 1);
+                callables.appendAssumeCapacity(.{
                     .name = try gpa.dupe(u8, p.*),
                     .kind = .property,
                     .visibility = vis,
@@ -709,12 +732,14 @@ pub fn extractUnitInventory(
         }
 
         if (recoverableDeclName(node, source)) |bname| {
-            try types.append(gpa, .{
+            try types.ensureUnusedCapacity(gpa, 1);
+            types.appendAssumeCapacity(.{
                 .name = try gpa.dupe(u8, bname),
                 .kind = .unclassified,
                 .eligible = false,
             });
-            try callables.append(gpa, .{
+            try callables.ensureUnusedCapacity(gpa, 1);
+            callables.appendAssumeCapacity(.{
                 .name = try gpa.dupe(u8, bname),
                 .kind = .unclassified,
                 .eligible = false,
@@ -724,15 +749,19 @@ pub fn extractUnitInventory(
         }
     }
 
-    return .{
+    // Each slice is owned by `inventory` as soon as it leaves its list; the
+    // package joins last, because the errdefer above still owns it.
+    var inventory: kotlin_scope.UnitInventory = .{
         .parse_clean = true,
         .opens_scope = false,
         .opens_package = opens_package,
-        .package = pkg_res.name,
-        .types = try types.toOwnedSlice(gpa),
-        .callables = try callables.toOwnedSlice(gpa),
-        .classes = try classes.toOwnedSlice(gpa),
     };
+    errdefer inventory.deinit(gpa);
+    inventory.types = try types.toOwnedSlice(gpa);
+    inventory.callables = try callables.toOwnedSlice(gpa);
+    inventory.classes = try classes.toOwnedSlice(gpa);
+    inventory.package = pkg_res.name;
+    return inventory;
 }
 
 pub fn analyze(builder: *contract.BatchBuilder, input: contract.FrontendInput, tree: ts.Tree) !void {

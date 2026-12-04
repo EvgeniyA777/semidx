@@ -478,10 +478,8 @@ pub const Scope = struct {
 
         if (self.unit_scopes.get(unit)) |prev| {
             if (prev.scope == scope_id and prev.language == language) return;
-            self.removeFromScopeList(prev.scope, unit);
-            if (prev.scope != scope_id or prev.language != language) {
-                self.dropInventory(unit);
-            }
+            self.leaveScope(prev.scope, unit);
+            self.dropInventory(unit);
         }
 
         try self.unit_scopes.put(self.gpa, unit, .{ .scope = scope_id, .language = language });
@@ -490,7 +488,7 @@ pub const Scope = struct {
 
     pub fn untrackUnit(self: *Scope, unit: model.SourceUnitId) void {
         if (self.unit_scopes.fetchRemove(unit)) |kv| {
-            self.removeFromScopeList(kv.value.scope, unit);
+            self.leaveScope(kv.value.scope, unit);
         }
         self.dropInventory(unit);
     }
@@ -510,7 +508,7 @@ pub const Scope = struct {
         if (prev != null and new_scope != null and prev.?.scope == new_scope.? and prev.?.language == language) {
             return;
         }
-        if (prev) |p| self.removeFromScopeList(p.scope, unit);
+        if (prev) |p| self.leaveScope(p.scope, unit);
         self.dropInventory(unit);
 
         if (new_scope) |sid| {
@@ -521,14 +519,30 @@ pub const Scope = struct {
         }
     }
 
-    fn removeFromScopeList(self: *Scope, scope_id: ScopeId, unit: model.SourceUnitId) void {
-        if (scope_id >= self.scope_units.len) return;
-        const list = &self.scope_units[scope_id];
-        for (list.items, 0..) |item, i| {
-            if (item == unit) {
-                _ = list.swapRemove(i);
-                return;
-            }
+    /// Takes `unit` out of the membership and reader hints of `scope_id`. A
+    /// reader that left a root no longer reads that root's providers, so a hint
+    /// left behind would reanalyze it for another compilation's edits.
+    fn leaveScope(self: *Scope, scope_id: ScopeId, unit: model.SourceUnitId) void {
+        if (scope_id < self.scope_units.len) removeUnit(&self.scope_units[scope_id], unit);
+        if (scope_id < self.scope_readers.len) removeUnit(&self.scope_readers[scope_id], unit);
+        // Large enough for any `ScopeId` in decimal and the separator.
+        var prefix_buf: [16]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&prefix_buf, "{d}\x00", .{scope_id}) catch unreachable;
+        dropReaderHints(&self.name_readers, prefix, unit);
+        dropReaderHints(&self.member_readers, prefix, unit);
+    }
+
+    /// Removes `unit` from every hint list whose key starts with `prefix`. An
+    /// emptied list stays in the map until `deinit`, so no allocation can fail
+    /// here.
+    fn dropReaderHints(
+        map: *std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)),
+        prefix: []const u8,
+        unit: model.SourceUnitId,
+    ) void {
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            if (std.mem.startsWith(u8, entry.key_ptr.*, prefix)) removeUnit(entry.value_ptr, unit);
         }
     }
 
@@ -613,13 +627,27 @@ pub const Scope = struct {
         unit: model.SourceUnitId,
     ) Allocator.Error!void {
         const key = try std.fmt.allocPrint(self.gpa, "{d}\x00{s}\x00{s}", .{ scope_id, package, name });
-        const gop = try self.name_readers.getOrPut(self.gpa, key);
+        try noteReader(self.gpa, &self.name_readers, key, unit);
+    }
+
+    /// Records `unit` under `key`, which this call owns: the map keeps it for
+    /// a new entry, and it is freed for an existing one or on failure.
+    fn noteReader(
+        gpa: Allocator,
+        map: *std.StringHashMapUnmanaged(std.ArrayList(model.SourceUnitId)),
+        key: []u8,
+        unit: model.SourceUnitId,
+    ) Allocator.Error!void {
+        const gop = map.getOrPut(gpa, key) catch |err| {
+            gpa.free(key);
+            return err;
+        };
         if (gop.found_existing) {
-            self.gpa.free(key);
+            gpa.free(key);
         } else {
             gop.value_ptr.* = .empty;
         }
-        try appendUniqueUnit(self.gpa, gop.value_ptr, unit);
+        try appendUniqueUnit(gpa, gop.value_ptr, unit);
     }
 
     pub fn readersOfName(
@@ -644,13 +672,7 @@ pub const Scope = struct {
         unit: model.SourceUnitId,
     ) Allocator.Error!void {
         const key = try std.fmt.allocPrint(self.gpa, "{d}\x00{s}\x00{s}\x00{s}", .{ scope_id, package, owner, member });
-        const gop = try self.member_readers.getOrPut(self.gpa, key);
-        if (gop.found_existing) {
-            self.gpa.free(key);
-        } else {
-            gop.value_ptr.* = .empty;
-        }
-        try appendUniqueUnit(self.gpa, gop.value_ptr, unit);
+        try noteReader(self.gpa, &self.member_readers, key, unit);
     }
 
     pub fn readersOfMember(
@@ -675,6 +697,10 @@ fn appendUniqueUnit(
 ) Allocator.Error!void {
     if (std.mem.indexOfScalar(model.SourceUnitId, list.items, unit) != null) return;
     try list.append(gpa, unit);
+}
+
+fn removeUnit(list: *std.ArrayList(model.SourceUnitId), unit: model.SourceUnitId) void {
+    if (std.mem.indexOfScalar(model.SourceUnitId, list.items, unit)) |i| _ = list.swapRemove(i);
 }
 
 /// One exported Kotlin unit-inventory property used by `Upkeep` to compare
@@ -707,12 +733,14 @@ pub const Aspect = struct {
 };
 
 pub fn freeAspects(gpa: Allocator, list: *std.ArrayList(Aspect)) void {
-    for (list.items) |a| {
-        if (a.package.len > 0) gpa.free(a.package);
-        if (a.name.len > 0) gpa.free(a.name);
-        if (a.member.len > 0) gpa.free(a.member);
-    }
+    for (list.items) |a| freeAspectStrings(gpa, a);
     list.clearRetainingCapacity();
+}
+
+fn freeAspectStrings(gpa: Allocator, aspect: Aspect) void {
+    if (aspect.package.len > 0) gpa.free(aspect.package);
+    if (aspect.name.len > 0) gpa.free(aspect.name);
+    if (aspect.member.len > 0) gpa.free(aspect.member);
 }
 
 fn upsertAspect(gpa: Allocator, out: *std.ArrayList(Aspect), candidate: Aspect) Allocator.Error!void {
@@ -722,22 +750,16 @@ fn upsertAspect(gpa: Allocator, out: *std.ArrayList(Aspect), candidate: Aspect) 
             return;
         }
     }
-    const owned: Aspect = .{
-        .scope = candidate.scope,
-        .package = if (candidate.package.len > 0) try gpa.dupe(u8, candidate.package) else "",
-        .name = if (candidate.name.len > 0) try gpa.dupe(u8, candidate.name) else "",
-        .member = if (candidate.member.len > 0) try gpa.dupe(u8, candidate.member) else "",
-        .kind = candidate.kind,
-        .flag_a = candidate.flag_a,
-        .flag_b = candidate.flag_b,
-        .flag_c = candidate.flag_c,
-        .count = candidate.count,
-    };
-    errdefer {
-        if (owned.package.len > 0) gpa.free(owned.package);
-        if (owned.name.len > 0) gpa.free(owned.name);
-        if (owned.member.len > 0) gpa.free(owned.member);
-    }
+    // Each string joins `owned` as soon as it is copied, so a failure on the
+    // next copy or on the append frees exactly the copies already made.
+    var owned = candidate;
+    owned.package = "";
+    owned.name = "";
+    owned.member = "";
+    errdefer freeAspectStrings(gpa, owned);
+    if (candidate.package.len > 0) owned.package = try gpa.dupe(u8, candidate.package);
+    if (candidate.name.len > 0) owned.name = try gpa.dupe(u8, candidate.name);
+    if (candidate.member.len > 0) owned.member = try gpa.dupe(u8, candidate.member);
     try out.append(gpa, owned);
 }
 
@@ -932,4 +954,27 @@ test "Scope tracks membership, closure blockers, and reader hints per root" {
 
     try scope.noteMemberReader(0, "demo", "Token", "value", a_kt);
     try testing.expectEqual(@as(usize, 1), (try scope.readersOfMember(0, "demo", "Token", "value", testing.allocator)).len);
+}
+
+test "Scope reports a unit's graph freshness before its inventory" {
+    var scope = try Scope.initWithRoots(testing.allocator, &.{"mod_a"}, &.{"build"});
+    defer scope.deinit();
+    var graph = try Graph.init(testing.allocator, "repo");
+    defer graph.deinit();
+
+    const unit = try graph.addSourceUnit("mod_a/Broken.kt", .kotlin, "package a\nclass Broken {\n");
+    try scope.trackUnit(unit, .kotlin, "mod_a/Broken.kt");
+    // What a failed parse records: the inventory opens the root, and the
+    // graph never marks the unit analyzed.
+    try scope.noteUnavailable(unit);
+    try testing.expectEqual(ClosureBlocker.pending_or_stale_unit, scope.closureStatus(&graph, 0));
+
+    // A current unit is judged by its inventory: one that cannot establish
+    // closure, or none at all, leaves the root open.
+    try graph.markAnalyzed(unit);
+    try testing.expectEqual(ClosureBlocker.unclosed_unit, scope.closureStatus(&graph, 0));
+    scope.dropInventory(unit);
+    try testing.expectEqual(ClosureBlocker.unclosed_unit, scope.closureStatus(&graph, 0));
+    try scope.noteInventory(unit, .{ .parse_clean = true, .opens_scope = false });
+    try testing.expectEqual(ClosureBlocker.closed, scope.closureStatus(&graph, 0));
 }

@@ -5910,6 +5910,85 @@ test "Swift signatures keep overload identities across body edits and report cha
     try testing.expect(snapshot.findDefinition("Sample.swift", "Crate") == null);
 }
 
+/// Every Kotlin closed-root step that owns memory, on one allocator: inventory
+/// extraction, scope tracking, reader hints, the aspects `Upkeep` compares,
+/// and a move to another root that drops the reader's hints.
+fn kotlinScopeOomProbe(
+    gpa: Allocator,
+    graph: *const core.Graph,
+    units: [2]model.SourceUnitId,
+    trees: [2]ts.Tree,
+    sources: [2][]const u8,
+) !void {
+    var scope = try kotlin_scope.Scope.initWithRoots(gpa, &.{ "mod_a", "mod_b" }, &.{"build"});
+    defer scope.deinit();
+    const paths = [2][]const u8{ "mod_a/Library.kt", "mod_a/Reader.kt" };
+    for (units, trees, sources, paths) |unit, tree, source, path| {
+        try scope.trackUnit(unit, .kotlin, path);
+        try scope.noteInventory(unit, try kotlin.extractUnitInventory(gpa, tree.root(), source));
+    }
+    try scope.noteScopeReader(0, units[1]);
+    try scope.noteNameReader(0, "sample", "top", units[1]);
+    try scope.noteMemberReader(0, "sample", "Token", "value", units[1]);
+
+    var aspects: std.ArrayList(kotlin_scope.Aspect) = .empty;
+    defer {
+        kotlin_scope.freeAspects(gpa, &aspects);
+        aspects.deinit(gpa);
+    }
+    try kotlin_scope.aspectsOf(graph, &scope, units[0], gpa, &aspects);
+    // Every string an aspect owns is exercised: package, name, and member.
+    var member_aspects: usize = 0;
+    for (aspects.items) |aspect| {
+        if (aspect.kind == .class_member and std.mem.eql(u8, aspect.member, "value")) member_aspects += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), member_aspects);
+
+    try scope.moveUnit(units[1], .kotlin, "mod_b/Reader.kt");
+    try testing.expectEqual(@as(?kotlin_scope.ScopeId, 1), scope.scopeOfUnit(units[1]));
+    try testing.expectEqual(@as(usize, 0), (try scope.readersOfName(0, "sample", "top", gpa)).len);
+    try kotlin_scope.aspectsOf(graph, &scope, units[1], gpa, &aspects);
+}
+
+test "Kotlin closed-root bookkeeping that fails at any allocation leaks nothing" {
+    var graph = try core.Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+    const sources = [2][]const u8{
+        \\package sample
+        \\class Token {
+        \\    fun value(): String = "x"
+        \\}
+        \\fun top() {}
+        \\
+        ,
+        \\package sample
+        \\fun read() {}
+        \\
+        ,
+    };
+    const units = [2]model.SourceUnitId{
+        try graph.addSourceUnit("mod_a/Library.kt", .kotlin, sources[0]),
+        try graph.addSourceUnit("mod_a/Reader.kt", .kotlin, sources[1]),
+    };
+    var parser = try ts.Parser.init(.kotlin);
+    defer parser.deinit();
+    var trees: [2]ts.Tree = undefined;
+    trees[0] = try parser.parse(sources[0], null);
+    defer trees[0].deinit();
+    trees[1] = try parser.parse(sources[1], null);
+    defer trees[1].deinit();
+    for (units) |unit| {
+        try graph.markAnalyzed(unit);
+        try testing.expectEqual(core.graph.UnitAnalysis.current, graph.unit(unit).?.analysis());
+    }
+
+    try testing.checkAllAllocationFailures(
+        testing.allocator,
+        kotlinScopeOomProbe,
+        .{ &graph, units, trees, sources },
+    );
+}
+
 test {
     _ = kotlin_scope;
     _ = kotlin;

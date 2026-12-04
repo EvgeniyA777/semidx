@@ -2464,13 +2464,114 @@ const SmallTree = struct {
     }
 };
 
+/// Two disjoint Kotlin closed roots and units outside them, changed by every
+/// kind of mutation a refresh performs inside the roots: a provider edit, a
+/// reader moved to the other root, a removal, a broken addition, and a Java
+/// input.
+///
+/// The Java package `demo` exists before the change, in `outside/`. A refresh
+/// that introduces a new Java package crashes the rebuild after an allocation
+/// failure with or without closed roots, which is a defect of its own and not
+/// of this tree's subject (see the Plan 026 progress log).
+const KotlinRootsTree = struct {
+    const kotlin_closed_roots: []const []const u8 = &.{ "comp_a/src", "comp_b/src" };
+    /// Units the change moves, as `{ from, to }`: their entities keep their
+    /// ids and change only their path.
+    const moved = [_][2][]const u8{.{ "comp_a/src/Reader.kt", "comp_b/src/Reader.kt" }};
+
+    const before = [_][2][]const u8{
+        .{ "comp_a/src/Provider.kt", "package demo\nclass Token {\n    fun value(): String = \"a\"\n}\nfun work() {}\n" },
+        .{ "comp_a/src/Reader.kt", "package demo\nfun read(t: Token): String = t.value()\n" },
+        .{ "comp_a/src/Gone.kt", "package demo\nfun gone() {}\n" },
+        .{ "comp_b/src/Other.kt", "package demo\nclass Token\nfun work() {}\n" },
+        .{ "outside/Plain.kt", "fun plain() {}\n" },
+        .{ "outside/Legacy.java", "package demo;\nclass Legacy {}\n" },
+    };
+    const after = [_][2][]const u8{
+        .{ "comp_a/src/Provider.kt", "package demo\nclass Token {\n    fun value(): String = \"a\"\n    fun extra() {}\n}\nfun work(x: Int) {}\n" },
+        .{ "comp_b/src/Reader.kt", before[1][1] },
+        .{ "comp_b/src/Other.kt", before[3][1] },
+        .{ "comp_b/src/Broken.kt", "package demo\nclass Broken {\n" },
+        .{ "comp_a/src/Interop.java", "package demo;\nclass Interop {}\n" },
+        .{ "outside/Plain.kt", before[4][1] },
+        .{ "outside/Legacy.java", before[5][1] },
+    };
+
+    fn write(_: KotlinRootsTree, dir: std.Io.Dir, version: TreeVersion) !void {
+        for ([_][]const [2][]const u8{ &before, &after }) |files| {
+            for (files) |file| {
+                dir.deleteFile(test_io, file[0]) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
+            }
+        }
+        // Configured roots must exist when a server starts.
+        for (kotlin_closed_roots) |rel| try dir.createDirPath(test_io, rel);
+        try dir.createDirPath(test_io, "outside");
+        const files: []const [2][]const u8 = switch (version) {
+            .before => &before,
+            .after => &after,
+        };
+        for (files) |file| try dir.writeFile(test_io, .{ .sub_path = file[0], .data = file[1] });
+    }
+};
+
+/// Where a unit at `path` before `tree` changes is afterwards.
+fn pathAfter(tree: anytype, path: []const u8) []const u8 {
+    const T = @TypeOf(tree);
+    if (@hasDecl(T, "moved")) {
+        for (T.moved) |move| {
+            if (std.mem.eql(u8, move[0], path)) return move[1];
+        }
+    }
+    return path;
+}
+
+/// The options a server indexes `tree` with: its root, and the Kotlin closed
+/// roots the tree declares, if any.
+fn treeOptions(tree: anytype, root: []const u8) Options {
+    const T = @TypeOf(tree);
+    return .{
+        .root = root,
+        .kotlin_closed_roots = if (@hasDecl(T, "kotlin_closed_roots")) T.kotlin_closed_roots else &.{},
+    };
+}
+
+/// `projectSnapshot`, plus the Kotlin closed-root state of the index the
+/// snapshot was published from: each root's closure verdict and the root each
+/// tracked unit belongs to. Equal to `projectSnapshot` without closed roots.
+fn projectServer(gpa: Allocator, server: *Server) ![]const u8 {
+    const graph_part = try projectSnapshot(gpa, &server.snapshot);
+    const roots = server.index.kotlinClosedRoots();
+    if (roots.len == 0) return graph_part;
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (roots, 0..) |rel, sid| {
+        try lines.append(gpa, try std.fmt.allocPrint(gpa, "kotlin_root {s} {t}", .{
+            rel,
+            server.index.kotlinClosureStatus(@intCast(sid)),
+        }));
+    }
+    for (server.snapshot.units) |view| {
+        const sid = server.index.analyzer.kotlin_scope.scopeOfUnit(view.id) orelse continue;
+        try lines.append(gpa, try std.fmt.allocPrint(gpa, "kotlin_member {s} {s}", .{ view.path, roots[sid] }));
+    }
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    try lines.insert(gpa, 0, graph_part);
+    return std.mem.join(gpa, "\n", lines.items);
+}
+
 /// The projection of a server started fresh on `version` of `tree`.
 fn oracleProjection(arena: Allocator, dir: std.Io.Dir, root: []const u8, tree: anytype, version: TreeVersion) ![]const u8 {
     try tree.write(dir, version);
     var log: Writer.Allocating = .init(arena);
-    var server = try Server.init(std.heap.c_allocator, test_io, .{ .root = root }, &log.writer, null);
+    var server = try Server.init(std.heap.c_allocator, test_io, treeOptions(tree, root), &log.writer, null);
     defer server.deinit();
-    return projectSnapshot(arena, &server.snapshot);
+    return projectServer(arena, &server);
 }
 
 const refresh_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{" ++ modern_meta ++
@@ -2552,7 +2653,7 @@ fn refreshAllocations(arena: Allocator, dir: std.Io.Dir, root: []const u8, tree:
     var failures: InjectedFailures = .{ .child = std.heap.c_allocator };
     try tree.write(dir, .before);
     var log: Writer.Allocating = .init(arena);
-    var server = try Server.init(failures.allocator(), test_io, .{ .root = root }, &log.writer, null);
+    var server = try Server.init(failures.allocator(), test_io, treeOptions(tree, root), &log.writer, null);
     defer server.deinit();
     try tree.write(dir, .after);
     const start = failures.count;
@@ -2560,7 +2661,7 @@ fn refreshAllocations(arena: Allocator, dir: std.Io.Dir, root: []const u8, tree:
     const total = failures.count - start;
     try testing.expect(reply.completed);
     try testing.expect(reply.ids_preserved.?);
-    try testing.expectEqualStrings(expected_after, try projectSnapshot(arena, &server.snapshot));
+    try testing.expectEqualStrings(expected_after, try projectServer(arena, &server));
     return total;
 }
 
@@ -2579,7 +2680,7 @@ fn expectRecoveryAt(
     var failures: InjectedFailures = .{ .child = std.heap.c_allocator };
     try tree.write(dir, .before);
     var log: Writer.Allocating = .init(arena);
-    var server = try Server.init(failures.allocator(), test_io, .{ .root = root }, &log.writer, null);
+    var server = try Server.init(failures.allocator(), test_io, treeOptions(tree, root), &log.writer, null);
     defer server.deinit();
     const before = server.snapshot;
     const before_projection = try projectSnapshot(arena, &before);
@@ -2605,18 +2706,18 @@ fn expectRecoveryAt(
     if (!failures.fired) {
         try testing.expect(first.completed);
         try testing.expect(first.ids_preserved.?);
-        try testing.expectEqualStrings(expected_after, try projectSnapshot(arena, &server.snapshot));
+        try testing.expectEqualStrings(expected_after, try projectServer(arena, &server));
         return false;
     }
     counts.points += 1;
 
     // 1. The published snapshot is the one every earlier call observed,
-    // unless the refresh finished and only its response was lost.
-    const published = try projectSnapshot(arena, &server.snapshot);
+    // unless the refresh finished and only its response was lost. Only a
+    // finished refresh says anything about the index's own state.
     if (server.snapshot.revision == before_revision) {
-        try testing.expectEqualStrings(before_projection, published);
+        try testing.expectEqualStrings(before_projection, try projectSnapshot(arena, &server.snapshot));
     } else {
-        try testing.expectEqualStrings(expected_after, published);
+        try testing.expectEqualStrings(expected_after, try projectServer(arena, &server));
     }
     if (server.retired != null or server.poisoned) counts.rebuilt += 1;
 
@@ -2629,7 +2730,7 @@ fn expectRecoveryAt(
         try refreshOnce(&server, arena);
     try testing.expect(second.completed);
     try testing.expect(!server.poisoned and server.retired == null);
-    try testing.expectEqualStrings(expected_after, try projectSnapshot(arena, &server.snapshot));
+    try testing.expectEqualStrings(expected_after, try projectServer(arena, &server));
 
     // 3. An id from the earlier snapshot never names a different entity:
     // after a rebuild it names nothing, and otherwise it names the same
@@ -2640,7 +2741,7 @@ fn expectRecoveryAt(
         try testing.expectEqual(old.kind, now.kind);
         try testing.expectEqualStrings(old.role, now.identity.role);
         try testing.expectEqualStrings(old.name, now.identity.name orelse "");
-        try testing.expectEqualStrings(old.path, entityPath(&server.snapshot, now));
+        try testing.expectEqualStrings(pathAfter(tree, old.path), entityPath(&server.snapshot, now));
     }
     return true;
 }
@@ -2651,6 +2752,14 @@ test "a refresh that fails at any allocation publishes nothing half-applied and 
 
 test "when rebuilding after a failed refresh also fails, the next refresh rebuilds and converges" {
     _ = try expectRecovery(SmallTree{}, .every, true);
+}
+
+test "with Kotlin closed roots, a refresh that fails at any allocation publishes nothing half-applied and the next refresh converges" {
+    _ = try expectRecovery(KotlinRootsTree{}, .every, false);
+}
+
+test "with Kotlin closed roots, when rebuilding after a failed refresh also fails, the next refresh rebuilds and converges" {
+    _ = try expectRecovery(KotlinRootsTree{}, .every, true);
 }
 
 /// A copy of the source units a scan of this repository finds, byte for byte,

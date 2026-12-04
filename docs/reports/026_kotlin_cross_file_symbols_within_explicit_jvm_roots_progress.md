@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "active"
 status: "in_progress"
 agent_action: "reference_for_context"
-updated: "2026-12-03"
+updated: "2026-12-04"
 ---
 
 # 026: Kotlin Cross-File Symbols Within Explicit JVM Roots Progress
@@ -384,3 +384,112 @@ declaration inventory, reader hints, and MCP startup and recovery plumbing.
 - **Review disposition:** `blocked` for Stage 1. Implementation 5/8 (6.6/10):
   semantic correctness 2, supported coverage 2, incremental equivalence 1,
   failure handling 0. No fix score applies to this implementation review.
+
+### Stage 1 fix cycle 1, 2026-12-04
+
+Fixes for the three P2 findings of the Stage 1 working-copy review, made on
+`d45e3d6` (the checkpoint commit of the reviewed working copy). Stage 2 has not
+started. This is fix cycle 1; it awaits an independent review.
+
+- **P2 closure reason, fixed.** A Kotlin unit that does not parse is never
+  marked analyzed, so the graph holds it `pending` (or `stale`, if it was
+  current before the edit). `Scope.closureStatus` checks the graph's freshness
+  before the unit's inventory, and that order is kept on purpose: the
+  inventory is only consulted for a current unit. The test now expects
+  `pending_or_stale_unit` for the broken file, asserts the unit is `pending`
+  and that its inventory still records `!parse_clean` and `opens_scope`, and
+  adds the `stale` case by breaking the repaired file again. A new unit test,
+  `Scope reports a unit's graph freshness before its inventory`, pins both
+  reasons: `pending_or_stale_unit` for a never-analyzed unit whose inventory
+  opens the root, and `unclosed_unit` once the same unit is current with an
+  opening inventory or with none. Files: `src/frontends/kotlin_scope.zig`,
+  `tests/vertical_slice_test.zig`.
+- **P2 moved reader, fixed.** Root cause confirmed: a move cleared membership
+  and inventory and kept the reader's hints under its former root, which
+  `Upkeep.collectKotlinOwed` reads without checking membership. A unit that
+  leaves a root, by move, retrack, or removal, now leaves that root's scope,
+  name and member reader lists (`Scope.leaveScope`). An emptied list stays in
+  its map until `deinit`, so the removal cannot fail. Before the fix the new
+  vertical-slice test, `a Kotlin reader moved to another closed root is no
+  longer reanalyzed for its former root's providers`, failed with
+  `expected 1, found 2` frontend invocations for a provider edit in the former
+  root after the reader moved through an ordinary rescan. After the fix it
+  passes. Its positive control (two invocations while the reader is still in
+  `a`) passes on both revisions. The test also checks that a removed reader
+  leaves no hint. Stage 1 registers no hints from the frontend, so the test
+  notes them directly through `Scope`. File: `src/frontends/kotlin_scope.zig`.
+- **P2 partial aspect allocation, fixed.** `upsertAspect` now gives each copied
+  string to the aspect before the next copy or the append, and one errdefer
+  frees exactly the copies made. The new failure-injection test
+  `Kotlin closed-root bookkeeping that fails at any allocation leaks nothing`
+  (`src/frontends/root.zig`) runs `checkAllAllocationFailures` over inventory
+  extraction, scope tracking, reader hints, `aspectsOf`, and a move between
+  roots. With the old `upsertAspect` body restored it failed at
+  `fail_index: 63/78` with 63 allocations and 62 frees, on the `name` copy after
+  the `package` copy, which matches the review's reproduction. It passes with
+  the fix.
+- **Same defect class found by the new failure-injection test, fixed.** The
+  first run of that test failed earlier, at `fail_index: 19/78`, in
+  `kotlin.extractUnitInventory`: a signature string was lost when
+  `getOrPut` failed. Reading the function found the same pattern at every
+  append of a freshly copied name in `extractUnitInventory` and
+  `extractClassInventory`, a lost class name when `toOwnedSlice` failed, and
+  lost slices when a later `toOwnedSlice` failed. Each append now reserves
+  capacity before copying, and the final slices move into the returned
+  inventory one by one under its errdefer. `Scope.noteNameReader` and
+  `noteMemberReader` freed no key when `getOrPut` failed. They now share
+  `noteReader`, which owns the key. All of these are covered by the
+  failure-injection test above. `Upkeep.noteChangedKotlinName` and
+  `noteChangedKotlinMember` (`src/root.zig`) had the same key leak and were
+  fixed the same way. That fix comes from reading the code. No leak-detecting
+  test covers it, because the MCP recovery harness allocates through
+  `std.heap.c_allocator`. Files: `src/frontends/kotlin.zig`,
+  `src/frontends/kotlin_scope.zig`, `src/root.zig`.
+- **Scoped recovery under failure injection.** `src/mcp/root.zig` adds
+  `KotlinRootsTree`, which has two closed roots and units outside them. The
+  refresh edits a provider's surface, moves a reader between roots, removes a
+  unit, adds a broken unit, and adds Java input to a root. It runs through the
+  same `expectRecovery` harness as the default `SmallTree`, failing every
+  allocation in turn, one-shot and sticky. The recovery projection now also
+  covers each root's closure verdict and the root of every tracked unit
+  (`projectServer`). For a tree without closed roots it is unchanged. Server
+  options come from the tree (`treeOptions`). The id-stability check allows the
+  moves a tree declares (`pathAfter`), because a moved unit keeps its entity
+  ids at a new path. Both scoped tests pass.
+- **New finding, P2, pre-existing, open, outside Plan 026: a new Java package
+  crashes the rebuild after a failed refresh.** In
+  `java_packages.Packages.note` and `noteImports`, a failure of the key copy
+  after a successful `getOrPut` leaves the entry's list undefined. The
+  retired index then segfaults in `Packages.deinit` at `0xaaaaaaaaaaaaaaaa`
+  (`src/mcp/sync.zig` `retired.deinit()`). It was reproduced with
+  `KotlinRootsTree` whose refresh adds `comp_a/src/Interop.java` as the first
+  unit of Java package `demo`, and again with the tree's closed roots removed,
+  so it does not depend on ADR 023. The default `SmallTree` never introduces a
+  new Java package, so its recovery tests missed it. `KotlinRootsTree` now
+  keeps `outside/Legacy.java` in package `demo` on both sides, so the scoped
+  tests exercise Kotlin state. The Java defect is left for the operator to
+  schedule. It is a follow-up candidate, and this fix cycle does not touch it.
+- **Verification.**
+  - `./scripts/check-zig-version.sh`: Zig 0.16.0 matches.
+  - `zig fmt --check build.zig src tests`: passed.
+  - `zig build test --summary all` before any fix: 459/463 passed, 2 skipped,
+    with 2 failures (the moved-reader test and the failure-injection test).
+  - `zig build test-mcp --summary all` after the fixes: 11/11 steps, 88/89
+    tests passed, 1 skipped.
+  - `zig build test test-mcp preview-gate --summary all`: exit 0, 37/37 steps,
+    470/472 tests passed (2 skipped). Dogfood recovery over 117 units had 32
+    one-shot failure points with 27 rebuilds and 32 sticky failure points with
+    28 rebuilds. `preview-gate` recorded 48 hard passes and no failures.
+- **Fix rubric (self-assessed, pending independent review).** Root cause 2:
+  the original reproductions identify each cause. Before and after 2: the
+  moved-reader and aspect-leak reproductions fail before their fixes and pass
+  after them. The closure reason fix changes no behavior, so its evidence is
+  the updated assertions. Neighboring counterexample 2: a stale unit gives the
+  same reason, a current unit with an opening inventory gives `unclosed_unit`,
+  and a removed reader drops its hints. Positive control 2: the reader is
+  reanalyzed while it stays in its root, and every closure and recovery case
+  converges to a fresh index.
+- **Residual risk.** No frontend registers reader hints until Stage 2, so the
+  hint removal is proven only through hints noted directly. The `Upkeep` key
+  fix has no leak-detecting test. Stage 1 stays `blocked` until a review of
+  this fix cycle.

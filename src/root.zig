@@ -835,7 +835,10 @@ const Upkeep = struct {
         name: []const u8,
     ) !void {
         const key = try std.fmt.allocPrint(self.gpa, "{d}\x00{s}\x00{s}", .{ scope_id, package, name });
-        const gop = try self.changed_kotlin_names.getOrPut(self.gpa, key);
+        const gop = self.changed_kotlin_names.getOrPut(self.gpa, key) catch |err| {
+            self.gpa.free(key);
+            return err;
+        };
         if (gop.found_existing) {
             self.gpa.free(key);
         }
@@ -850,7 +853,10 @@ const Upkeep = struct {
         member: []const u8,
     ) !void {
         const key = try std.fmt.allocPrint(self.gpa, "{d}\x00{s}\x00{s}\x00{s}", .{ scope_id, package, owner, member });
-        const gop = try self.changed_kotlin_members.getOrPut(self.gpa, key);
+        const gop = self.changed_kotlin_members.getOrPut(self.gpa, key) catch |err| {
+            self.gpa.free(key);
+            return err;
+        };
         if (gop.found_existing) {
             self.gpa.free(key);
         }

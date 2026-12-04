@@ -8786,11 +8786,27 @@ test "Kotlin closed-root closure responds to empty, broken, Java, scan-blocked, 
     try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
 
     // Broken Kotlin syntax inside mod_a opens mod_a only; repairing closes it.
+    // A unit whose analysis failed is not current in the graph, and closure
+    // reports the graph's freshness before the unit's inventory. The inventory
+    // still records the failed parse as opening the root on its own.
     try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken {\n");
     _ = try tree.rescan();
-    try testing.expectEqual(Scope.ClosureBlocker.unclosed_unit, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.pending_or_stale_unit, tree.index.kotlinClosureStatus(0));
     try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+    const broken_u = tree.index.graph.unitByPath("mod_a/src/Broken.kt").?;
+    try testing.expectEqual(semidx.core.graph.UnitAnalysis.pending, tree.index.graph.unit(broken_u).?.analysis());
+    const broken_inv = tree.index.analyzer.kotlin_scope.inventoryOf(broken_u).?;
+    try testing.expect(!broken_inv.parse_clean and broken_inv.opens_scope);
 
+    try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+
+    // Breaking a unit that was current leaves it stale, with the same reason.
+    try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken {\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(semidx.core.graph.UnitAnalysis.stale, tree.index.graph.unit(broken_u).?.analysis());
+    try testing.expectEqual(Scope.ClosureBlocker.pending_or_stale_unit, tree.index.kotlinClosureStatus(0));
     try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken\n");
     _ = try tree.rescan();
     try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
@@ -8812,4 +8828,52 @@ test "Kotlin closed-root closure responds to empty, broken, Java, scan-blocked, 
     try testing.expectEqual(Scope.ClosureBlocker.root_unavailable, tree.index.kotlinClosureStatus(1));
     try tree.index.setKotlinRootAvailable(1, true);
     try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+}
+
+test "a Kotlin reader moved to another closed root is no longer reanalyzed for its former root's providers" {
+    // Stage 1 registers no reader hints from the frontend yet, so the hints a
+    // later stage would record are noted directly. Everything else is the
+    // ordinary rescan path.
+    var tree = try Tree.initWithOptions(testing.allocator, .{
+        .kotlin_closed_roots = &.{ "a", "b" },
+    });
+    defer tree.deinit();
+
+    try tree.write("a/Provider.kt", "package demo\nfun work() {}\n");
+    try tree.write("a/Reader.kt", "package demo\nfun read() {}\n");
+    try tree.write("b/Other.kt", "package demo\nfun other() {}\n");
+    _ = try tree.rescan();
+
+    const kotlin_scope = &tree.index.analyzer.kotlin_scope;
+    const reader = tree.index.graph.unitByPath("a/Reader.kt").?;
+    try kotlin_scope.noteScopeReader(0, reader);
+    try kotlin_scope.noteNameReader(0, "demo", "work", reader);
+    try kotlin_scope.noteMemberReader(0, "demo", "Token", "value", reader);
+
+    // Positive control: while the reader sits in `a`, a change to the
+    // provider's surface reanalyzes the provider and the reader.
+    var before = tree.invocations();
+    try tree.write("a/Provider.kt", "package demo\nfun work(x: Int) {}\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(usize, 2), tree.invocations() - before);
+
+    try tree.move("a/Reader.kt", "b/Reader.kt");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(?u32, 1), kotlin_scope.scopeOfUnit(reader));
+
+    // The same provider change now reanalyzes the provider alone.
+    before = tree.invocations();
+    try tree.write("a/Provider.kt", "package demo\nfun work() {}\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), tree.invocations() - before);
+    try testing.expectEqual(@as(usize, 0), kotlin_scope.readersOfScope(0).len);
+    try testing.expectEqual(@as(usize, 0), (try kotlin_scope.readersOfName(0, "demo", "work", testing.allocator)).len);
+    try testing.expectEqual(@as(usize, 0), (try kotlin_scope.readersOfMember(0, "demo", "Token", "value", testing.allocator)).len);
+
+    // A reader removed from the tree leaves no hint behind either.
+    const other = tree.index.graph.unitByPath("b/Other.kt").?;
+    try kotlin_scope.noteNameReader(1, "demo", "work", other);
+    try tree.remove("b/Other.kt");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(usize, 0), (try kotlin_scope.readersOfName(1, "demo", "work", testing.allocator)).len);
 }
