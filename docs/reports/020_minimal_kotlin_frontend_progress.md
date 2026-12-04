@@ -652,3 +652,35 @@ v1.1.0 splits `"$propUncond${m()}"` into `string_content("$")`,
 - **Drift control:** ADR 017, `docs/spec/capability_matrix.md`, and `MEMORY.md`
   already describe the intended occurrence rule and stay aligned with no edits
   required. Plan 026 remains unstarted.
+
+### Independent review of `0e15729`, 2026-12-03
+
+- **Local annotation P2, fix cycle 2:** independently verified and closed.
+  Compared live MCP binaries built from `174b0d2` and `0e15729` on a fixture
+  compiled with kotlinc-jvm 2.4.21. Local `val`, `when` subject, and `catch`
+  changed from four member facts and zero `arrayOf` mentions to the same four
+  facts plus three unresolved `arrayOf` calls. Type-use, expression, multiline,
+  stacked, and commented annotations preserved the expected unresolved call
+  and the ordinary member fact. A local type alias also passed with the
+  compiler's `-Xlocal-type-aliases` option.
+- Wrapping a receiver-refining `if` in a source-retained expression annotation
+  kept the call whose bytecode targets the subclass unresolved. Adding and
+  removing the three original annotations kept the method IDs, matched a fresh
+  MCP process at every state, and changed the unresolved count `0 → 3 → 0`
+  while retaining four member facts.
+- **Existing parser finding, additional reproduction:** valid
+  `@Marker(arrayOf("function")) fun helper() = 1` inside a method is parsed as
+  an assignment with an annotated infix expression by the pinned grammar.
+  Both revisions emit a phantom unresolved `helper()` and leave the following
+  `this.m()` unresolved, even though kotlinc selects the enclosing member.
+  This is a local form of the detached-annotation problem recorded in the
+  post-closure review. The annotation traversal patch leaves it unchanged.
+- `zig fmt --check build.zig src tests` and
+  `zig build test test-mcp preview-gate --summary all` passed. All 37 steps
+  succeeded, with 457 tests passed and two skipped. Both recovery modes
+  passed their 32 failure points.
+- **Acceptance:** `accepted` for the local annotation P2 correction.
+  **Implementation: 8/8 (10/10).** Semantic correctness 2, supported coverage
+  2, incremental equivalence 2, failure handling 2. **P2 fix: 8/8 (10/10).**
+  Root cause 2, before and after 2, neighboring counterexamples 2, positive
+  controls 2. These scores apply to `0e15729` in the reviewed scope.
