@@ -104,7 +104,11 @@ paths to the scope-local declarations under the source ownership premise above.
    declares, whatever their visibility. An inherited one takes precedence
    over an explicit import. A superclass the configured scope cannot settle,
    such as one from the standard library or the JDK, may supply one of any
-   name, so it leaves the lookup in that type unresolved. Interface
+   name, so it leaves the lookup in that type unresolved. A superclass name
+   is settled only by a declaration rule 1 could admit as a target: an
+   annotation such as `@Deprecated(level = HIDDEN)` or a hiding visibility can
+   make the compiler pass it over, so any other declaration also leaves the
+   lookup unresolved. Interface
    supertypes and a superclass's companion object contribute none.
    The `REFERENCES` source is the callable and its evidence is the type use.
 2. **Top-level calls.** In an ordinary covered top-level function, admit bare
@@ -231,6 +235,7 @@ checked the lookup order rule 1 relies on. The results are below.
 | `N` nested in an implemented interface | method of the class | the same-package `N` |
 | bare superclass `Base` in a class with only secondary constructors | method of the subclass | `Base`'s nested `N` |
 | same-package `N` and `import other.*` supplying `N` | top-level function | the same-package `N` |
+| `import other.Base` of a `HIDDEN`-deprecated open class, a same-package `open class Base { class Token }` and a top-level `Token` | method of `Derived : Base()` | `demo.Base$Token`: the import is passed over; also through a hidden interface imported `as Base` |
 
 Rule 1 above records the resulting precedence. The Plan 026 fixture keeps a
 compiled twin for the nullable, type-parameter, inherited, import-precedence

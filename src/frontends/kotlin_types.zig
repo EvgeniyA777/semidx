@@ -218,6 +218,14 @@ pub const Resolver = struct {
                     .none => return "a superclass of the enclosing Kotlin type is outside the closed root and may declare a nested classifier of this name",
                     .competing, .package_open => return "a superclass of the enclosing Kotlin type cannot be settled in the closed root",
                 };
+                // The name binds to this declaration only if nothing can make
+                // the compiler pass it over: an annotation such as
+                // `@Deprecated(level = HIDDEN)`, or a visibility that hides it,
+                // sends the lookup on to another level. Until the binding is
+                // proven, neither its classifiers nor its kind are evidence.
+                if (!match.type.eligible) {
+                    return "a superclass name of the enclosing Kotlin type binds to a declaration that is annotated, not public or internal, or outside the covered shapes, so the binding is not proven";
+                }
                 switch (match.type.kind) {
                     // An interface contributes no nested classifier.
                     .interface => continue,

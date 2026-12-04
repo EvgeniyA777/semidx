@@ -9335,3 +9335,83 @@ test "a Kotlin import alias resolves to the selected class in the reader's file 
         try testing.expectEqual(@as(usize, 2), facts);
     }
 }
+
+test "a Kotlin superclass name bound to a hidden declaration leaves inherited lookups unresolved, as a fresh index does" {
+    // `kotlinc-jvm 2.4.21` passes over a `HIDDEN` deprecated import and binds
+    // `Base` to `demo.Base`, whose nested `Token` it selects:
+    // `(Ldemo/Base$Token;)Ldemo/Base$Token;`. Without the annotation it binds
+    // `other.Base` and selects the top-level `demo.Token` (Plan 026 Stage 2
+    // review, second P1).
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const hidden_interface =
+        \\@Deprecated("hidden", level = DeprecationLevel.HIDDEN)
+        \\interface HiddenBase
+        \\
+    ;
+    const hidden_class = "@Deprecated(\"hidden\", level = DeprecationLevel.HIDDEN)\nopen class Base\n\n";
+    try tree.write("a/src/demo/Base.kt",
+        \\package demo
+        \\
+        \\class Token
+        \\
+        \\open class Base {
+        \\    class Token
+        \\}
+        \\
+    );
+    try tree.write("a/src/demo/Derived.kt",
+        \\package demo
+        \\
+        \\import other.Base
+        \\
+        \\class Derived : Base() {
+        \\    fun chosen(x: Token?): Token? = x
+        \\}
+        \\
+    );
+    try tree.write("a/src/demo/ViaAlias.kt",
+        \\package demo
+        \\
+        \\import other.HiddenBase as Base
+        \\
+        \\class ViaAlias : Base() {
+        \\    fun chosen(x: Token?): Token? = x
+        \\}
+        \\
+    );
+
+    const States = struct { other: []const u8, derived_fact: bool };
+    const states = [_]States{
+        .{ .other = "package other\n\n" ++ hidden_class ++ hidden_interface, .derived_fact = false },
+        // Positive control: the imported class binds, declares no `Token`,
+        // and the package's top-level `Token` is selected.
+        .{ .other = "package other\n\nopen class Base\n\n" ++ hidden_interface, .derived_fact = true },
+        .{ .other = "package other\n\n" ++ hidden_class ++ hidden_interface, .derived_fact = false },
+    };
+    for (states, 0..) |state, number| {
+        errdefer std.debug.print("hidden superclass state: {d}\n", .{number});
+        try tree.write("a/src/other/Base.kt", state.other);
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        var derived: usize = 0;
+        var via_alias: usize = 0;
+        for (lines.items) |line| {
+            if (std.mem.indexOf(u8, line, "Derived.chosen -> ") != null) {
+                derived += 1;
+                if (state.derived_fact) {
+                    try testing.expect(std.mem.indexOf(u8, line, "-> a/src/demo/Base.kt:class:Token [fact:") != null);
+                } else {
+                    try testing.expect(std.mem.indexOf(u8, line, "-> ?Token [unresolved: a superclass name of the enclosing Kotlin type binds to a declaration") != null);
+                }
+            }
+            if (std.mem.indexOf(u8, line, "ViaAlias.chosen -> ") != null) {
+                via_alias += 1;
+                try testing.expect(std.mem.indexOf(u8, line, "-> ?Token [unresolved: a superclass name of the enclosing Kotlin type binds to a declaration") != null);
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), derived);
+        try testing.expectEqual(@as(usize, 2), via_alias);
+    }
+}

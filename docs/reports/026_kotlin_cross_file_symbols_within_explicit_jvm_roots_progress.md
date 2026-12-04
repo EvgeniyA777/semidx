@@ -972,3 +972,44 @@ Fixes on top of `090f4e5` for the review of `b0090f0`. Fix cycle count: 1.
   2, neighboring counterexamples 2, positive controls 2. Stage 2 implementation
   remains 6/8 (7.8/10): semantic correctness 0, supported coverage 2,
   incremental equivalence 2, failure handling 2. Stage 3 remains pending.
+
+### Stage 2 fix cycle 2, 2026-12-04
+
+Fixes for the review of fix cycle 1 (`c30789a`). Completed fix cycles: 2.
+
+- **P1 (hidden superclass binding): fixed.**
+  `kotlin_types.Resolver.inheritedShadow` now accepts a superclass name's
+  match only when the matched declaration is `eligible`: a unique, public or
+  internal, unannotated class or interface without `expect`, `actual` or
+  `external`. Any other match returns `unresolved` before the walk reads
+  the match's nested classifiers or skips it as an interface. An annotation
+  such as `@Deprecated(level = HIDDEN)`, or a visibility that hides the
+  declaration, can make the compiler pass it over, so the inventory cannot
+  prove that binding. The same rule applies when the name has no import and
+  matches in the same package.
+  - **Oracle (`kotlinc-jvm 2.4.21`, no warnings).** With a hidden imported
+    `other.Base`, and with a hidden interface imported `as Base`, both
+    `chosen` descriptors are `(Ldemo/Base$Token;)Ldemo/Base$Token;`. When
+    the annotation is removed from `other.Base` only, `Derived.chosen`
+    becomes `(Ldemo/Token;)Ldemo/Token;`.
+  - **ADR 023 rule 1** now says so explicitly. The amendment's probe table
+    gains this case. The change only narrows the rule.
+  - **Test.** `vertical_slice_test.zig` "a Kotlin superclass name bound to a
+    hidden declaration leaves inherited lookups unresolved, as a fresh index
+    does" edits the annotation from hidden to removed and back to hidden.
+    `Derived` is unresolved, then a `fact` on the top-level `demo.Token`,
+    then unresolved again. `ViaAlias` stays unresolved throughout. Each
+    state matches a fresh index. Mutation: dropping the eligibility check
+    fails this test.
+  - **Origin.** A defect of the initial Stage 2 implementation (`b0090f0`),
+    as the review recorded.
+  - **Real project.** Re-running `gameboy-lib` keeps 15 of 15 positive
+    facts, because `Palette`, the superclass that G07 and G08 walk through,
+    is eligible.
+- **Verification.**
+  - `./scripts/check-zig-version.sh`: 0.16.0.
+  - `zig fmt --check build.zig src tests`: clean.
+  - `zig build test test-mcp preview-gate --summary all`: 37/37 steps,
+    477/479 tests passed (2 skipped).
+  - `./scripts/check-register-status.sh`: no drift.
+- **Status.** Awaiting independent review. Stage 3 is not started.
