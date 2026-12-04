@@ -22,7 +22,7 @@ frontend and coverage tests. Closure remains pending after the review below.
 
 ## Review iteration history
 
-Acceptance is `blocked` after nine review rounds and eight fix cycles.
+Acceptance is `blocked` after ten review rounds and nine fix cycles.
 A fix cycle is a set of corrections followed by a review.
 A finding can remain open when its original
 reproduction passes and a neighboring case still violates the same rule.
@@ -38,6 +38,7 @@ reproduction passes and a neighboring case still violates the same rule.
 | [Round 7](#review-round-7-2026-12-02), fix cycle 6 at `7312f96` | Same-unit class confinement misses a bound class method escape. Stub metadata still affects runtime submodule fallback. The revisit case stays unresolved under the accepted initialization boundary. | — | Hidden receiver uses in nested annotations, inherited bound method reads, and private method name lookup still produce false facts. These probes also fail on the baseline. [Round 7 findings](#round-7-findings) |
 | [Round 8](#review-round-8-2026-12-03), fix cycle 7 at `95bbd52` | Round 7 findings 1–5 are fixed. The private-name correction still misses lexical shadowing when bindings use different spellings. | A private spelling can now resolve to a mangled module name even when an explicitly spelled local parameter shadows it. | The reverse spelling mismatch and dotted imports through a package member shadowed by another module both produced false facts on `7312f96`. |
 | [Round 9](#review-round-9-2026-12-03), fix cycle 8 at `e60acd8` | Both round 8 reproductions pass. The cycle's annotation-scope repair still bypasses local bindings when it unwraps `Optional`. | — | NFKC-equivalent bindings publish wrong call targets. A stub-only dotted import can authorize a call through its package root. Both reproduce on `b1dc596`. |
+| [Round 10](#review-round-10-2026-12-03), fix cycle 9 at `aa095be` | All three round 9 reproductions pass. Full runtime load validation still misses an unparseable ancestor on `from` imports and re-exports. | — | The unparseable ancestor case already produced the same false fact on `e60acd8`. |
 
 The [round 2 retest](#first-round-retest) cleared the false facts in all
 eight original scenarios. Its next fix cycle was driven by the regressions
@@ -1530,7 +1531,7 @@ that evidence.
 
 ## Fix cycle 9, 2026-12-03
 
-Status: fixed, pending the acceptance review. Commits `d78c36d` and `aa095be`. `34cc176`
+Status: reviewed in [round 10](#review-round-10-2026-12-03). Commits `d78c36d` and `aa095be`. `34cc176`
 belongs to the [3.15.2 check](#cpython-3152-check-2026-12-03).
 
 The [acceptance boundary](#acceptance-boundary-agreed-2026-12-03) was committed while this
@@ -1701,3 +1702,78 @@ loading the submodule first, so the name is contested. The same re-export withou
 moving it. No build lane, hook, or index step calls the script. Its exit codes were
 exercised for a match (0), a difference (2), an unreachable network (1), and a wrong
 argument (1).
+
+## Review round 10, 2026-12-03
+
+**Acceptance is `blocked`.** Reviewed `aa095be` at checkout `3ba7d4b` against
+`e60acd8` using the [final acceptance matrix](../plans/029_python_level_4_type_checking_generics_stubs_and_coverage.md#final-acceptance-boundary).
+The three original round 9 reproductions pass. The remaining blocker concerns
+runtime load validation for an already covered import form.
+
+### Acceptance finding
+
+**P2 — A `from` import or re-export can give a call fact through an
+unparseable package initializer.** In `pkg/__init__.py`, put `x = = 1`.
+Define `ping` in `pkg/sub.py`. In `reader.py`, write
+`from pkg.sub import ping` and `def run(): return ping()`. All three tested
+CPython versions raise `SyntaxError` before the import binds `ping`, while
+`semidx_context` on `run` publishes a current `calls` fact to
+`pkg/sub.py::ping`. The same fact survives when `top.py` re-exports `ping`
+and the reader imports from `top`. Both paths reproduce on `e60acd8` and
+`aa095be`. Starting with a valid initializer, breaking it and repairing it
+gives the same target in fresh and synced indexes at every step. The fact
+is correct only when the initializer is valid.
+
+The root-binding path checks `unparsed` in `checkImportLoads`. Direct `from`
+lookups and re-export traversal check ancestor package shape, availability,
+and source root without checking this known parse result. Carry the runtime
+parse gate into both ancestor walks, withhold the target on an unparseable
+initializer, and verify removal and restoration after `sync`. Retain the
+positive `from pkg.sub import ping` control with a valid initializer that
+binds `sub` to another object. That import takes the actual module. Preserve
+independent `.pyi` type lookup.
+[Direct ancestor check](../../src/frontends/python.zig#L2322) ·
+[Existing load check](../../src/frontends/python.zig#L2354) ·
+[Re-export ancestor check](../../src/frontends/python_modules.zig#L734)
+
+### Implementation and fix quality
+
+| Criterion | Score | Independent evidence |
+| --- | --- | --- |
+| Semantic correctness | 0 | The acceptance finding records a runtime fact through a statically failed load path. |
+| Supported coverage | 2 | Ordinary and private calls, both unshadowed `Optional` forms, namespace and dotted imports, `.pyi` annotations, and the method boundary matched the matrix. |
+| Incremental equivalence | 2 | Fresh and synced results matched for Unicode, package attributes, provider availability, annotation scope, and method edits. The acceptance finding also reproduces from scratch. |
+| Failure handling | 1 | The preview gate passed, an unparseable leaf withholds the target, and 3.15 grammar failures publish diagnostics or keep edited claims stale. The direct and relayed `from` path still publishes a current fact through an unparseable ancestor. |
+
+| Round 9 finding | Root cause | Before and after | Neighboring counterexample | Positive control | Disposition and independent evidence |
+| --- | --- | --- | --- | --- | --- |
+| NFKC-equivalent names | 2 | 2 | 2 | 2 | Fixed. The Kelvin-sign parameter, duplicate definition, and package rebinding with both dotted import forms withhold the false targets. Removing the competing binding restores the ordinary fact. |
+| Shadowed `Optional` | 2 | 2 | 2 | 2 | Fixed. Class and type-parameter shadowing withhold the shortcut's type fact. A shadowed `typing` receiver also withholds it. Both unshadowed spellings keep the type fact. |
+| Stub-only dotted import root | 2 | 2 | 0 | 2 | Original reproduction fixed. Adding and removing a runtime submodule restores and withdraws the fact. A same-root implicit namespace keeps the fact, and a cross-root namespace under a regular package withholds it. The related `from` path still misses the parse guard. |
+
+Using the [round 3 weighting](#round-3-scores), the implementation scores
+5 / 8 (**7 / 10**) and the three reviewed fixes score 22 / 24 (**9 / 10**).
+Nine fix cycles have been reviewed. The next cycle is limited to the one
+runtime load blocker under the existing acceptance boundary. Its original
+cause predates cycle 9.
+
+### Verification and scope
+
+- `./scripts/check-zig-version.sh` confirmed Zig 0.16.0.
+  `zig fmt --check build.zig src tests` passed.
+  `zig build install test test-mcp preview-gate --summary all` exited 0 with
+  49/49 build steps, 450 tests passed and 2 skipped.
+- Compared local MCP builds of both revisions using temporary fixtures.
+  Runtime controls used CPython 3.12.12, 3.14.3, and the separately built
+  3.15.2. The `__lazy_modules__` reproduction called the function on 3.12 and
+  3.14 and raised `TypeError` on 3.15.2. The new build withholds that fact and
+  restores it when the lazy declaration is removed. `sync` and fresh indexing
+  agree in both states.
+- CPython 3.15.2 compiles `lazy import`, `lazy from`, and dict-comprehension
+  unpacking. The pinned grammar reports `analysis_failed` on cold indexing
+  and keeps prior claims stale after the edit. `check-python-release.sh --latest`
+  exited 0 and reported the 3.15.2 pin equal to upstream. The coverage matrix
+  describes this partial grammar coverage.
+- The corpus totals, timings, and complete 268-case interpreter run remain
+  executor evidence. Recovering `X | None` facts for `TypedDict` and
+  `NamedTuple` is coverage work outside the agreed Plan 029 acceptance scope.
