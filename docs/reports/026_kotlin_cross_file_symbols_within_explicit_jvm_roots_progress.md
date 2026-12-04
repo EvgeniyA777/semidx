@@ -870,22 +870,22 @@ caller:
   through local references and use the written alias only as evidence. Cover
   same-file aliases with and without a collision, the existing cross-file
   positive, and a transfer back and forth with `sync` and a fresh index.
-+- **P3, confirmed, open: the G16 expected outcome is inconsistent.** The
+- **P3, confirmed, open: the G16 expected outcome is inconsistent.** The
   real-project table labels `Buffer<Byte>` `unresolved`. The Stage 2 results
   and MCP omit the occurrence because its type has arguments. Use `absent`
   for G16 and G17 in the Stage 5 comparison oracle so a skipped occurrence
   cannot be counted as a recorded unresolved claim.
-+- A live transfer of `Pixel` into the reader's file and back kept the callable
+- A live transfer of `Pixel` into the reader's file and back kept the callable
   ID and matched a fresh MCP index on all three source states. The two claims
   followed `Pixel -> Alias -> Pixel`; the middle target is wrong in both the
   incremental and fresh indexes.
-+- Independently compiled the pinned 183-file `gameboy-lib` scope with
+- Independently compiled the pinned 183-file `gameboy-lib` scope with
   `kotlinc-jvm 2.4.21` and rechecked the `renderPixel` descriptors. Live MCP
   matched all 15 labeled positive targets. The cold scoped run also reproduced
   260 analyses for 183 units. `zig fmt --check build.zig src tests` and
   `zig build test test-mcp preview-gate --summary all` passed (37/37 steps,
   474 tests passed, two skipped).
-+- **Stage 2 acceptance: `blocked`.** Implementation 6/8 (7.8/10): semantic
+- **Stage 2 acceptance: `blocked`.** Implementation 6/8 (7.8/10): semantic
   correctness 0, supported coverage 2, incremental equivalence 2, failure
   handling 2. The P1 was introduced by the initial Stage 2 implementation.
   Keep Stage 3 pending until the Stage 2 correction is independently reviewed.
@@ -934,3 +934,41 @@ Fixes on top of `090f4e5` for the review of `b0090f0`. Fix cycle count: 1.
     476/478 tests passed (2 skipped).
 - **Status:** awaiting an independent review of the correction. Stage 3 is
   not started.
+
+### Independent review of Stage 2 fix cycle 1, 2026-12-04
+
+- **Same-file alias P1 and G16/G17 P3: fixed in `4dcfe8b`.** The local answer
+  retains the selected declaration name. An independent live MCP probe
+  checked four states: same-file `Pixel` alongside `class Alias`, removal
+  of the colliding class, move of `Pixel` to another file, and return to the
+  original file. Both claims target `Pixel` in every state. Byte offsets
+  delimit `Alias?`, the callable ID survives, and each state matches a fresh
+  MCP process. Both generic corpus queries now expect `absent`.
+- **P1, confirmed, open: an imported hidden superclass can select the wrong
+  signature type.** This is a previously missed defect in `b0090f0`, also
+  reproduced in `4dcfe8b`. In one closed root, `other.Base` is an open class
+  marked `@Deprecated("hidden", level = DeprecationLevel.HIDDEN)`. Package
+  `demo` has its own top-level `Token` and `open class Base { class Token }`.
+  In a `demo` file with `import other.Base`, write
+  `class Derived : Base() { fun chosen(x: Token?): Token? = x }`.
+  Use multiline class bodies in the fixture. `kotlinc-jvm 2.4.21` compiles
+  `Derived` extending `demo.Base`, with descriptor
+  `(Ldemo/Base$Token;)Ldemo/Base$Token;`. Live MCP emits two facts on the
+  top-level `demo.Token`. `kotlin_types.Resolver.inheritedShadow` walks the
+  matching imported classifier without proving it is available for the
+  superclass binding. Treat an unproven superclass binding as unresolved
+  before using its inventory or skipping it as an interface.
++- The same false fact appears with `import other.HiddenBase as Base` when
+  `HiddenBase` is a hidden interface. As a positive control, removing the
+  annotation from the imported open class makes kotlinc select `other.Base`
+  and the top-level `demo.Token`, matching MCP. A live add/remove annotation
+  edit preserved the reader ID and matched a fresh MCP index at each step.
+  Both indexes retained the wrong fact at the hidden step.
++- `zig fmt --check build.zig src tests` passed. The independent
+  `zig build test test-mcp preview-gate --summary all` passed 37/37 steps,
+  with 476 tests passed and two skipped.
++- **Stage 2 acceptance: `blocked` on the newly found P1.** Fix cycle 1
+  scores 8/8 (10/10) for the alias correction: root cause 2, before and after
+  2, neighboring counterexamples 2, positive controls 2. Stage 2 implementation
+  remains 6/8 (7.8/10): semantic correctness 0, supported coverage 2,
+  incremental equivalence 2, failure handling 2. Stage 3 remains pending.
