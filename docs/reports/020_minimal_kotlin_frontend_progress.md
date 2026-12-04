@@ -579,3 +579,32 @@ v1.1.0 splits `"$propUncond${m()}"` into `string_content("$")`,
   families, README stewardship, and Plan 026 remain untouched. Remaining open
   items from the 2026-12-02 review: one-line type body parser failure (P2) and
   detached `annotated_expression` diagnostic (P3).
+
+### Independent review findings for `8242414`, 2026-12-03
+
+- **P2, confirmed, open: calls in local declaration annotations disappear.**
+  `kotlinc-jvm 2.4.21` accepts `annotation class Marker(val labels: Array<String>)`
+  with `@Marker(arrayOf("x")) val x = 1` in a method body and with
+  `when (@Marker(arrayOf("x")) val x = 1)`. In both probes `868a697` recorded
+  one unresolved `arrayOf` call, visible through live `semidx_context`.
+  `8242414` omits the occurrence while preserving the subsequent `m()` fact.
+  The plain local declaration and `when` subject paths in `recordCalls` visit
+  only children after `=`. Preserve annotation argument call occurrences as
+  unresolved without using them to change the state of `this` in the runtime
+  body, or explicitly revise the covered occurrence rule in ADR 017.
+- **Coverage observation:** `fun localInvoke(wrap: (Int) -> Int) = wrap(m())`
+  changes the inner `m()` from fact to unresolved. `javap -p -c` shows the
+  same member selected before `Function1.invoke`. The local parameter can be
+  distinguished from a property getter, but the unresolved bare-callee path
+  ends the unrefined prefix before inspecting the arguments. This is an
+  instance of the documented conservative argument coverage boundary.
+- Rechecked open smart casts, cross-file contracts, a fully qualified member
+  contract, final/object casts, and a getter inside a string template using
+  kotlinc bytecode and both archived-parent and current MCP binaries. The
+  guarded `if` and `when` branches with an external contract lost the false
+  target, and their unaffected sibling branches kept the fact. A two-file
+  MCP edit from an ordinary branch to a contract branch and back preserved
+  method identity and matched a fresh index at all three states. Compared
+  source state, target name, range, resolution, explanation, and freshness.
+- `zig build test test-mcp preview-gate --summary all` exited successfully.
+  All 37 steps passed, with 455 tests passed and two skipped.
