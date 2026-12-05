@@ -1,9 +1,9 @@
 ---
 title: "Bounded call paths for impact analysis progress"
 doc_type: "progress_log"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
 updated: "2026-12-05"
 ---
 
@@ -393,5 +393,30 @@ needed to measure how often that headroom helps application workflows.
   repository-copy failure-injection cases passed.
 - The driver byte-verification control required a size comparison on an
   otherwise successful 600-hop proof without a reported overflow size.
-  `matches_expected` was false despite the matching outcome and hop count.
-  The positive 600-hop overflow control matched the independent encoding.
+  The original `837d6d0` executable accepted it. The fixed driver reported
+  `matches_expected: false` with the same outcome, hop count and size fields.
+  The 600-hop overflow control matched the independent encoding.
+
+### Acceptance
+
+Decision: **accepted** at `2b92b08`, after one independent review fix cycle
+from `0362617`. Both findings are fixed. Stages 1–4 are complete.
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | Traversal tests assert shortest order, provenance eligibility and unresolved boundaries. The exact candidate limit succeeds when the frontier finds the target, including the 100,000-hop replay. |
+| Supported coverage | 2 | Same-file and cross-file Zig with asserted call-site evidence, plus direct, multi-hop and completed-negative Dubbo probes. |
+| Incremental equivalence | 2 | The stdio break and repair agree with a fresh server at each synchronized state. A previous process's token is rejected even when revision and IDs repeat. |
+| Failure handling | 2 | Allocator failure paths, byte-count and atomic omission tests, the operator override bounds, and all three preview profiles passed. |
+| Root cause | 2 | The proof writer staged encoded bytes in a second buffer. The replay retained too little information to compare entire replies and omitted the independent size check from its verdict. |
+| Before and after | 2 | The same sink-capacity assertion failed on the original writer and passed on the fixed writer. The missing-size control passed the original driver and failed qualification on the fixed driver. |
+| Neighboring counterexample | 2 | An oversized unresolved example is omitted whole. A proof one byte over its budget still reports its exact size. |
+| Positive control | 2 | The exact-fit proof succeeds, the 600-hop overflow agrees with an independent encoding, and all labels match across both acceptance blocks. |
+
+ADR 027 and the preview reference agree on graph authority, work and response
+bounds, and snapshot scope. The acceptance evidence applies the relevant
+scenario families in `CONFORMANCE.md`. `SPEC.md`, `CORE.md`, the capability
+matrix and `GLOSSARY.md` retain their existing scope. Plan 017's task sequence
+and Impact control remain comparable. Follow-up 029 remains open for dynamic
+dispatch. The next product priority is the first end-to-end application
+workflow for explaining a call path.
