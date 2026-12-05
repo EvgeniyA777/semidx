@@ -86,3 +86,24 @@ guidance example with a combined length that exceeds the bound.
 - Implementation scores are outside this plan-only review. The plan contains
   meaningful shortest-path, freshness, and sync/fresh-index acceptance cases.
   Runtime tests and budget qualification remain implementation-stage evidence.
+
+## Follow-Up — Plan Amendments
+
+Fix cycle 1 reviewed the amendments to [Plan 032](../plans/032_bounded_call_paths_for_impact_analysis.md)
+and [ADR 027](../adr/027_explain_impact_with_bounded_call_paths.md) against the
+three findings above. All three are fixed at the plan level.
+
+- **Endpoint identity.** A required process-bound token replaces the revision
+  argument. The existing collision fixture is now an explicit stdio acceptance
+  case, with a successful query after fresh lookups and an unchanged-sync
+  positive control.
+- **Response memory.** The rendering design caps encoded scratch storage,
+  counts overflow bytes for found paths, and adds exact-byte boundary tests
+  and a repeated oversized-proof qualification case.
+- **Segment scope.** Guidance requires the original snapshot token and the
+  original hop bound. The four-hop example exercises an original bound of two.
+
+The documentation checks covered the JSON request example, local links,
+and plan and register status. The old stdio probe establishes the failure
+condition for the original design. The amended runtime behavior remains an
+implementation-stage acceptance check. Stage 1 owns the ADR acceptance decision.
