@@ -29,6 +29,12 @@ call through `Base.run` could dispatch to `Child.run` unanswered by the path
 query. Python method targets currently remain unresolved under
 [ADR 025](../adr/025_python_mro_super_typed_receivers_and_reexports.md#method-calls-stay-unresolved).
 
+## Expected Benefit
+
+Possible dispatch targets, with evidence for each candidate, can help reviewers
+spot callers a change might affect and choose tests that exercise those call
+sites. Which target actually runs still needs separate verification.
+
 ## Why Deferred
 
 Possible dispatch targets need language-specific evidence and maintenance
