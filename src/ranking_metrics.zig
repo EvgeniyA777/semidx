@@ -29,9 +29,9 @@ pub fn ndcgAt(order: []const Label, k: usize) ?f64 {
     var ideal: f64 = 0;
     for (order[0..@min(k, order.len)], 0..) |label, i| {
         const discount = @log2(@as(f64, @floatFromInt(i)) + 2);
-        actual += @as(f64, @floatFromInt(@intFromEnum(label))) / discount;
+        actual += @as(f64, @floatFromInt(@backingInt(label))) / discount;
         const ideal_label: Label = if (i < answers) .answer else if (i < useful) .context else .irrelevant;
-        ideal += @as(f64, @floatFromInt(@intFromEnum(ideal_label))) / discount;
+        ideal += @as(f64, @floatFromInt(@backingInt(ideal_label))) / discount;
     }
     return if (ideal == 0) null else actual / ideal;
 }

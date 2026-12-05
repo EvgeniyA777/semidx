@@ -6,6 +6,9 @@ GRAMMARS_DIR="${SEMIDX_TREE_SITTER_GRAMMARS_DIR:-$ROOT_DIR/.tree-sitter-grammars
 MANAGED_BIN_DIR="${SEMIDX_TREE_SITTER_MANAGED_BIN_DIR:-$GRAMMARS_DIR/bin}"
 MANAGED_TREE_SITTER_CLI="$MANAGED_BIN_DIR/tree-sitter"
 TREE_SITTER_CLI_SOURCE="${SEMIDX_TREE_SITTER_CLI_PATH:-}"
+TRANSLATE_C_REPO="https://codeberg.org/ziglang/translate-c.git"
+TRANSLATE_C_REF="$(cat "$ROOT_DIR/scripts/tree-sitter-translate-c.rev")"
+ZIG_VERSION="$(cat "$ROOT_DIR/.zigversion")"
 CLOJURE_REPO="${SEMIDX_TREE_SITTER_CLOJURE_GRAMMAR_REPO:-https://github.com/sogaiu/tree-sitter-clojure.git}"
 JAVA_REPO="${SEMIDX_TREE_SITTER_JAVA_GRAMMAR_REPO:-https://github.com/tree-sitter/tree-sitter-java.git}"
 ZIG_REPO="${SEMIDX_TREE_SITTER_ZIG_GRAMMAR_REPO:-https://github.com/tree-sitter-grammars/tree-sitter-zig.git}"
@@ -62,10 +65,11 @@ check_grammars_match_build() {
 }
 
 check_grammars_match_build
+"$ROOT_DIR/scripts/check-zig-version.sh"
 
 mkdir -p "$GRAMMARS_DIR" "$MANAGED_BIN_DIR"
 
-sync_grammar() {
+sync_checkout() {
   local name="$1"
   local repo="$2"
   local ref="$3"
@@ -88,19 +92,30 @@ sync_grammar() {
 
 for grammar in "${PRODUCT_GRAMMARS[@]}"; do
   case "$grammar" in
-    tree-sitter-clojure) sync_grammar "$grammar" "$CLOJURE_REPO" "$CLOJURE_REF" ;;
-    tree-sitter-java) sync_grammar "$grammar" "$JAVA_REPO" "$JAVA_REF" ;;
-    tree-sitter-zig) sync_grammar "$grammar" "$ZIG_REPO" "$ZIG_REF" ;;
-    tree-sitter-python) sync_grammar "$grammar" "$PYTHON_REPO" "$PYTHON_REF" ;;
-    tree-sitter-elixir) sync_grammar "$grammar" "$ELIXIR_REPO" "$ELIXIR_REF" ;;
-    tree-sitter-kotlin) sync_grammar "$grammar" "$KOTLIN_REPO" "$KOTLIN_REF" ;;
-    tree-sitter-swift) sync_grammar "$grammar" "$SWIFT_REPO" "$SWIFT_REF" ;;
+    tree-sitter-clojure) sync_checkout "$grammar" "$CLOJURE_REPO" "$CLOJURE_REF" ;;
+    tree-sitter-java) sync_checkout "$grammar" "$JAVA_REPO" "$JAVA_REF" ;;
+    tree-sitter-zig) sync_checkout "$grammar" "$ZIG_REPO" "$ZIG_REF" ;;
+    tree-sitter-python) sync_checkout "$grammar" "$PYTHON_REPO" "$PYTHON_REF" ;;
+    tree-sitter-elixir) sync_checkout "$grammar" "$ELIXIR_REPO" "$ELIXIR_REF" ;;
+    tree-sitter-kotlin) sync_checkout "$grammar" "$KOTLIN_REPO" "$KOTLIN_REF" ;;
+    tree-sitter-swift) sync_checkout "$grammar" "$SWIFT_REPO" "$SWIFT_REF" ;;
     *)
       echo "error: no repository and ref configured for $grammar" >&2
       exit 1
       ;;
   esac
 done
+
+TRANSLATE_C_PREFIX="$GRAMMARS_DIR/.translate-c/$ZIG_VERSION/$TRANSLATE_C_REF"
+if [[ ! -x "$TRANSLATE_C_PREFIX/bin/translate-c" ||
+      ! -f "$TRANSLATE_C_PREFIX/lib/c_builtins.zig" ||
+      ! -f "$TRANSLATE_C_PREFIX/lib/helpers.zig" ||
+      ! -f "$TRANSLATE_C_PREFIX/include/stdint.h" ]]; then
+  sync_checkout ".translate-c-source" "$TRANSLATE_C_REPO" "$TRANSLATE_C_REF"
+  zig build --build-file "$GRAMMARS_DIR/.translate-c-source/build.zig" \
+    --prefix "$TRANSLATE_C_PREFIX" -Doptimize=fast
+fi
+echo "translate_c=$TRANSLATE_C_PREFIX/bin/translate-c"
 
 if [[ -z "$TREE_SITTER_CLI_SOURCE" ]]; then
   TREE_SITTER_CLI_SOURCE="$(command -v tree-sitter || true)"

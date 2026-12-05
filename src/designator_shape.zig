@@ -196,12 +196,12 @@ pub fn main(init: std.process.Init) !void {
 
     // [language][kind][shape], plus one row for claims whose source entity the
     // snapshot no longer holds, which are counted apart rather than guessed at.
-    var counts = [_][kinds.len][shapes.len]usize{[_][shapes.len]usize{[_]usize{0} ** shapes.len} ** kinds.len} ** languages.len;
+    var counts: [languages.len][kinds.len][shapes.len]usize = @splat(@splat(@splat(0)));
     // [language][kind]: claims carrying a qualifier, and claims whose producer
     // could read no name at all.
-    var qualified = [_][kinds.len]usize{[_]usize{0} ** kinds.len} ** languages.len;
-    var nameless = [_][kinds.len]usize{[_]usize{0} ** kinds.len} ** languages.len;
-    var reachable = [_][kinds.len]usize{[_]usize{0} ** kinds.len} ** languages.len;
+    var qualified: [languages.len][kinds.len]usize = @splat(@splat(0));
+    var nameless: [languages.len][kinds.len]usize = @splat(@splat(0));
+    var reachable: [languages.len][kinds.len]usize = @splat(@splat(0));
     var sourceless: usize = 0;
     var designator_claims: usize = 0;
 
@@ -216,7 +216,7 @@ pub fn main(init: std.process.Init) !void {
         const language = definition.identity.language orelse continue;
         const slot = try defined.getOrPut(gpa, name);
         if (!slot.found_existing) slot.value_ptr.* = @splat(false);
-        slot.value_ptr.*[@intFromEnum(language)] = true;
+        slot.value_ptr.*[@backingInt(language)] = true;
     }
 
     for (snapshot.assertions) |assertion| {
@@ -236,14 +236,14 @@ pub fn main(init: std.process.Init) !void {
             continue;
         };
         const shape = shapeOf(language, designator.name);
-        counts[@intFromEnum(language)][@intFromEnum(relationship.kind)][@intFromEnum(shape)] += 1;
-        if (designator.qualifier != null) qualified[@intFromEnum(language)][@intFromEnum(relationship.kind)] += 1;
+        counts[@backingInt(language)][@backingInt(relationship.kind)][@backingInt(shape)] += 1;
+        if (designator.qualifier != null) qualified[@backingInt(language)][@backingInt(relationship.kind)] += 1;
         if (defined.get(designator.name)) |carriers| {
-            if (carriers[@intFromEnum(language)]) {
-                reachable[@intFromEnum(language)][@intFromEnum(relationship.kind)] += 1;
+            if (carriers[@backingInt(language)]) {
+                reachable[@backingInt(language)][@backingInt(relationship.kind)] += 1;
             }
         }
-        if (designator.name.len == 0) nameless[@intFromEnum(language)][@intFromEnum(relationship.kind)] += 1;
+        if (designator.name.len == 0) nameless[@backingInt(language)][@backingInt(relationship.kind)] += 1;
     }
 
     try out.print("root:        {s}\n", .{options.root});
@@ -271,19 +271,19 @@ pub fn main(init: std.process.Init) !void {
     });
     for (languages) |language| {
         for (kinds) |kind| {
-            const row = counts[@intFromEnum(language)][@intFromEnum(kind)];
+            const row = counts[@backingInt(language)][@backingInt(kind)];
             var total: usize = 0;
             for (row) |count| total += count;
             if (total == 0) continue;
             try out.print("{s:<9} {s:<12} {d:>12} {d:>16} {d:>12} {d:>14} {d:>9} {d:>10}\n", .{
                 language.tag(),
                 @tagName(kind),
-                row[@intFromEnum(Shape.simple_name)],
-                row[@intFromEnum(Shape.qualified_name)],
-                row[@intFromEnum(Shape.expression)],
-                qualified[@intFromEnum(language)][@intFromEnum(kind)],
-                nameless[@intFromEnum(language)][@intFromEnum(kind)],
-                reachable[@intFromEnum(language)][@intFromEnum(kind)],
+                row[@backingInt(Shape.simple_name)],
+                row[@backingInt(Shape.qualified_name)],
+                row[@backingInt(Shape.expression)],
+                qualified[@backingInt(language)][@backingInt(kind)],
+                nameless[@backingInt(language)][@backingInt(kind)],
+                reachable[@backingInt(language)][@backingInt(kind)],
             });
         }
     }
@@ -305,7 +305,7 @@ pub fn main(init: std.process.Init) !void {
     defer buckets.deinit(gpa);
     try buckets.ensureTotalCapacity(gpa, adjacency.spans.count());
 
-    var keys_by_shape = [_]usize{0} ** 3;
+    var keys_by_shape: [3]usize = @splat(0);
     var keys_without_language: usize = 0;
 
     var entries = adjacency.spans.iterator();
@@ -322,7 +322,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         if (language) |known| {
-            keys_by_shape[@intFromEnum(shapeOf(known, key))] += 1;
+            keys_by_shape[@backingInt(shapeOf(known, key))] += 1;
         } else {
             keys_without_language += 1;
         }
@@ -336,7 +336,7 @@ pub fn main(init: std.process.Init) !void {
 
     try out.print("\n  Keys by shape, in the language of the first claim in each bucket\n", .{});
     for (shapes) |shape| {
-        try out.print("    {s:<16} {d}\n", .{ shape.tag(), keys_by_shape[@intFromEnum(shape)] });
+        try out.print("    {s:<16} {d}\n", .{ shape.tag(), keys_by_shape[@backingInt(shape)] });
     }
     if (keys_without_language != 0) {
         try out.print("    {s:<16} {d}\n", .{ "no language", keys_without_language });

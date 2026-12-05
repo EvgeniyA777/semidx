@@ -127,7 +127,7 @@ pub const JevProvider = struct {
         var redirect_buffer: [1]u8 = undefined;
         var response = req.receiveHead(&redirect_buffer) catch |err| return .{ .outcome = unavailable(sanitizeTransportError(err)) };
 
-        const status_code = @intFromEnum(response.head.status);
+        const status_code = @backingInt(response.head.status);
         if (status_code == 429 or status_code == 529) {
             if (parseRetryAfterSeconds(&response)) |seconds| return .{ .retry_after_seconds = seconds };
             return .{ .outcome = unavailable("provider reported overload without a usable Retry-After") };

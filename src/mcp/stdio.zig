@@ -82,7 +82,7 @@ test "lines are framed by newline, blank lines are skipped, and a final line nee
 }
 
 test "an oversized message is refused and the next line is still served" {
-    const long = "x" ** 64;
+    const long: [64]u8 = @splat('x');
     var backing: Reader = .fixed(long ++ "\n{\"ok\":1}\n" ++ long);
     var buffer: [16]u8 = undefined;
     var limited = backing.limited(.unlimited, &buffer);

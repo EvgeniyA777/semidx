@@ -92,7 +92,7 @@ fn printSummary(out: *std.Io.Writer, snapshot: *const semidx.Snapshot) !void {
     for (snapshot.entities) |entity| {
         if (entity.kind != .definition) continue;
         try out.print("  [{d}] {s} {s} {s}", .{
-            @intFromEnum(entity.id),
+            @backingInt(entity.id),
             @tagName(entity.identity.language.?),
             entity.identity.role,
             entity.identity.name orelse "<anonymous>",

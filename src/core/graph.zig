@@ -184,7 +184,7 @@ pub const Graph = struct {
             .pool = StringPool.init(gpa),
             .revision = @max(1, floor.revision),
             .next_assertion = floor.assertions,
-            .repository = @enumFromInt(0),
+            .repository = @fromBackingInt(@intCast(0)),
             .entities = .empty,
             .assertions = .empty,
             .unit_assertions = .empty,
@@ -204,7 +204,7 @@ pub const Graph = struct {
         try self.entities.ensureTotalCapacity(gpa, floor.entities);
         for (0..floor.entities) |index| {
             self.entities.appendAssumeCapacity(.{
-                .id = @enumFromInt(@as(u32, @intCast(index))),
+                .id = @fromBackingInt(@intCast(@as(u32, @intCast(index)))),
                 .kind = .repository,
                 .identity = .{
                     .scope = .repository,
@@ -226,12 +226,12 @@ pub const Graph = struct {
             try self.unit_diagnostics.append(gpa, .empty);
             try self.unit_definitions.append(gpa, .empty);
             try self.units.append(gpa, .{
-                .id = @enumFromInt(@as(u32, @intCast(index))),
+                .id = @fromBackingInt(@intCast(@as(u32, @intCast(index)))),
                 .path = "",
                 .language = .zig,
                 .bytes = try gpa.alloc(u8, 0),
                 .content = model.contentId(""),
-                .entity = @enumFromInt(0),
+                .entity = @fromBackingInt(@intCast(0)),
                 .content_revision = 0,
                 .analysis_revision = 0,
                 .removed_revision = 0,
@@ -296,7 +296,7 @@ pub const Graph = struct {
     ) GraphError!SourceUnitId {
         if (self.unitByPath(path) != null) return error.DuplicateSourceUnitPath;
 
-        const id: SourceUnitId = @enumFromInt(@as(u32, @intCast(self.units.items.len)));
+        const id: SourceUnitId = @fromBackingInt(@intCast(@as(u32, @intCast(self.units.items.len))));
         const interned_path = try self.pool.intern(path);
         const owned_bytes = try self.gpa.dupe(u8, bytes);
 
@@ -581,7 +581,7 @@ pub const Graph = struct {
     pub fn addEntity(self: *Graph, spec: NewEntity) GraphError!EntityId {
         try model.validateIdentityEvidence(spec.identity);
 
-        const id: EntityId = @enumFromInt(@as(u32, @intCast(self.entities.items.len)));
+        const id: EntityId = @fromBackingInt(@intCast(@as(u32, @intCast(self.entities.items.len))));
         const identity = try self.internIdentity(spec.identity);
         const evidence = try self.internEvidence(spec.evidence);
         const extension = try self.internExtension(spec.extension);
@@ -753,7 +753,7 @@ pub const Graph = struct {
         try model.validateAssertion(claim, producer, evidence, resolution);
         try self.checkEndpoints(claim);
 
-        const id: model.AssertionId = @enumFromInt(self.next_assertion);
+        const id: model.AssertionId = @fromBackingInt(@intCast(self.next_assertion));
         self.next_assertion += 1;
 
         const bucket = if (evidence) |observed| self.assertionBucket(observed.unit) else null;
@@ -1140,11 +1140,11 @@ fn wholeUnitRange(bytes: []const u8) model.SourceRange {
 const absent_position: u32 = std.math.maxInt(u32);
 
 fn entityIdentity(item: model.Entity) u32 {
-    return @intFromEnum(item.id);
+    return @backingInt(item.id);
 }
 
 fn unitIdentity(item: SourceUnitView) u32 {
-    return @intFromEnum(item.id);
+    return @backingInt(item.id);
 }
 
 /// Builds the id-to-position table for one published slice.
@@ -1699,11 +1699,11 @@ test "a graph built after another issues none of its ids and no earlier revision
 
     var snapshot = try second.publish();
     defer snapshot.deinit();
-    try testing.expect(@intFromEnum(unit) >= floor.units);
+    try testing.expect(@backingInt(unit) >= floor.units);
     try testing.expect(snapshot.revision >= floor.revision);
     try testing.expect(snapshot.revision > first_snapshot.revision);
-    for (snapshot.entities) |entity| try testing.expect(@intFromEnum(entity.id) >= floor.entities);
-    for (snapshot.assertions) |assertion| try testing.expect(@intFromEnum(assertion.id) >= floor.assertions);
+    for (snapshot.entities) |entity| try testing.expect(@backingInt(entity.id) >= floor.entities);
+    for (snapshot.assertions) |assertion| try testing.expect(@backingInt(assertion.id) >= floor.assertions);
 
     // Reserved ids publish nothing: one repository, one file, one unit.
     try testing.expectEqual(@as(usize, 1), snapshot.units.len);
@@ -1774,13 +1774,13 @@ test "a relationship to an entity the graph does not have is rejected" {
     const greet = try addDefinition(&graph, unit, "greet", testRange(0, 5));
 
     try testing.expectError(error.UnknownEntity, graph.addRelationship(
-        .{ .kind = .calls, .source = greet, .target = .{ .entity = @enumFromInt(99) } },
+        .{ .kind = .calls, .source = greet, .target = .{ .entity = @fromBackingInt(@intCast(99)) } },
         frontend,
         .{ .unit = unit, .range = testRange(0, 5), .text = "x()" },
         .{ .fact = .{ .method = "same-container name match" } },
     ));
     try testing.expectError(error.UnknownEntity, graph.addRelationship(
-        .{ .kind = .calls, .source = @enumFromInt(99), .target = .{ .entity = greet } },
+        .{ .kind = .calls, .source = @fromBackingInt(@intCast(99)), .target = .{ .entity = greet } },
         frontend,
         .{ .unit = unit, .range = testRange(0, 5), .text = "x()" },
         .{ .fact = .{ .method = "same-container name match" } },

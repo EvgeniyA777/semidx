@@ -949,7 +949,7 @@ test "an external target is refused unless it is a current definition of its dec
         .provider = dependent,
     }, dependent));
     try testing.expectError(error.UnknownEntity, integrateExternalReference(&graph, dependent, .references, .{
-        .entity = @enumFromInt(999),
+        .entity = @fromBackingInt(@intCast(999)),
         .provider = provider,
     }, provider));
     try testing.expectError(error.ExternalTargetMustBeDefinition, integrateExternalReference(&graph, dependent, .references, .{

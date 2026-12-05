@@ -27,8 +27,10 @@ documents that own history, rationale, and evidence.
 
 ## Current Decisions
 
-- [ADR 001](docs/adr/001_choose_zig_implementation_language.md) chooses Zig
-  0.16.0 exactly; run `./scripts/check-zig-version.sh` before source/build work.
+- [ADR 001](docs/adr/001_choose_zig_implementation_language.md) chooses Zig.
+  The exact compiler version is in [`.zigversion`](.zigversion). See
+  [tooling policy](docs/agent-policy/tooling.md#zig-addendum) for the preflight
+  and upgrade procedure.
 - [ADR 002](docs/adr/002_local_tree_sitter_parser_dependency.md) owns the local
   tree-sitter C adapter and pinned grammar setup; build/index never fetch.
 - [ADR 003](docs/adr/003_reject_name_match_assertions.md) forbids unique-name
@@ -66,7 +68,7 @@ documents that own history, rationale, and evidence.
   `zig build mcp -- --root <dir>`, `zig build test-mcp`, `zig build dogfood`,
   and `zig build preview-gate`. The format check names its paths because
   `zig fmt --check .` can never pass: `fixtures/` holds source that is
-  deliberately unparsable. `zig build test-core -Doptimize=ReleaseFast` also
+  deliberately unparsable. `zig build test-core -Doptimize=fast` also
   runs the query work-bound proof at external scale, which a debug build skips.
 - `zig build preview-gate` is the one canonical local habit-loop gate
   ([specification](docs/mcp/habit_loop_gate.md)): the dogfood proofs as its
@@ -74,12 +76,11 @@ documents that own history, rationale, and evidence.
   proves honest degradation. Named hard gates fail it; latency and sizes are
   printed observations only. It is not a release and not part of
   `zig build test`.
-- Build prerequisites are local files: pinned tree-sitter grammar sources and a
-  local tree-sitter runtime exposing `tree_sitter/api.h` and
-  `libtree-sitter.a`. `build.zig.zon` declares no fetched dependencies.
-  `./scripts/setup-tree-sitter-grammars.sh` fetches only the grammars
-  `build.zig` compiles, each at a pinned commit, and fails if its list disagrees
-  with `grammar_checkouts`; a rerun with the commits present needs no network.
+- Full build prerequisites are local. `./scripts/setup-tree-sitter-grammars.sh`
+  prepares the pinned grammars and `translate-c` for the pinned compiler.
+  The build generates bindings from the tree-sitter installation selected
+  according to [ADR 002](docs/adr/002_local_tree_sitter_parser_dependency.md).
+  `build.zig.zon` declares no fetched dependencies.
 - `src/core/` is parser-free Zig core: model, strings, source registry,
   frontend contract, graph, dependencies, reconcile, and index orchestration.
   `zig build test-core` must pass with `-Dgrammars-dir=/nonexistent`.

@@ -52,9 +52,10 @@ fn parseOptions(arguments: anytype) !Options {
     var options: Options = .{ .mode = mode };
     while (arguments.next()) |argument| {
         if (!std.mem.startsWith(u8, argument, "--")) return error.UnknownArgument;
-        inline for (std.meta.fields(Options)) |field| {
-            if (field.type == []const u8 and std.mem.eql(u8, argument[2..], field.name)) {
-                @field(options, field.name) = arguments.next() orelse return error.MissingValue;
+        const fields = @typeInfo(Options).@"struct";
+        inline for (fields.field_names, fields.field_types) |name, Field| {
+            if (Field == []const u8 and std.mem.eql(u8, argument[2..], name)) {
+                @field(options, name) = arguments.next() orelse return error.MissingValue;
                 break;
             }
         } else return error.UnknownArgument;
@@ -155,7 +156,7 @@ const Corpus = struct {
     /// What `semidx_references` returns for one entity at its default arguments.
     fn mentions(self: Corpus, entity: model.EntityId) !struct { listed: []const model.AssertionId, total: usize } {
         var map: std.json.ObjectMap = .empty;
-        try map.put(self.arena, "entity_id", .{ .integer = @intFromEnum(entity) });
+        try map.put(self.arena, "entity_id", .{ .integer = @backingInt(entity) });
         var body: std.Io.Writer.Allocating = .init(self.arena);
         var stringify: std.json.Stringify = .{ .writer = &body.writer };
         var ctx: mcp.tools.Context = .{ .arena = self.arena, .snapshot = self.snapshot, .evidence_text = false };
@@ -165,7 +166,7 @@ const Corpus = struct {
             unresolved_mentions_total: usize,
         }, self.arena, body.written(), .{ .ignore_unknown_fields = true });
         const listed = try self.arena.alloc(model.AssertionId, result.unresolved_mentions.len);
-        for (result.unresolved_mentions, listed) |mention, *id| id.* = @enumFromInt(mention.assertion_id);
+        for (result.unresolved_mentions, listed) |mention, *id| id.* = @fromBackingInt(@intCast(mention.assertion_id));
         return .{ .listed = listed, .total = result.unresolved_mentions_total };
     }
 
@@ -306,13 +307,13 @@ fn run(corpus: Corpus, options: Options, io: std.Io, out: *std.Io.Writer) !void 
         // most any candidate producer can improve this query.
         const best: usize = if (reachable > 0) 1 else baseline;
         if (anchor.role == .positive) {
-            try costs[@intFromEnum(anchor.stratum)].append(corpus.arena, @floatFromInt(baseline));
+            try costs[@backingInt(anchor.stratum)].append(corpus.arena, @floatFromInt(baseline));
             try ceilings.append(corpus.arena, 1 - @as(f64, @floatFromInt(best)) / @as(f64, @floatFromInt(baseline)));
         }
         try out.print("{s}\t{s}\t{s}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{ anchor.id, @tagName(anchor.stratum), @tagName(anchor.role), bucket.len, result.listed.len, reachable, reachable_listed, anchor.outside.len, baseline, best });
     }
     for (std.enums.values(Stratum)) |stratum| {
-        const values = costs[@intFromEnum(stratum)].items;
+        const values = costs[@backingInt(stratum)].items;
         try out.print("median baseline cost, {s}: {d:.1} over {d} positive anchors\n", .{ @tagName(stratum), median(values), values.len });
     }
     try out.print("median reduction a perfect shortlist could reach: {d:.1}%\n", .{100 * median(ceilings.items)});

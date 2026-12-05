@@ -1303,7 +1303,7 @@ fn callFrom(snapshot: *const semidx.Snapshot, source: model.EntityId, line: u32)
     while (calls.next()) |call| {
         if (call.evidence.?.range.start_row + 1 == line) return call;
     }
-    std.debug.print("no call from entity {d} on line {d}\n", .{ @intFromEnum(source), line });
+    std.debug.print("no call from entity {d} on line {d}\n", .{ @backingInt(source), line });
     return error.TestExpectedCall;
 }
 

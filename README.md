@@ -52,7 +52,8 @@ changed in the current preview.
 
 ## Quick Start
 
-semidx targets [Zig](https://ziglang.org) **0.16.0 exactly**.
+semidx targets the exact [Zig](https://ziglang.org) version in
+[`.zigversion`](.zigversion).
 
 The parser-free shared core can be checked without grammar setup:
 
@@ -63,8 +64,8 @@ zig build test-core
 
 The full preview also needs pinned tree-sitter grammar sources and a local
 tree-sitter runtime that provides `tree_sitter/api.h` and `libtree-sitter.a`.
-The setup script fetches the pinned grammars once; builds and index runs do not
-fetch from the network.
+The setup script prepares the pinned grammars and C-header translator.
+Builds and index runs use local inputs.
 
 ```sh
 ./scripts/setup-tree-sitter-grammars.sh

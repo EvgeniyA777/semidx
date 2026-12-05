@@ -2406,7 +2406,7 @@ fn testBatch(source: []const u8) !contract.BatchBuilder {
     defer parser.deinit();
     var tree = try parser.parse(source, null);
     defer tree.deinit();
-    const unit: contract.SourceUnit = .{ .id = @enumFromInt(1), .path = "Sample.kt", .language = .kotlin, .bytes = source };
+    const unit: contract.SourceUnit = .{ .id = @fromBackingInt(@intCast(1)), .path = "Sample.kt", .language = .kotlin, .bytes = source };
     var builder = contract.BatchBuilder.init(testing.allocator, unit.id, capabilities);
     errdefer builder.deinit();
     try analyze(&builder, .{ .unit = unit }, tree, .empty);
@@ -2971,7 +2971,7 @@ fn testScopedBatch(source: []const u8, context: Context) !contract.BatchBuilder 
     defer parser.deinit();
     var tree = try parser.parse(source, null);
     defer tree.deinit();
-    const unit: contract.SourceUnit = .{ .id = @enumFromInt(1), .path = "Sample.kt", .language = .kotlin, .bytes = source };
+    const unit: contract.SourceUnit = .{ .id = @fromBackingInt(@intCast(1)), .path = "Sample.kt", .language = .kotlin, .bytes = source };
     var builder = contract.BatchBuilder.init(testing.allocator, unit.id, capabilities);
     errdefer builder.deinit();
     try analyze(&builder, .{ .unit = unit }, tree, context);
@@ -3006,7 +3006,7 @@ test "Kotlin signature types resolve T and T? alike and leave shadowing names to
         \\
         \\class Local
     ;
-    const pixel: contract.ExternalTarget = .{ .entity = @enumFromInt(41), .provider = @enumFromInt(7) };
+    const pixel: contract.ExternalTarget = .{ .entity = @fromBackingInt(@intCast(41)), .provider = @fromBackingInt(@intCast(7)) };
     const answers = [_]TypeResolution{
         .{ .owner = "", .name = "Pixel", .answer = .{ .external = pixel } },
         .{ .owner = "Holder", .name = "Pixel", .answer = .{ .external = pixel } },
@@ -3018,7 +3018,7 @@ test "Kotlin signature types resolve T and T? alike and leave shadowing names to
     var batch = try testScopedBatch(source, .{
         .scoped = true,
         .types = &answers,
-        .dependencies = &.{.{ .provider = @enumFromInt(7), .reason = "test provider" }},
+        .dependencies = &.{.{ .provider = @fromBackingInt(@intCast(7)), .reason = "test provider" }},
     });
     defer batch.deinit();
 

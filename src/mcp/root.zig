@@ -1768,7 +1768,7 @@ test "narrowing hints name declared arguments of a cut list and are absent from 
             try testing.expect(!result.object.get("isError").?.bool);
             const object = result.object.get("structuredContent").?.object;
             // Every argument a hint names is one the tool declares.
-            const definition = tools.definitions[@intFromEnum(tools.byName(tool, true).?)];
+            const definition = tools.definitions[@backingInt(tools.byName(tool, true).?)];
             if (object.get("narrowing_hints")) |hints| {
                 try testing.expect(hints.array.items.len > 0);
                 for (hints.array.items) |hint| {
@@ -1831,7 +1831,7 @@ test "no tool result carries source text unless evidence text was opted into, an
     const body = "a greeting body that must not leak";
     // Evidence text longer than the bound: the frontend records a
     // definition's name as its evidence.
-    const long_name = "n" ** 600;
+    const long_name: [600]u8 = @splat('n');
     const extra = "pub fn " ++ long_name ++ "() void {}\n";
     const calls = [_][2][]const u8{
         .{ "semidx_health", "{}" },
@@ -2474,10 +2474,11 @@ const SmallTree = struct {
 /// failure with or without closed roots, which is a defect of its own and not
 /// of this tree's subject (see the Plan 026 progress log).
 const KotlinRootsTree = struct {
-    const kotlin_closed_roots: []const []const u8 = &.{ "comp_a/src", "comp_b/src" };
+    // The generic recovery helpers discover these two declarations with @hasDecl.
+    pub const kotlin_closed_roots: []const []const u8 = &.{ "comp_a/src", "comp_b/src" };
     /// Units the change moves, as `{ from, to }`: their entities keep their
     /// ids and change only their path.
-    const moved = [_][2][]const u8{.{ "comp_a/src/Reader.kt", "comp_b/src/Reader.kt" }};
+    pub const moved = [_][2][]const u8{.{ "comp_a/src/Reader.kt", "comp_b/src/Reader.kt" }};
 
     const before = [_][2][]const u8{
         .{ "comp_a/src/Provider.kt", "package demo\nclass Token {\n    fun value(): String = \"a\"\n}\nfun work() {}\n" },

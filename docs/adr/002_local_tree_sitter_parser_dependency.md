@@ -4,7 +4,7 @@ doc_type: "adr"
 lifecycle: "accepted"
 status: "accepted"
 agent_action: "reference_for_context"
-updated: "2026-09-13"
+updated: "2026-12-04"
 ---
 
 # 002: Use Local Tree-sitter C Sources For Language Frontends
@@ -31,6 +31,16 @@ module.
 - The tree-sitter runtime comes from a local install prefix, discovered at
   configure time and overridable with `-Dtree-sitter-prefix=` or
   `SEMIDX_TREE_SITTER_PREFIX`. It is linked statically.
+- Treat `include/tree_sitter/api.h` and `lib/libtree-sitter.a` as a pair from
+  one tree-sitter installation. Resolve both from the same prefix and pass
+  that exact header file to the generator. An explicit incomplete prefix
+  fails, even if a default installation is present. The selected prefix must
+  contain the matching header and archive for the build target.
+- The setup script installs official `translate-c` at the revision in
+  `scripts/tree-sitter-translate-c.rev`, scoped to the selected Zig version.
+  The full build translates the selected header for the compilation target
+  and caches the generated module. The adapter imports it as
+  `tree_sitter_c`.
 - `build.zig.zon` declares no dependencies. Neither a build nor an index run
   fetches anything.
 - Exactly one module, `src/frontend/tree_sitter.zig`, sees the C ABI. It exposes
@@ -48,8 +58,8 @@ strategy.
 The plan for the first slice required parser dependencies to be local and
 explicit, and forbade replacing them with ad hoc regex parsing if setup proved
 awkward. Tree-sitter satisfies that: its generated parsers are plain C with no
-runtime service, its C ABI needs no binding generator from Zig, and the grammar
-checkouts this repository already pins were built for exactly this purpose.
+runtime service, and its C ABI can be translated from the installed header.
+The grammar checkouts this repository pins were built for this purpose.
 
 Two inputs were treated differently because they are differently available.
 Grammar sources are reproducible from pinned commits through a script that is
@@ -103,10 +113,9 @@ on lexing.
 
 ## Consequences
 
-- A clean checkout needs two local setup steps before `zig build test` can run:
-  `./scripts/setup-tree-sitter-grammars.sh`, and a tree-sitter runtime providing
-  `tree_sitter/api.h` and `libtree-sitter.a` under a discoverable prefix.
-  `zig build test-core` needs neither.
+- A clean checkout needs the grammar and translator setup script and a local
+  tree-sitter installation before `zig build test` can run.
+  `zig build test-core` runs independently of those parser inputs.
 - Grammar versions are whatever the setup script pins. Changing a pin can change
   fixture expectations, so a grammar bump is a change to verify, not a refresh.
 - The grammar ABI and the runtime ABI must stay compatible. A test asserts that
@@ -133,3 +142,6 @@ Evidence from the first slice, on Zig 0.16.0 with tree-sitter runtime 0.26.3:
 - Frontend tests show a cancelled parse producing an unavailable-analysis
   diagnostic with no entities, distinct from a parsed unit that confirms absence.
 - `zig build run -- <files>` indexes and queries with no service running.
+
+The [Zig 0.17.1 migration report](../reports/031_zig_0171_toolchain_migration_progress.md)
+records binding generation, incomplete-prefix checks and full-lane evidence.

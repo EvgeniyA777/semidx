@@ -681,7 +681,7 @@ pub const Scope = struct {
                 break :blk if (inv.opens_scope) .unclosed_unit else .closed;
             };
             if (blocker == .closed) continue;
-            if (worst == .closed or @intFromEnum(blocker) < @intFromEnum(worst)) worst = blocker;
+            if (worst == .closed or @backingInt(blocker) < @backingInt(worst)) worst = blocker;
         }
         return worst;
     }
@@ -847,7 +847,7 @@ fn removeUnit(list: *std.ArrayList(model.SourceUnitId), unit: model.SourceUnitId
 fn lessOptionalUnit(a: ?model.SourceUnitId, b: ?model.SourceUnitId) bool {
     const left = a orelse return false;
     const right = b orelse return true;
-    return @intFromEnum(left) < @intFromEnum(right);
+    return @backingInt(left) < @backingInt(right);
 }
 
 /// One exported Kotlin unit-inventory property used by `Upkeep` to compare

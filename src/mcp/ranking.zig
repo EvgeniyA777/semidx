@@ -430,7 +430,7 @@ test "serializeState stops appending once the next whole card would cross the ce
 test "serializeState rejects a query that alone does not fit, without an outbound attempt" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try testing.expectError(error.QueryTooLarge, serializeState(arena.allocator(), "x" ** 100, &.{}, 10));
+    try testing.expectError(error.QueryTooLarge, serializeState(arena.allocator(), &@as([100]u8, @splat('x')), &.{}, 10));
 }
 
 test "decide falls back to unavailable when no provider is configured" {

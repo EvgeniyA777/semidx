@@ -27,9 +27,8 @@ for the gate.
 
 ## Operation
 
-- Prerequisites are the ones `zig build` already needs: Zig 0.16.0, pinned
-  grammar sources, and a local tree-sitter runtime. After those are installed
-  the gate uses no network, no service, and no hosted client.
+- Use the [preview build prerequisites](local_preview.md#build). After setup
+  the gate runs locally with no network, service, or hosted client.
 - Every profile works in a temporary directory. The gate never edits the
   repository or `fixtures/`.
 - Every response and every exit is awaited for at most 30 seconds. On expiry the

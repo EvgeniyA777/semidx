@@ -56,9 +56,9 @@
 - This repository is `semidx`, defined by `ARCHITECTURE_CONSTITUTION.md`: an
   incrementally maintained semantic graph of a codebase, with search, agents,
   IDEs, and impact analysis as consumers.
-- The implementation language target is Zig 0.16.0
-  ([ADR 001](docs/adr/001_choose_zig_implementation_language.md)); do not assume
-  APIs from earlier or later Zig releases. `zig build test-core` runs the shared
+- Use the exact Zig version in [`.zigversion`](.zigversion) and follow the
+  [toolchain upgrade procedure](docs/agent-policy/tooling.md#upgrading-zig).
+  `zig build test-core` runs the shared
   core, `zig build test` runs the full lane, `zig build run -- <files>` runs the
   developer-only inspection command, `zig build mcp -- --root <dir>` starts the
   local MCP stdio preview, `zig build test-mcp` runs its tests and stdio smoke test,
@@ -66,7 +66,8 @@
   `zig build preview-gate` runs the habit loop gate over that copy and a fixture root.
   Frontends parse through local tree-sitter C sources
   ([ADR 002](docs/adr/002_local_tree_sitter_parser_dependency.md)):
-  `./scripts/setup-tree-sitter-grammars.sh` and a local tree-sitter runtime are
+  `./scripts/setup-tree-sitter-grammars.sh` prepares local grammars and the
+  binding generator. These and a local tree-sitter runtime are
   prerequisites for everything except `test-core`. No local service is required,
   and no build or index step uses the network.
 - What exists is the first vertical slice: an in-memory graph over Java,

@@ -1229,7 +1229,7 @@ const Upkeep = struct {
     }
 
     fn lessUnit(_: void, a: model.SourceUnitId, b: model.SourceUnitId) bool {
-        return @intFromEnum(a) < @intFromEnum(b);
+        return @backingInt(a) < @backingInt(b);
     }
 };
 

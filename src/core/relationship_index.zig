@@ -139,9 +139,9 @@ fn keySpace(assertions: []const model.Assertion, live_entity_ids: usize) usize {
     var highest: usize = live_entity_ids;
     for (assertions) |assertion| {
         const relationship = assertion.relationship() orelse continue;
-        highest = @max(highest, @as(usize, @intFromEnum(relationship.source)) + 1);
+        highest = @max(highest, @as(usize, @backingInt(relationship.source)) + 1);
         switch (relationship.target) {
-            .entity => |id| highest = @max(highest, @as(usize, @intFromEnum(id)) + 1),
+            .entity => |id| highest = @max(highest, @as(usize, @backingInt(id)) + 1),
             .designator => {},
         }
     }
@@ -149,12 +149,12 @@ fn keySpace(assertions: []const model.Assertion, live_entity_ids: usize) usize {
 }
 
 fn sourceKey(relationship: model.RelationshipClaim) ?usize {
-    return @intFromEnum(relationship.source);
+    return @backingInt(relationship.source);
 }
 
 fn targetKey(relationship: model.RelationshipClaim) ?usize {
     return switch (relationship.target) {
-        .entity => |id| @intFromEnum(id),
+        .entity => |id| @backingInt(id),
         .designator => null,
     };
 }

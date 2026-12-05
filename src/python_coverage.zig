@@ -22,10 +22,10 @@ pub const Summary = struct {
     calls_fact: usize = 0,
     refs_total: usize = 0,
     refs_fact: usize = 0,
-    buckets: [@typeInfo(Bucket).@"enum".fields.len]usize = @splat(0),
+    buckets: [@typeInfo(Bucket).@"enum".field_names.len]usize = @splat(0),
 
     pub fn count(self: Summary, bucket: Bucket) usize {
-        return self.buckets[@intFromEnum(bucket)];
+        return self.buckets[@backingInt(bucket)];
     }
 
     pub fn total(self: Summary) usize {
@@ -91,14 +91,14 @@ pub fn summarize(snapshot: *const core.Snapshot) Summary {
         switch (assertion.resolution) {
             .fact => {
                 if (kind == .calls) out.calls_fact += 1 else out.refs_fact += 1;
-                out.buckets[@intFromEnum(Bucket.fact)] += 1;
+                out.buckets[@backingInt(Bucket.fact)] += 1;
             },
             .unresolved => |u| {
                 const b = classifyExplanation(u.explanation);
-                out.buckets[@intFromEnum(b)] += 1;
+                out.buckets[@backingInt(b)] += 1;
             },
             else => {
-                out.buckets[@intFromEnum(Bucket.other_unresolved)] += 1;
+                out.buckets[@backingInt(Bucket.other_unresolved)] += 1;
             },
         }
     }

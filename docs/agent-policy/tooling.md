@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-12-03"
+updated: "2026-12-04"
 ---
 
 # Tooling Policy
@@ -159,9 +159,9 @@ edit carries a required safety step. The safety step is not optional.
 
 ## Runtime Budget For Repository Tooling
 
-Building, indexing, and querying require Zig 0.16.0 and a local tree-sitter, and
-nothing else. A tool that quietly widens what a contributor must install has
-changed the project's terms, not just its tooling.
+The core build uses the pinned Zig toolchain. The full build also uses the
+local parser inputs in [ADR 002](../adr/002_local_tree_sitter_parser_dependency.md).
+Network access is limited to explicit dependency setup.
 
 | Class | What it is | What it may require |
 | --- | --- | --- |
@@ -197,15 +197,13 @@ Two rules hold whatever the language:
 The implementation language is Zig
 ([ADR 001](../adr/001_choose_zig_implementation_language.md)).
 
-The target version is Zig 0.16.0 exactly, recorded in `.zigversion` and
-`build.zig.zon`. All Zig source, build scripts, examples, tests, and
-agent-generated changes must target Zig 0.16.0. Do not rely on code examples or
-standard-library APIs from earlier or later Zig releases unless they are checked
-against Zig 0.16.0.
+[`.zigversion`](../../.zigversion) records the exact target toolchain.
+The manifest minimum must agree. Check source, scripts, examples, and tests
+against that compiler and its standard library.
 
 | Need | What to use |
 | --- | --- |
-| Verify the selected toolchain | `./scripts/check-zig-version.sh` — fails unless `zig version` is exactly `0.16.0` and `build.zig.zon` agrees. |
+| Verify the selected toolchain | `./scripts/check-zig-version.sh` verifies the exact version and manifest agreement. |
 | Probe after a shared-core edit | `zig build test-core` — compiles and runs `src/core/` alone, with no parser dependency, so it is the fastest signal. |
 | Probe after any other code edit | `zig build test` — the full lane. Required before committing a change to a frontend, the adapter, `build.zig`, or a fixture. |
 | Syntax and formatting check | `zig fmt --check build.zig src tests`; drop `--check` to fix. |
@@ -214,12 +212,30 @@ against Zig 0.16.0.
 
 - The probe after a Zig edit is required, not optional. A compile error is cheap
   to find now and expensive to leave.
-- When using external examples, documentation, or memory for Zig APIs, first
-  verify that the API shape is valid on Zig 0.16.0.
+- When using external examples or documentation for Zig APIs, verify the API
+  against the compiler selected by `.zigversion`.
 - `zig build` fails loudly when the tree-sitter prerequisites are missing and
   names both override flags. Do not work around that message by editing
   `build.zig`; run `./scripts/setup-tree-sitter-grammars.sh` or point the flags
   at the right paths.
+
+### Upgrading Zig
+
+1. Record a baseline on the old compiler and read the target release notes for
+   source, standard-library, build, and behavior changes. Validate the selected
+   official toolchain and update `.zigversion` and the manifest together.
+2. Check the pinned [binding generator](../../scripts/tree-sitter-translate-c.rev)
+   against the new compiler. Run the setup script with the new compiler.
+   Apply [ADR 002](../adr/002_local_tree_sitter_parser_dependency.md) when
+   touching parser inputs. Check the effective header and linked archive paths
+   and expect an incomplete explicit prefix to fail.
+3. Run the version guard, the parser-free core lane, the full lane with a cold
+   build cache and no network, the MCP stdio lane, and the preview gate. Compile
+   the default install and any developer targets with migrated code. Check
+   formatting and the release optimization lane. Record the compiler, runtime,
+   platform and evidence in the migration report.
+4. Update live setup references and `MEMORY.md`. Keep historical reports and
+   release notes tied to the toolchains on which they were produced.
 
 ## Elixir Frontend Addendum
 

@@ -82,8 +82,9 @@ fn countParam(comptime name: []const u8, comptime default: u32, comptime maximum
 
 fn choiceParam(comptime E: type, comptime name: []const u8, comptime default: ?E, comptime description: ?[]const u8) Param {
     const values = comptime values: {
-        var list: [std.meta.fields(E).len][]const u8 = undefined;
-        for (std.meta.fields(E), &list) |field, *value| value.* = field.name;
+        const names = @typeInfo(E).@"enum".field_names;
+        var list: [names.len][]const u8 = undefined;
+        for (names, &list) |field_name, *value| value.* = field_name;
         break :values list;
     };
     return .{
@@ -377,9 +378,9 @@ pub const Context = struct {
     /// `semidx_health` is only ever invoked after a preflight that found
     /// `in_sync`, so `working_copy_status` is `out_of_date` or `scan_failed`
     /// only in a health result.
-    source_state_id: []const u8 = "0" ** 64,
+    source_state_id: []const u8 = &@as([64]u8, @splat('0')),
     working_copy_status: WorkingCopyStatus = .in_sync,
-    observed_source_state_id: ?[]const u8 = "0" ** 64,
+    observed_source_state_id: ?[]const u8 = &@as([64]u8, @splat('0')),
     /// Authenticates the cursors this process issues. Revision numbers start
     /// again in a new process, and a client may hand back anything, so a
     /// cursor is honored only when it verifies under this key.
@@ -497,7 +498,7 @@ fn resolutionMatches(arg: ResolutionArg, resolution: model.Resolution) bool {
 fn Args(comptime tool: Tool) type {
     return struct {
         const Self = @This();
-        const params = definitions[@intFromEnum(tool)].params;
+        const params = definitions[@backingInt(tool)].params;
 
         ctx: *Context,
         map: ?ObjectMap,
@@ -576,7 +577,7 @@ fn Args(comptime tool: Tool) type {
                 else => return self.ctx.fail("argument \"{s}\" must be an integer", .{name}),
             };
             if (n < 0 or n > std.math.maxInt(u32)) return self.ctx.fail("argument \"{s}\" is not an entity id", .{name});
-            return @enumFromInt(@as(u32, @intCast(n)));
+            return @fromBackingInt(@intCast(@as(u32, @intCast(n))));
         }
 
         /// A choice read as `E`, whose tag names must be the declared values.
@@ -584,7 +585,7 @@ fn Args(comptime tool: Tool) type {
         fn choice(self: Self, comptime E: type, comptime name: []const u8) Error!(if (declared(name, .choice).type.choice.default == null) ?E else E) {
             const declaration = comptime declared(name, .choice).type.choice;
             comptime {
-                const tags = std.meta.fieldNames(E);
+                const tags = @typeInfo(E).@"enum".field_names;
                 if (tags.len != declaration.values.len) @compileError("\"" ++ name ++ "\" is not declared with the values of " ++ @typeName(E));
                 for (tags, declaration.values) |tag, declared_value| {
                     if (!std.mem.eql(u8, tag, declared_value)) @compileError("\"" ++ name ++ "\" is not declared with the values of " ++ @typeName(E));
@@ -695,7 +696,7 @@ const Cursor = struct {
 
     fn encode(self: Cursor, arena: Allocator, key: *const Key) Allocator.Error![]const u8 {
         const signed = try arena.alloc(u8, header_bytes + self.arguments.len + Mac.mac_length);
-        signed[0] = @intFromEnum(self.tool);
+        signed[0] = @backingInt(self.tool);
         std.mem.writeInt(u64, signed[1..9], self.revision, .little);
         std.mem.writeInt(u64, signed[9..17], self.position, .little);
         std.mem.writeInt(u32, signed[17..21], @intCast(self.arguments.len), .little);
@@ -725,7 +726,7 @@ const Cursor = struct {
         const arguments_len = std.mem.readInt(u32, body[17..21], .little);
         if (body.len - header_bytes != arguments_len) return null;
         return .{
-            .tool = @enumFromInt(body[0]),
+            .tool = @fromBackingInt(@intCast(body[0])),
             .revision = std.mem.readInt(u64, body[1..9], .little),
             .position = std.math.cast(usize, std.mem.readInt(u64, body[9..17], .little)) orelse return null,
             .arguments = body[header_bytes..],
@@ -768,7 +769,7 @@ fn canonicalArguments(comptime tool: Tool, map: ?ObjectMap, arena: Allocator) Al
     };
 
     var out: std.ArrayList(u8) = .empty;
-    inline for (definitions[@intFromEnum(tool)].params) |param| {
+    inline for (definitions[@backingInt(tool)].params) |param| {
         const paged = comptime std.mem.eql(u8, param.name, "cursor") or std.mem.eql(u8, param.name, "limit") or
             std.mem.eql(u8, param.name, "max_response_bytes");
         if (!paged) {
@@ -966,7 +967,7 @@ fn writeUnitRef(ctx: *Context, s: *Stringify, id: model.SourceUnitId, detail: De
     try s.beginObject();
     if (detail == .full) {
         try s.objectField("id");
-        try s.write(@intFromEnum(id));
+        try s.write(@backingInt(id));
     }
     try s.objectField("path");
     if (ctx.snapshot.unit(id)) |view| try protocol.writeString(s, view.path) else try s.write(null);
@@ -977,7 +978,7 @@ pub fn writeUnit(ctx: *Context, s: *Stringify, view: semidx.core.graph.SourceUni
     _ = ctx;
     try s.beginObject();
     try s.objectField("id");
-    try s.write(@intFromEnum(view.id));
+    try s.write(@backingInt(view.id));
     try s.objectField("path");
     try protocol.writeString(s, view.path);
     try s.objectField("language");
@@ -986,7 +987,7 @@ pub fn writeUnit(ctx: *Context, s: *Stringify, view: semidx.core.graph.SourceUni
     try s.write(@tagName(view.analysis()));
     if (detail == .compact) return s.endObject();
     try s.objectField("file_entity_id");
-    try s.write(@intFromEnum(view.entity));
+    try s.write(@backingInt(view.entity));
     try s.objectField("content_revision");
     try s.write(view.content_revision);
     try s.objectField("analysis_revision");
@@ -1042,7 +1043,7 @@ const EntityShape = enum {
 fn writeEntity(ctx: *Context, s: *Stringify, entity: model.Entity, shape: EntityShape) Error!void {
     try s.beginObject();
     try s.objectField("id");
-    try s.write(@intFromEnum(entity.id));
+    try s.write(@backingInt(entity.id));
     if (shape == .id) return s.endObject();
     if (shape != .listed) {
         try s.objectField("kind");
@@ -1079,7 +1080,7 @@ fn writeEntity(ctx: *Context, s: *Stringify, entity: model.Entity, shape: Entity
             try s.beginObject();
             if (detail == .full) {
                 try s.objectField("assertion_id");
-                try s.write(@intFromEnum(assertion.id));
+                try s.write(@backingInt(assertion.id));
             }
             try s.objectField("resolution");
             try writeResolution(s, assertion.resolution, detail);
@@ -1124,7 +1125,7 @@ fn writeEntityRef(ctx: *Context, s: *Stringify, id: model.EntityId, shape: Entit
     // A stale relationship may name an entity that has since been withdrawn.
     try s.beginObject();
     try s.objectField("id");
-    try s.write(@intFromEnum(id));
+    try s.write(@backingInt(id));
     try s.objectField("present_in_snapshot");
     try s.write(false);
     try s.endObject();
@@ -1165,7 +1166,7 @@ fn writeMention(ctx: *Context, s: *Stringify, assertion: model.Assertion, detail
     const relationship = assertion.relationship().?;
     try s.beginObject();
     try s.objectField("assertion_id");
-    try s.write(@intFromEnum(assertion.id));
+    try s.write(@backingInt(assertion.id));
     try s.objectField("kind");
     try s.write(@tagName(relationship.kind));
     try s.objectField("source");
@@ -1200,7 +1201,7 @@ fn writeRelationship(ctx: *Context, s: *Stringify, assertion: model.Assertion, d
     };
     try s.beginObject();
     try s.objectField("assertion_id");
-    try s.write(@intFromEnum(assertion.id));
+    try s.write(@backingInt(assertion.id));
     if (direction) |value| {
         try s.objectField("direction");
         try s.write(value);
@@ -1209,7 +1210,7 @@ fn writeRelationship(ctx: *Context, s: *Stringify, assertion: model.Assertion, d
         try s.objectField("distance");
         try s.write(found.distance);
         try s.objectField("from");
-        try s.write(@intFromEnum(found.from));
+        try s.write(@backingInt(found.from));
     }
     try s.objectField("kind");
     try s.write(@tagName(relationship.kind));
@@ -1759,7 +1760,7 @@ fn selectTargets(ctx: *Context, args: anytype, freshness: ?model.Freshness, allo
             return ctx.fail("give either entity_id or name/path/language, not both", .{});
         }
         const entity = ctx.snapshot.entityById(entity_id) orelse
-            return ctx.fail("no entity with id {d} in snapshot revision {d}", .{ @intFromEnum(entity_id), ctx.snapshot.revision });
+            return ctx.fail("no entity with id {d} in snapshot revision {d}", .{ @backingInt(entity_id), ctx.snapshot.revision });
         try targets.append(ctx.arena, entity);
         return targets.items;
     }
@@ -2034,7 +2035,7 @@ pub fn context(ctx: *Context, s: *Stringify, arguments: ?ObjectMap) Error!void {
             try s.objectField("kind");
             try s.write(@tagName(event.kind));
             try s.objectField("replacement_entity_id");
-            if (event.replacement) |replacement| try s.write(@intFromEnum(replacement)) else try s.write(null);
+            if (event.replacement) |replacement| try s.write(@backingInt(replacement)) else try s.write(null);
             try s.objectField("reason");
             try protocol.writeString(s, event.reason);
             try s.objectField("revision");

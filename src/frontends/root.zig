@@ -137,7 +137,7 @@ pub const Analyzer = struct {
     }
 
     fn parserFor(self: *Analyzer, language: model.Language) ts.Error!*ts.Parser {
-        const slot = &self.parsers[@intFromEnum(language)];
+        const slot = &self.parsers[@backingInt(language)];
         if (slot.* == null) slot.* = try ts.Parser.init(grammarFor(language));
         return &slot.*.?;
     }
@@ -1172,7 +1172,7 @@ test "a zig unit analyzed without a graph establishes no import alias" {
     defer analyzer.deinit();
 
     const input: contract.FrontendInput = .{ .unit = .{
-        .id = @enumFromInt(0),
+        .id = @fromBackingInt(@intCast(0)),
         .path = "main.zig",
         .language = .zig,
         .bytes = "const wire = @import(\"wire.zig\");\nfn run() void {}\n",
@@ -1498,8 +1498,8 @@ test "reader hints remember the pair and the class, and answer for both" {
     var members = java_members.Members.init(testing.allocator);
     defer members.deinit();
 
-    const caller: model.SourceUnitId = @enumFromInt(1);
-    const other: model.SourceUnitId = @enumFromInt(2);
+    const caller: model.SourceUnitId = @fromBackingInt(@intCast(1));
+    const other: model.SourceUnitId = @fromBackingInt(@intCast(2));
     try members.noteReader(caller, "Util", "make");
     try members.noteReader(other, "Util", "keep");
     // Noting the same pair twice does not make two readers of one unit.
@@ -2851,7 +2851,7 @@ test "python P2-1: allocation failure during class member indexing has no double
         \\
     ;
     const input: contract.FrontendInput = .{ .unit = .{
-        .id = @enumFromInt(1),
+        .id = @fromBackingInt(@intCast(1)),
         .path = "oom.py",
         .language = .python,
         .bytes = src,
@@ -4252,7 +4252,7 @@ fn analyzeElixirWithAllocator(gpa: std.mem.Allocator, input: contract.FrontendIn
 
 test "elixir releases partially collected clause runs on allocation failure" {
     const input: contract.FrontendInput = .{ .unit = .{
-        .id = @enumFromInt(0),
+        .id = @fromBackingInt(@intCast(0)),
         .language = .elixir,
         .path = "probe.ex",
         .bytes =
@@ -5861,10 +5861,10 @@ test "elixir indexes multi-target defimpl with per-target REFERENCES, identity s
                 }
                 gpa.free(pairs);
             }
-            var builder = core.contract.BatchBuilder.init(gpa, @enumFromInt(1), elixir.capabilities);
+            var builder = core.contract.BatchBuilder.init(gpa, @fromBackingInt(@intCast(1)), elixir.capabilities);
             defer builder.deinit();
             try elixir.analyze(&builder, .{ .unit = .{
-                .id = @enumFromInt(1),
+                .id = @fromBackingInt(@intCast(1)),
                 .path = "lib/oom.ex",
                 .language = .elixir,
                 .bytes = src,

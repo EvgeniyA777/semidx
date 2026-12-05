@@ -931,7 +931,7 @@ fn testBatch(source: []const u8) !contract.BatchBuilder {
     defer parser.deinit();
     var tree = try parser.parse(source, null);
     defer tree.deinit();
-    const unit: contract.SourceUnit = .{ .id = @enumFromInt(1), .path = "Sample.swift", .language = .swift, .bytes = source };
+    const unit: contract.SourceUnit = .{ .id = @fromBackingInt(@intCast(1)), .path = "Sample.swift", .language = .swift, .bytes = source };
     var builder = contract.BatchBuilder.init(testing.allocator, unit.id, capabilities);
     errdefer builder.deinit();
     try analyze(&builder, .{ .unit = unit }, tree);

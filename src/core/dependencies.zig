@@ -174,7 +174,7 @@ fn contains(haystack: []const SourceUnitId, needle: SourceUnitId) bool {
 const testing = std.testing;
 
 fn id(value: u32) SourceUnitId {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn declare(deps: *Dependencies, dependent: u32, provider: u32) !void {

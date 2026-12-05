@@ -264,7 +264,7 @@ pub fn main(init: std.process.Init) !void {
 
     const kinds = std.enums.values(model.RelationshipKind);
     const categories = std.enums.values(model.ResolutionCategory);
-    var totals = [_][3]usize{[_]usize{0} ** 3} ** 8;
+    var totals: [8][3]usize = @splat(@splat(0));
 
     const families = familiesFor(options.language);
     var family_counts = try gpa.alloc(usize, families.len);
@@ -279,8 +279,8 @@ pub fn main(init: std.process.Init) !void {
         var outgoing = snapshot.relationships(.{ .source = definition.id });
         while (outgoing.next()) |claim| {
             claims += 1;
-            const kind = @intFromEnum(claim.claim.relationship.kind);
-            const category = @intFromEnum(claim.resolution.category());
+            const kind = @backingInt(claim.claim.relationship.kind);
+            const category = @backingInt(claim.resolution.category());
             totals[kind][category] += 1;
             if (claim.claim.relationship.kind != .calls) continue;
             const explanation = switch (claim.resolution) {
@@ -309,13 +309,13 @@ pub fn main(init: std.process.Init) !void {
     try out.print("{s:<14} {s:<12} {s:>8}\n", .{ "kind", "resolution", "count" });
     for (kinds) |kind| {
         for (categories) |category| {
-            const count = totals[@intFromEnum(kind)][@intFromEnum(category)];
+            const count = totals[@backingInt(kind)][@backingInt(category)];
             if (count == 0) continue;
             try out.print("{s:<14} {s:<12} {d:>8}\n", .{ @tagName(kind), @tagName(category), count });
         }
     }
 
-    const unresolved_calls = totals[@intFromEnum(model.RelationshipKind.calls)][@intFromEnum(model.ResolutionCategory.unresolved)];
+    const unresolved_calls = totals[@backingInt(model.RelationshipKind.calls)][@backingInt(model.ResolutionCategory.unresolved)];
     try out.print("\nUnresolved `calls` by reason family: {d}\n\n", .{unresolved_calls});
     try out.print("{s:<28} {s:>8}\n", .{ "family", "count" });
     var counted: usize = 0;

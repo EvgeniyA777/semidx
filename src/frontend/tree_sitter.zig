@@ -11,9 +11,7 @@
 
 const std = @import("std");
 
-const c = @cImport({
-    @cInclude("tree_sitter/api.h");
-});
+const c = @import("tree_sitter_c");
 
 extern fn tree_sitter_java() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_clojure() callconv(.c) *const c.TSLanguage;
@@ -531,11 +529,13 @@ test "the local elixir grammar parses heredocs, sigils, and expected node shapes
 }
 
 test "the grammars and the runtime agree on the parser ABI" {
-    try testing.expect(Grammar.java.abiVersion() <= runtime_abi_version);
-    try testing.expect(Grammar.clojure.abiVersion() <= runtime_abi_version);
-    try testing.expect(Grammar.zig.abiVersion() <= runtime_abi_version);
-    try testing.expect(Grammar.python.abiVersion() <= runtime_abi_version);
-    try testing.expect(Grammar.elixir.abiVersion() <= runtime_abi_version);
+    for (std.enums.values(Grammar)) |grammar| {
+        const abi = grammar.abiVersion();
+        try testing.expect(abi >= c.TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION);
+        try testing.expect(abi <= runtime_abi_version);
+        var parser = try Parser.init(grammar);
+        parser.deinit();
+    }
     try testing.expectEqual(@as(u32, 14), Grammar.kotlin.abiVersion());
 }
 
