@@ -318,11 +318,11 @@ documents that own history, rationale, and evidence.
 
 ## Near-Term Priorities
 
-- The project is on the adoption track: work is chosen because it moves semidx
-  toward the audience named in
-  [the adoption strategy](docs/design/002_product_adoption_strategy.md), not
-  because it improves semidx's view of itself. Dogfood-only coverage such as
-  [006](docs/followups/006_zig_cross_unit_and_member_calls.md) sits behind that.
+- Finish [Plan 032](docs/plans/032_bounded_call_paths_for_impact_analysis.md),
+  then build the application's first end-to-end workflow for explaining a call
+  path. Prioritize indexer improvements by gaps that repeatedly block real work
+  in that workflow. Follow [the adoption strategy](docs/design/002_product_adoption_strategy.md)
+  and keep dogfood-only coverage such as [006](docs/followups/006_zig_cross_unit_and_member_calls.md) behind application needs.
 - [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python),
   [Plans 019](docs/plans/019_minimal_elixir_frontend.md)/[022](docs/plans/022_elixir_cross_unit_calls_and_module_narrowings.md)/[023](docs/plans/023_elixir_exunit_open_imports_captures_and_protocols.md)/[024](docs/plans/024_elixir_behaviours_kernel_except_and_multi_target_defimpl.md)
   (Elixir; [024 log](docs/reports/024_elixir_behaviours_kernel_except_and_multi_target_defimpl_progress.md)),

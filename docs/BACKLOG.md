@@ -2,7 +2,9 @@
 
 For the current queues, run `./scripts/docs-active.sh` from the repository root.
 The command lists unfinished plans, proposed ADRs, open follow-ups, and ideas.
-[MEMORY.md](../MEMORY.md#near-term-priorities) owns current project priorities.
+The delivery order is Plan 032, the first end-to-end application workflow,
+then indexer improvements driven by that workflow.
+[Current priorities](../MEMORY.md#near-term-priorities)
 
 | Looking for | Open |
 | --- | --- |
