@@ -2,7 +2,7 @@
 title: "Explain impact with bounded call paths"
 doc_type: "adr"
 lifecycle: "active"
-status: "proposed"
+status: "accepted"
 agent_action: "reference_for_context"
 updated: "2026-12-05"
 ---

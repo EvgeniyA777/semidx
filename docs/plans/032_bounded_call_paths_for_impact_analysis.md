@@ -207,12 +207,11 @@ before retrying.
 
 ## Stages
 
-1. **Review the preview decision.** Confirm the proposed ADR and register state
+1. **Review the preview decision.** Verify ADR 027's acceptance and register entry
    and run the [Plan Readiness Gate](../agent-policy/documentation.md#plan-readiness-gate).
    At execution start open the progress log and record the starting commit,
-   ruling on the proposed ADR, and any overlapping edits. Begin traversal work
-   once the ADR is accepted. If review changes a contract decision, update the
-   ADR and this plan together before executing the affected stage.
+   ADR acceptance, and any overlapping edits. If review changes a contract
+   decision, update the ADR and this plan together before the affected stage.
 2. **Prove bounded search.** Implement the traversal and the narrow iterator
    support if needed. Exercise graph shape, eligibility, shortest length,
    duplicates, cycles and work bounds on synthetic snapshots. Include a graph
