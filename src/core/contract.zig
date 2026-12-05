@@ -259,12 +259,12 @@ test "a batch reporting unavailable analysis is not an empty result" {
         .coverage_note = "fixture scope only",
     };
 
-    var empty = BatchBuilder.init(testing.allocator, @enumFromInt(0), capabilities);
+    var empty = BatchBuilder.init(testing.allocator, @fromBackingInt(@intCast(0)), capabilities);
     defer empty.deinit();
     try testing.expectEqual(@as(usize, 0), empty.batch().entities.len);
     try testing.expect(!empty.batch().hasBlockingDiagnostic());
 
-    var failed = BatchBuilder.init(testing.allocator, @enumFromInt(0), capabilities);
+    var failed = BatchBuilder.init(testing.allocator, @fromBackingInt(@intCast(0)), capabilities);
     defer failed.deinit();
     try failed.addDiagnostic(.analysis_unavailable, "no parser for this unit");
     try testing.expectEqual(@as(usize, 0), failed.batch().entities.len);
@@ -279,7 +279,7 @@ test "an unsupported construct does not make the rest of the batch unavailable" 
         .relationship_kinds = &.{.defines},
         .coverage_note = "fixture scope only",
     };
-    var builder = BatchBuilder.init(testing.allocator, @enumFromInt(0), capabilities);
+    var builder = BatchBuilder.init(testing.allocator, @fromBackingInt(@intCast(0)), capabilities);
     defer builder.deinit();
     try builder.addDiagnostic(.unsupported_construct, "defmacro is outside fixture coverage");
     try testing.expect(!builder.batch().hasBlockingDiagnostic());

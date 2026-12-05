@@ -9,10 +9,9 @@ Use this skill when a task executes or updates a documented staged plan.
 
 ## Durable Logs
 
-- Store durable progress logs under root `reports/` unless the plan names
-  another location.
-- Follow `RULES.md` documentation rules for frontmatter, lifecycle, status, and
-  English-only committed text.
+- Follow the Progress Logs and Frontmatter sections of
+  `docs/agent-policy/documentation.md` for location, frontmatter, lifecycle,
+  status, plan/log status agreement, and English-only committed text.
 - Create or update the companion log before or during the first implementation
   stage.
 - Keep log updates in the same coherent commit as the implementation or
@@ -31,6 +30,14 @@ Use this skill when a task executes or updates a documented staged plan.
 
 Do not paste chat transcripts, hidden reasoning, raw tool traces, secrets,
 credentials, or unbounded logs.
+
+When a long task needs a fresh context, use the nearest natural stopping
+point, such as a reproduced failure or a verified stage. In the existing
+handoff, name the last observation, the question still open, and the next
+command or file that can answer it. If a plausible approach was ruled out,
+include the evidence so the next session can skip that investigation. On
+resume, compare the recorded revision and relevant working files with the
+current checkout before reusing the result.
 
 ## Closure
 

@@ -19,7 +19,7 @@ pub const EntityId = enum(u32) {
     _,
 
     pub fn index(self: EntityId) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -31,7 +31,7 @@ pub const SourceUnitId = enum(u32) {
     _,
 
     pub fn index(self: SourceUnitId) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -41,6 +41,10 @@ pub const Language = enum {
     java,
     clojure,
     zig,
+    python,
+    elixir,
+    kotlin,
+    swift,
 
     pub fn tag(self: Language) []const u8 {
         return @tagName(self);
@@ -494,7 +498,7 @@ pub fn validateIdentityEvidence(identity: IdentityEvidence) ValidationError!void
 
 const testing = std.testing;
 
-const test_unit: SourceUnitId = @enumFromInt(0);
+const test_unit: SourceUnitId = @fromBackingInt(@intCast(0));
 const test_range: SourceRange = .{
     .start_byte = 10,
     .end_byte = 20,
@@ -509,20 +513,20 @@ const test_producer: Producer = .{ .name = "frontend.java", .version = "slice-00
 fn relationshipTo(target: Target) Claim {
     return .{ .relationship = .{
         .kind = .calls,
-        .source = @enumFromInt(0),
+        .source = @fromBackingInt(@intCast(0)),
         .target = target,
     } };
 }
 
 test "an assertion without a producer is rejected" {
     try testing.expectError(error.MissingProducerName, validateAssertion(
-        relationshipTo(.{ .entity = @enumFromInt(1) }),
+        relationshipTo(.{ .entity = @fromBackingInt(@intCast(1)) }),
         .{ .name = "", .version = "slice-001" },
         test_evidence,
         .{ .fact = .{ .method = "same-container name match" } },
     ));
     try testing.expectError(error.MissingProducerVersion, validateAssertion(
-        relationshipTo(.{ .entity = @enumFromInt(1) }),
+        relationshipTo(.{ .entity = @fromBackingInt(@intCast(1)) }),
         .{ .name = "frontend.java", .version = "" },
         test_evidence,
         .{ .fact = .{ .method = "same-container name match" } },
@@ -531,7 +535,7 @@ test "an assertion without a producer is rejected" {
 
 test "an assertion without source evidence text is rejected" {
     try testing.expectError(error.MissingEvidenceText, validateAssertion(
-        relationshipTo(.{ .entity = @enumFromInt(1) }),
+        relationshipTo(.{ .entity = @fromBackingInt(@intCast(1)) }),
         test_producer,
         .{ .unit = test_unit, .range = test_range, .text = "" },
         .{ .fact = .{ .method = "same-container name match" } },
@@ -540,7 +544,7 @@ test "an assertion without source evidence text is rejected" {
 
 test "a resolution without its explanation is rejected" {
     try testing.expectError(error.MissingResolutionMethod, validateAssertion(
-        relationshipTo(.{ .entity = @enumFromInt(1) }),
+        relationshipTo(.{ .entity = @fromBackingInt(@intCast(1)) }),
         test_producer,
         test_evidence,
         .{ .fact = .{ .method = "" } },
@@ -576,7 +580,7 @@ test "an unresolved target cannot be presented as a fact" {
 
 test "a resolved target cannot claim its target is missing" {
     try testing.expectError(error.ResolvedTargetMarkedUnresolved, validateAssertion(
-        relationshipTo(.{ .entity = @enumFromInt(1) }),
+        relationshipTo(.{ .entity = @fromBackingInt(@intCast(1)) }),
         test_producer,
         test_evidence,
         .{ .unresolved = .{ .missing = .target_entity, .explanation = "not in fixture scope" } },
@@ -651,7 +655,7 @@ test "identity evidence is not an entity id" {
         .container_path = &.{},
     };
     var b = a;
-    b.scope = .{ .unit = @enumFromInt(1) };
+    b.scope = .{ .unit = @fromBackingInt(@intCast(1)) };
     try testing.expect(!a.corresponds(b));
     try testing.expect(!a.sameSlot(b));
 }
@@ -660,10 +664,10 @@ test "a scope is an allocated identity, not a location" {
     // Two units may sit at the same relative path under different roots. They
     // are different units, so entities in them do not correspond, and no
     // rewriting of paths can make them.
-    const first: Scope = .{ .unit = @enumFromInt(0) };
-    const second: Scope = .{ .unit = @enumFromInt(1) };
+    const first: Scope = .{ .unit = @fromBackingInt(@intCast(0)) };
+    const second: Scope = .{ .unit = @fromBackingInt(@intCast(1)) };
     try testing.expect(!first.eql(second));
-    try testing.expect(first.eql(.{ .unit = @enumFromInt(0) }));
+    try testing.expect(first.eql(.{ .unit = @fromBackingInt(@intCast(0)) }));
     try testing.expect(!first.eql(.repository));
     const root: Scope = .repository;
     try testing.expect(root.eql(.repository));
@@ -698,7 +702,7 @@ test "a relationship without source evidence is rejected" {
     // A source container that is not observed at a range inside a source unit
     // is the one claim allowed to omit evidence.
     try validateAssertion(
-        .{ .entity_exists = @enumFromInt(0) },
+        .{ .entity_exists = @fromBackingInt(@intCast(0)) },
         .{ .name = "source-ingestion", .version = "slice-001" },
         null,
         .{ .fact = .{ .method = "indexed source tree root" } },

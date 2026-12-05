@@ -11,13 +11,15 @@
 
 const std = @import("std");
 
-const c = @cImport({
-    @cInclude("tree_sitter/api.h");
-});
+const c = @import("tree_sitter_c");
 
 extern fn tree_sitter_java() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_clojure() callconv(.c) *const c.TSLanguage;
 extern fn tree_sitter_zig() callconv(.c) *const c.TSLanguage;
+extern fn tree_sitter_python() callconv(.c) *const c.TSLanguage;
+extern fn tree_sitter_elixir() callconv(.c) *const c.TSLanguage;
+extern fn tree_sitter_kotlin() callconv(.c) *const c.TSLanguage;
+extern fn tree_sitter_swift() callconv(.c) *const c.TSLanguage;
 
 pub const Error = error{
     /// The grammar could not be assigned, which in practice means the grammar
@@ -32,12 +34,20 @@ pub const Grammar = enum {
     java,
     clojure,
     zig,
+    python,
+    elixir,
+    kotlin,
+    swift,
 
     fn language(self: Grammar) *const c.TSLanguage {
         return switch (self) {
             .java => tree_sitter_java(),
             .clojure => tree_sitter_clojure(),
             .zig => tree_sitter_zig(),
+            .python => tree_sitter_python(),
+            .elixir => tree_sitter_elixir(),
+            .kotlin => tree_sitter_kotlin(),
+            .swift => tree_sitter_swift(),
         };
     }
 
@@ -311,6 +321,27 @@ test "the local zig grammar parses through the adapter" {
     try testing.expectEqualStrings("greet", function.childByFieldName("name").?.text(source));
 }
 
+test "the local python grammar parses indentation through its external scanner" {
+    var parser = try Parser.init(.python);
+    defer parser.deinit();
+
+    // Only the external scanner emits the indent and dedent tokens that close
+    // `greet`'s body before `salute`; without it this source does not parse.
+    const source = "class Greeter:\n    def greet(self):\n        return 1\n\n    def salute(self):\n        pass\n";
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+
+    const root = tree.root();
+    try testing.expect(!root.hasError());
+    try testing.expectEqualStrings("module", root.kind());
+
+    const class = root.namedChild(0).?;
+    try testing.expectEqualStrings("class_definition", class.kind());
+    const body = class.childByFieldName("body").?;
+    try testing.expectEqual(@as(u32, 2), body.namedChildCount());
+    try testing.expectEqualStrings("salute", body.namedChild(1).?.childByFieldName("name").?.text(source));
+}
+
 test "anonymous tokens are reachable where named children skip them" {
     var parser = try Parser.init(.zig);
     defer parser.deinit();
@@ -406,8 +437,265 @@ test "one parser parses successive contents of the same unit independently" {
     );
 }
 
+test "the local elixir grammar parses heredocs, sigils, and expected node shapes through its external scanner" {
+    var parser = try Parser.init(.elixir);
+    defer parser.deinit();
+
+    // Heredocs and sigil content are scanned by `src/scanner.c`; without it
+    // this source fails to parse. This also pins the node shapes the Elixir
+    // frontend relies on (Plan 019 Stage 1).
+    const source =
+        \\defmodule Demo do
+        \\  @doc """
+        \\  heredoc line
+        \\  """
+        \\  def run(a, b \\ 1) when is_integer(a) do
+        \\    _ = ~c"sigil"
+        \\    _ = a |> inc()
+        \\    _ = Mod.fun
+        \\    _ = Mod.fun()
+        \\    _ = f.(a)
+        \\    _ = &inc(&1)
+        \\    opts[:key]
+        \\  end
+        \\end
+        \\
+    ;
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+
+    const root = tree.root();
+    try testing.expect(!root.hasError());
+    try testing.expectEqualStrings("source", root.kind());
+
+    const module_call = root.namedChild(0).?;
+    try testing.expectEqualStrings("call", module_call.kind());
+    try testing.expectEqualStrings("defmodule", module_call.childByFieldName("target").?.text(source));
+    const module_args = module_call.namedChild(1).?;
+    try testing.expectEqualStrings("arguments", module_args.kind());
+    try testing.expectEqualStrings("alias", module_args.namedChild(0).?.kind());
+    const do_block = module_call.namedChild(2).?;
+    try testing.expectEqualStrings("do_block", do_block.kind());
+
+    // `@doc """..."""` is a unary_operator with `@` and a string heredoc inside.
+    const doc_attr = do_block.namedChild(0).?;
+    try testing.expectEqualStrings("unary_operator", doc_attr.kind());
+    try testing.expectEqualStrings("@", doc_attr.childByFieldName("operator").?.text(source));
+
+    // `def run(a, b \\ 1) when is_integer(a) do ... end`
+    const def_call = do_block.namedChild(1).?;
+    try testing.expectEqualStrings("call", def_call.kind());
+    const def_args = def_call.namedChild(1).?;
+    const guard_op = def_args.namedChild(0).?;
+    try testing.expectEqualStrings("binary_operator", guard_op.kind());
+    try testing.expectEqualStrings("when", guard_op.childByFieldName("operator").?.text(source));
+    const head_call = guard_op.childByFieldName("left").?;
+    try testing.expectEqualStrings("call", head_call.kind());
+    const head_args = head_call.namedChild(1).?;
+    const default_op = head_args.namedChild(1).?;
+    try testing.expectEqualStrings("binary_operator", default_op.kind());
+    try testing.expectEqualStrings("\\\\", default_op.childByFieldName("operator").?.text(source));
+
+    const body = def_call.namedChild(2).?;
+    try testing.expectEqualStrings("do_block", body.kind());
+    // `_ = ~c"sigil"` -> right is `sigil`
+    try testing.expectEqualStrings("sigil", body.namedChild(0).?.childByFieldName("right").?.kind());
+    // `_ = a |> inc()` -> right is `binary_operator` with `|>`
+    const pipe_op = body.namedChild(1).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("binary_operator", pipe_op.kind());
+    try testing.expectEqualStrings("|>", pipe_op.childByFieldName("operator").?.text(source));
+    // `_ = Mod.fun` -> call with dot target and no arguments child
+    const remote_no_parens = body.namedChild(2).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("call", remote_no_parens.kind());
+    try testing.expectEqual(@as(u32, 1), remote_no_parens.namedChildCount());
+    try testing.expectEqualStrings("dot", remote_no_parens.childByFieldName("target").?.kind());
+    // `_ = Mod.fun()` -> call with dot target and an arguments child
+    const remote_parens = body.namedChild(3).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("call", remote_parens.kind());
+    try testing.expectEqual(@as(u32, 2), remote_parens.namedChildCount());
+    try testing.expectEqualStrings("arguments", remote_parens.namedChild(1).?.kind());
+    // `_ = f.(a)` -> anonymous call whose dot target has left only
+    const anon_call = body.namedChild(4).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("call", anon_call.kind());
+    const anon_dot = anon_call.childByFieldName("target").?;
+    try testing.expectEqualStrings("dot", anon_dot.kind());
+    try testing.expect(anon_dot.childByFieldName("right") == null);
+    // `_ = &inc(&1)` -> unary_operator `&`
+    const capture = body.namedChild(5).?.childByFieldName("right").?;
+    try testing.expectEqualStrings("unary_operator", capture.kind());
+    try testing.expectEqualStrings("&", capture.childByFieldName("operator").?.text(source));
+    // `opts[:key]` -> access_call
+    try testing.expectEqualStrings("access_call", body.namedChild(6).?.kind());
+}
+
 test "the grammars and the runtime agree on the parser ABI" {
-    try testing.expect(Grammar.java.abiVersion() <= runtime_abi_version);
-    try testing.expect(Grammar.clojure.abiVersion() <= runtime_abi_version);
-    try testing.expect(Grammar.zig.abiVersion() <= runtime_abi_version);
+    for (std.enums.values(Grammar)) |grammar| {
+        const abi = grammar.abiVersion();
+        try testing.expect(abi >= c.TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION);
+        try testing.expect(abi <= runtime_abi_version);
+        var parser = try Parser.init(grammar);
+        parser.deinit();
+    }
+    try testing.expectEqual(@as(u32, 14), Grammar.kotlin.abiVersion());
+}
+
+test "the pinned Kotlin grammar loads its scanner and exposes the declaration and call shapes" {
+    var parser = try Parser.init(.kotlin);
+    defer parser.deinit();
+
+    const source =
+        \\package p.demo
+        \\import a.b.*
+        \\interface Face {
+        \\    fun ping(): Int
+        \\}
+        \\@Marker
+        \\fun String.render(vararg n: Int) = """one
+        \\two ${this.ping<Int>()}"""
+        \\val anon = object {}
+        \\
+    ;
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+    const root = tree.root();
+    try testing.expect(!root.hasError());
+    try testing.expectEqualStrings("source_file", root.kind());
+    try testing.expectEqualStrings("qualified_identifier", root.namedChild(0).?.namedChild(0).?.kind());
+    const import = root.namedChild(1).?;
+    try testing.expectEqualStrings("import", import.kind());
+    try testing.expectEqualStrings("*", import.childAt(3).?.kind());
+    const interface = root.namedChild(2).?;
+    try testing.expectEqualStrings("class_declaration", interface.kind());
+    try testing.expectEqualStrings("interface", interface.childAt(0).?.kind());
+    try testing.expectEqualStrings("class_body", interface.namedChild(1).?.kind());
+    const function = root.namedChild(3).?;
+    try testing.expectEqualStrings("annotation", function.namedChild(0).?.namedChild(0).?.kind());
+    try testing.expectEqualStrings("String", function.namedChild(1).?.text(source));
+    try testing.expectEqualStrings("render", function.childByFieldName("name").?.text(source));
+    const params = function.namedChild(3).?;
+    try testing.expectEqualStrings("function_value_parameters", params.kind());
+    try testing.expectEqualStrings("vararg", params.namedChild(0).?.text(source));
+    try testing.expectEqualStrings("parameter", params.namedChild(1).?.kind());
+    const body = function.namedChild(4).?;
+    try testing.expectEqualStrings("function_body", body.kind());
+    const multiline = body.namedChild(0).?;
+    try testing.expectEqualStrings("multiline_string_literal", multiline.kind());
+    const call = multiline.namedChild(1).?.namedChild(0).?;
+    try testing.expectEqualStrings("call_expression", call.kind());
+    try testing.expectEqualStrings("navigation_expression", call.namedChild(0).?.kind());
+    try testing.expectEqualStrings("type_arguments", call.namedChild(1).?.kind());
+    try testing.expectEqualStrings("value_arguments", call.namedChild(2).?.kind());
+    try testing.expectEqualStrings("object_literal", root.namedChild(4).?.namedChild(1).?.kind());
+
+    // v1.1.0 cannot parse context parameter clauses into function declarations.
+    var context_tree = try parser.parse("class T {\n context(a: Other)\n fun m() = Unit\n}\n", null);
+    defer context_tree.deinit();
+    try testing.expect(context_tree.root().hasError());
+}
+
+test "the pinned Swift grammar loads its scanner and exposes the declaration and call shapes" {
+    try testing.expectEqual(@as(u32, 14), Grammar.swift.abiVersion());
+    var parser = try Parser.init(.swift);
+    defer parser.deinit();
+
+    const source =
+        \\/* outer /* nested */ still outer */
+        \\@Marker private struct Box: P {
+        \\    static func make(_ x: Int, label y: String) async -> Box { Box() }
+        \\    class func shared() {}
+        \\    func run() -> String {
+        \\        let s = """
+        \\        line \(self.make(1, label: ""))
+        \\        """
+        \\        return pick(1)
+        \\    }
+        \\}
+        \\extension Box {}
+        \\enum E { case a }
+        \\actor A {}
+        \\protocol Q { func req() -> Int }
+        \\
+    ;
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+    const root = tree.root();
+    try testing.expect(!root.hasError());
+    try testing.expectEqualStrings("source_file", root.kind());
+    try testing.expectEqualStrings("multiline_comment", root.namedChild(0).?.kind());
+
+    const box = root.namedChild(1).?;
+    try testing.expectEqualStrings("class_declaration", box.kind());
+    try testing.expectEqualStrings("struct", box.childByFieldName("declaration_kind").?.kind());
+    const modifiers = box.namedChild(0).?;
+    try testing.expectEqualStrings("attribute", modifiers.namedChild(0).?.kind());
+    try testing.expectEqualStrings("visibility_modifier", modifiers.namedChild(1).?.kind());
+    try testing.expectEqualStrings("inheritance_specifier", box.namedChild(2).?.kind());
+    const body = box.childByFieldName("body").?;
+    try testing.expectEqualStrings("class_body", body.kind());
+
+    // `name` is the field of both the function's identifier and its return
+    // type; the first child with that field is the identifier.
+    const make = body.namedChild(0).?;
+    try testing.expectEqualStrings("function_declaration", make.kind());
+    try testing.expectEqualStrings("property_modifier", make.namedChild(0).?.namedChild(0).?.kind());
+    try testing.expectEqualStrings("make", make.childByFieldName("name").?.text(source));
+    const parameter = make.namedChild(2).?;
+    try testing.expectEqualStrings("parameter", parameter.kind());
+    try testing.expectEqualStrings("_", parameter.childByFieldName("external_name").?.text(source));
+    try testing.expectEqualStrings("x", parameter.childByFieldName("name").?.text(source));
+    var saw_async = false;
+    var return_type: ?Node = null;
+    var i: u32 = 0;
+    while (make.childAt(i)) |item| : (i += 1) {
+        if (std.mem.eql(u8, item.kind(), "async")) saw_async = true;
+        if (std.mem.eql(u8, item.kind(), "->")) return_type = make.childAt(i + 1);
+    }
+    try testing.expect(saw_async);
+    try testing.expectEqualStrings("user_type", return_type.?.kind());
+    try testing.expectEqualStrings("Box", return_type.?.text(source));
+    try testing.expectEqualStrings("class", body.namedChild(1).?.childAt(0).?.kind());
+
+    const run = body.namedChild(2).?;
+    const statements = run.childByFieldName("body").?.namedChild(0).?;
+    const binding = statements.namedChild(0).?;
+    const multiline = binding.childByFieldName("value").?;
+    try testing.expectEqualStrings("multi_line_string_literal", multiline.kind());
+    const interpolated = multiline.childByFieldName("interpolation").?.namedChild(0).?;
+    try testing.expectEqualStrings("call_expression", interpolated.kind());
+    const navigation = interpolated.namedChild(0).?;
+    try testing.expectEqualStrings("navigation_expression", navigation.kind());
+    try testing.expectEqualStrings("self_expression", navigation.childByFieldName("target").?.kind());
+    const suffix = navigation.childByFieldName("suffix").?;
+    try testing.expectEqualStrings("navigation_suffix", suffix.kind());
+    try testing.expectEqualStrings("make", suffix.childByFieldName("suffix").?.text(source));
+    try testing.expectEqualStrings("call_suffix", interpolated.namedChild(1).?.kind());
+
+    const bare = statements.namedChild(1).?.namedChild(0).?;
+    try testing.expectEqualStrings("call_expression", bare.kind());
+    try testing.expectEqualStrings("simple_identifier", bare.namedChild(0).?.kind());
+
+    // A trailing closure is a `lambda_literal` inside the call suffix.
+    var closure_tree = try parser.parse("func f() { items.map { $0 } }\n", null);
+    defer closure_tree.deinit();
+    const closure_call = closure_tree.root().namedChild(0).?.childByFieldName("body").?.namedChild(0).?.namedChild(0).?;
+    try testing.expectEqualStrings("call_expression", closure_call.kind());
+    try testing.expectEqualStrings("lambda_literal", closure_call.namedChild(1).?.namedChild(0).?.kind());
+
+    const extension = root.namedChild(2).?;
+    try testing.expectEqualStrings("extension", extension.childByFieldName("declaration_kind").?.kind());
+    try testing.expectEqualStrings("user_type", extension.childByFieldName("name").?.kind());
+    const enumeration = root.namedChild(3).?;
+    try testing.expectEqualStrings("enum", enumeration.childByFieldName("declaration_kind").?.kind());
+    try testing.expectEqualStrings("enum_class_body", enumeration.childByFieldName("body").?.kind());
+    try testing.expectEqualStrings("actor", root.namedChild(4).?.childByFieldName("declaration_kind").?.kind());
+    const protocol = root.namedChild(5).?;
+    try testing.expectEqualStrings("protocol_declaration", protocol.kind());
+    const body_of_protocol = protocol.childByFieldName("body").?;
+    try testing.expectEqualStrings("protocol_body", body_of_protocol.kind());
+    try testing.expectEqualStrings("protocol_function_declaration", body_of_protocol.namedChild(0).?.kind());
+
+    // This pin cannot parse a freestanding macro expansion in a type body.
+    var macro_tree = try parser.parse("private struct S {\n    #member(1)\n}\n", null);
+    defer macro_tree.deinit();
+    try testing.expect(macro_tree.root().hasError());
 }

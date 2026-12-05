@@ -37,8 +37,9 @@ honest semantic context that is local, queryable, and explicit about its limits.
 
 **Status: first vertical slice, `0.1.0-preview.4`.** semidx currently ships as a
 source-built local MCP stdio preview called `semidx-mcp`. It indexes Java,
-Clojure, and Zig source narrowly enough to support the agent habit loop, while
-keeping unsupported and unresolved cases visible.
+Clojure, Zig, Python, Elixir, Kotlin, and Swift source with coverage limited to the
+constructs documented in the capability matrix. Unsupported and unresolved
+cases remain visible.
 
 This preview does not publish a stable semantic contract, broad language-support
 promise, packaged binary release, remote service, persistence, file watching, or
@@ -51,7 +52,8 @@ changed in the current preview.
 
 ## Quick Start
 
-semidx targets [Zig](https://ziglang.org) **0.16.0 exactly**.
+semidx targets the exact [Zig](https://ziglang.org) version in
+[`.zigversion`](.zigversion).
 
 The parser-free shared core can be checked without grammar setup:
 
@@ -62,8 +64,8 @@ zig build test-core
 
 The full preview also needs pinned tree-sitter grammar sources and a local
 tree-sitter runtime that provides `tree_sitter/api.h` and `libtree-sitter.a`.
-The setup script fetches the pinned grammars once; builds and index runs do not
-fetch from the network.
+The setup script prepares the pinned grammars and C-header translator.
+Builds and index runs use local inputs.
 
 ```sh
 ./scripts/setup-tree-sitter-grammars.sh
@@ -105,15 +107,23 @@ repositories by registering one MCP server per root.
 
 For a first agent session, use this habit loop:
 
-1. `semidx_health` to check the root, snapshot revision, languages, parsers,
-   diagnostics, and whether the graph is current enough.
-2. `semidx_outline` to see which directories and files hold units,
+1. `semidx_sync` first, every session and after every edit: it confirms (or
+   makes true) that the published snapshot matches the working copy before
+   anything else answers from it.
+2. `semidx_health`, only when a diagnostic summary is useful, to check the
+   root, snapshot revision, languages, parsers, and diagnostics.
+3. `semidx_outline` to see which directories and files hold units,
    definitions, and diagnostics, without listing every definition.
-3. `semidx_repo_map` with a `path_prefix` to orient by files and top-level
+4. `semidx_repo_map` with a `path_prefix` to orient by files and top-level
    definitions in the part that matters.
-4. `semidx_find_definitions` before opening likely definition files.
-5. `semidx_references` or `semidx_context` before editing a target.
-6. `semidx_refresh` after edits, before trusting later graph answers.
+5. `semidx_find_definitions` before opening likely definition files.
+6. `semidx_references` or `semidx_context` before editing a target.
+7. `semidx_sync` again after edits, before trusting later graph answers.
+
+`semidx_sync` and the calls after it are dependent, not independent: never run
+them in parallel. A graph-reading call made without a prior sync still fails
+closed on a stale working copy rather than answering from it; syncing first
+just means finding that out immediately instead of from a tool error.
 
 By default MCP results contain graph values only: paths, ranges, entity names,
 ids, relationships, resolution, freshness, producers, and diagnostics. semidx

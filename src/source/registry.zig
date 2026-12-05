@@ -253,7 +253,7 @@ fn scanned(path: []const u8, language: model.Language, contents: []const u8) Sca
 
 fn knownUnit(id: u32, path: []const u8, language: model.Language, contents: []const u8) KnownUnit {
     return .{
-        .id = @enumFromInt(id),
+        .id = @fromBackingInt(@intCast(id)),
         .identity = .{
             .path = path,
             .language = language,
@@ -263,7 +263,7 @@ fn knownUnit(id: u32, path: []const u8, language: model.Language, contents: []co
 }
 
 fn decisionFor(found: Correspondence, id: u32) ?Decision {
-    const wanted: model.SourceUnitId = @enumFromInt(id);
+    const wanted: model.SourceUnitId = @fromBackingInt(@intCast(id));
     for (found.decisions) |decision| {
         const matches = switch (decision) {
             .unchanged, .changed, .renamed => |match| match.id == wanted,

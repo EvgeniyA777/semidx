@@ -531,8 +531,8 @@ const GuardTally = struct {
     strict_closed: usize = 0,
     strict_closed_with_interface: usize = 0,
     /// By the first condition that left the chain open, lenient mode.
-    lenient_reasons: [8]usize = [_]usize{0} ** 8,
-    strict_reasons: [8]usize = [_]usize{0} ** 8,
+    lenient_reasons: [8]usize = @splat(0),
+    strict_reasons: [8]usize = @splat(0),
 
     // -- the same question, asked of the graph rather than of the source ------
     //
@@ -546,7 +546,7 @@ const GuardTally = struct {
     graph_type_not_found: usize = 0,
     graph_closed: usize = 0,
     /// By `java_hierarchy.OpenReason`.
-    graph_reasons: [5]usize = [_]usize{0} ** 5,
+    graph_reasons: [5]usize = @splat(0),
 };
 
 /// Where a value-receiver call stops, in the order Plan 014 D10 asks.
@@ -973,28 +973,28 @@ fn reportBaseline(
     try out.print("  stale       {d}\n", .{snapshot.countAssertions(.{ .freshness = .stale })});
     try out.print("diagnostics  {d}\n", .{snapshot.diagnostics.len});
 
-    var by_kind = [_]usize{0} ** 4;
-    for (snapshot.diagnostics) |diagnostic| by_kind[@intFromEnum(diagnostic.kind)] += 1;
+    var by_kind: [4]usize = @splat(0);
+    for (snapshot.diagnostics) |diagnostic| by_kind[@backingInt(diagnostic.kind)] += 1;
     for (std.enums.values(model.DiagnosticKind)) |kind| {
-        try out.print("  {s:<22} {d}\n", .{ @tagName(kind), by_kind[@intFromEnum(kind)] });
+        try out.print("  {s:<22} {d}\n", .{ @tagName(kind), by_kind[@backingInt(kind)] });
     }
 
     // What the recorded assertions are claims about. A stage that moves a total
     // has to say which claims moved, and a total alone cannot.
     var existence: usize = 0;
     var correspondence: usize = 0;
-    var relationships = [_]usize{0} ** 4;
+    var relationships: [4]usize = @splat(0);
     for (snapshot.assertions) |assertion| {
         switch (assertion.claim) {
             .entity_exists => existence += 1,
             .identity_correspondence => correspondence += 1,
-            .relationship => |claim| relationships[@intFromEnum(claim.kind)] += 1,
+            .relationship => |claim| relationships[@backingInt(claim.kind)] += 1,
         }
     }
     try out.print("assertions by claim\n", .{});
     try out.print("  {s:<22} {d}\n", .{ "entity_exists", existence });
     for (std.enums.values(model.RelationshipKind)) |kind| {
-        try out.print("  {s:<22} {d}\n", .{ @tagName(kind), relationships[@intFromEnum(kind)] });
+        try out.print("  {s:<22} {d}\n", .{ @tagName(kind), relationships[@backingInt(kind)] });
     }
     try out.print("  {s:<22} {d}\n", .{ "identity_correspondence", correspondence });
     try out.print("\n", .{});
@@ -1019,7 +1019,7 @@ fn reportInterfaceTargets(
     defer interfaces.deinit(gpa);
     var entities = snapshot.entitiesMatching(.{ .kind = .definition, .language = .java, .role = "interface" });
     while (entities.next()) |entity| {
-        try interfaces.put(gpa, @intFromEnum(entity.id), {});
+        try interfaces.put(gpa, @backingInt(entity.id), {});
     }
 
     // A method declared inside an interface is new for the same reason its
@@ -1033,8 +1033,8 @@ fn reportInterfaceTargets(
         const evidence = method.evidence orelse continue;
         const view = snapshot.unit(evidence.unit) orelse continue;
         const owner = snapshot.findDefinition(view.path, method.identity.container_path[0]) orelse continue;
-        if (!interfaces.contains(@intFromEnum(owner.id))) continue;
-        try members.put(gpa, @intFromEnum(method.id), {});
+        if (!interfaces.contains(@backingInt(owner.id))) continue;
+        try members.put(gpa, @backingInt(method.id), {});
     }
 
     var moved: usize = 0;
@@ -1048,8 +1048,8 @@ fn reportInterfaceTargets(
             .entity => |id| id,
             .designator => continue,
         };
-        if (!interfaces.contains(@intFromEnum(target))) continue;
-        const source = @intFromEnum(relationship.source);
+        if (!interfaces.contains(@backingInt(target))) continue;
+        const source = @backingInt(relationship.source);
         if (interfaces.contains(source) or members.contains(source)) fresh += 1 else moved += 1;
     }
 
@@ -1061,8 +1061,8 @@ fn reportInterfaceTargets(
     // of the same entity, so a total over both hides which of them moved. The
     // split is by the prefix the frontend writes, which is the same thing the
     // hierarchy projection reads.
-    var supertype = [_]usize{0} ** 3;
-    var other = [_]usize{0} ** 3;
+    var supertype: [3]usize = @splat(0);
+    var other: [3]usize = @splat(0);
     for (snapshot.assertions) |assertion| {
         if (snapshot.assertionFreshness(assertion) != .current) continue;
         const relationship = assertion.relationship() orelse continue;
@@ -1072,13 +1072,13 @@ fn reportInterfaceTargets(
             .unresolved => |declined| declined.explanation,
             .approximate => |guess| guess.basis,
         };
-        const at = @intFromEnum(assertion.resolution.category());
+        const at = @backingInt(assertion.resolution.category());
         if (java.supertype_claim.marks(words)) supertype[at] += 1 else other[at] += 1;
     }
     // Which rule established each call fact. A conversion on the receiver side
     // and one on the unqualified side are two different families, and a total
     // over both cannot be compared against a gate measured on one of them.
-    var by_rule = [_]usize{0} ** 3;
+    var by_rule: [3]usize = @splat(0);
     for (snapshot.assertions) |assertion| {
         if (snapshot.assertionFreshness(assertion) != .current) continue;
         const relationship = assertion.relationship() orelse continue;
@@ -1104,37 +1104,37 @@ fn reportInterfaceTargets(
     try out.print("  {s:<22} {s:>10} {s:>12}\n", .{ "", "fact", "unresolved" });
     try out.print("  {s:<22} {d:>10} {d:>12}\n", .{
         "declared supertype",
-        supertype[@intFromEnum(model.ResolutionCategory.fact)],
-        supertype[@intFromEnum(model.ResolutionCategory.unresolved)],
+        supertype[@backingInt(model.ResolutionCategory.fact)],
+        supertype[@backingInt(model.ResolutionCategory.unresolved)],
     });
     try out.print("  {s:<22} {d:>10} {d:>12}\n", .{
         "every other position",
-        other[@intFromEnum(model.ResolutionCategory.fact)],
-        other[@intFromEnum(model.ResolutionCategory.unresolved)],
+        other[@backingInt(model.ResolutionCategory.fact)],
+        other[@backingInt(model.ResolutionCategory.unresolved)],
     });
     try out.print("\n", .{});
 }
 
 fn reportHierarchy(out: anytype, world: *const World) !void {
-    var by_kind = [_]usize{0} ** 5;
+    var by_kind: [5]usize = @splat(0);
     var with_supertypes: usize = 0;
     var supertype_links: usize = 0;
-    var shapes = [_]usize{0} ** 4;
+    var shapes: [4]usize = @splat(0);
     var interface_links: usize = 0;
 
     for (world.decls) |decl| {
-        by_kind[@intFromEnum(decl.kind)] += 1;
+        by_kind[@backingInt(decl.kind)] += 1;
         if (decl.supertypes.len != 0) with_supertypes += 1;
         for (decl.supertypes) |supertype| {
             supertype_links += 1;
-            shapes[@intFromEnum(supertype.shape)] += 1;
+            shapes[@backingInt(supertype.shape)] += 1;
             if (supertype.interface_position) interface_links += 1;
         }
     }
 
     try out.print("Top-level Java type declarations in source\n", .{});
     for (std.enums.values(TypeKind)) |kind| {
-        try out.print("  {s:<12} {d}\n", .{ kind.tag(), by_kind[@intFromEnum(kind)] });
+        try out.print("  {s:<12} {d}\n", .{ kind.tag(), by_kind[@backingInt(kind)] });
     }
     try out.print("  {s:<12} {d}\n", .{ "with supers", with_supertypes });
     try out.print("\nDeclared supertype links: {d} ({d} in an interface position)\n", .{
@@ -1142,12 +1142,12 @@ fn reportHierarchy(out: anytype, world: *const World) !void {
         interface_links,
     });
     for (std.enums.values(TypeShape)) |shape| {
-        try out.print("  {s:<12} {d}\n", .{ @tagName(shape), shapes[@intFromEnum(shape)] });
+        try out.print("  {s:<12} {d}\n", .{ @tagName(shape), shapes[@backingInt(shape)] });
     }
 
     // How many of those links reach an indexed declaration at all, which is the
     // single-link version of the question the chain walk asks transitively.
-    var reached = [_]usize{0} ** 4;
+    var reached: [4]usize = @splat(0);
     var reached_interface: usize = 0;
     for (world.decls) |decl| {
         for (decl.supertypes) |supertype| {
@@ -1196,7 +1196,7 @@ fn reportGuardFamily(
     var result: GuardResult = .{};
 
     // Fan-out inputs, over the two families the gate is measured on.
-    var depth_histogram = [_]usize{0} ** (max_chain_depth + 2);
+    var depth_histogram: [max_chain_depth + 2]usize = @splat(0);
     var visited_histogram: std.AutoHashMapUnmanaged(u32, usize) = .empty;
     defer visited_histogram.deinit(gpa);
     // For each declaration a walk visited, the distinct reader units that
@@ -1283,7 +1283,7 @@ fn reportGuardFamily(
             closure.clearRetainingCapacity();
             switch (try hierarchy.closureOf(graph, enclosing.id, gpa, &closure)) {
                 .closed => tally.graph_closed += 1,
-                .open => |reason| tally.graph_reasons[@intFromEnum(reason)] += 1,
+                .open => |reason| tally.graph_reasons[@backingInt(reason)] += 1,
             }
         } else {
             tally.graph_type_not_found += 1;
@@ -1295,7 +1295,7 @@ fn reportGuardFamily(
             tally.lenient_closed += 1;
             if (lenient.uses_interface) tally.lenient_closed_with_interface += 1;
         } else {
-            tally.lenient_reasons[@intFromEnum(lenient.reason)] += 1;
+            tally.lenient_reasons[@backingInt(lenient.reason)] += 1;
         }
 
         // Fan-out is measured over the walk that Gate A is measured on, for the
@@ -1318,7 +1318,7 @@ fn reportGuardFamily(
             tally.strict_closed += 1;
             if (strict.uses_interface) tally.strict_closed_with_interface += 1;
         } else {
-            tally.strict_reasons[@intFromEnum(strict.reason)] += 1;
+            tally.strict_reasons[@backingInt(strict.reason)] += 1;
         }
     }
 
@@ -1392,7 +1392,7 @@ fn reportGuardFamily(
         });
     }
     for (std.enums.values(hierarchy.OpenReason)) |reason| {
-        const at = @intFromEnum(reason);
+        const at = @backingInt(reason);
         try out.print("{s:<26} {d:>9} {d:>9} {d:>9}\n", .{
             reason.tag(),
             result.references.graph_reasons[at],
@@ -1405,7 +1405,7 @@ fn reportGuardFamily(
     try out.print("{s:<26} {s:>19} {s:>19} {s:>19}\n", .{ "", "reference", "receiver", "unqualif." });
     for (std.enums.values(ChainReason)) |reason| {
         if (reason == .closed) continue;
-        const at = @intFromEnum(reason);
+        const at = @backingInt(reason);
         try out.print("{s:<26} {d:>8} /{d:>9} {d:>8} /{d:>9} {d:>8} /{d:>9}\n", .{
             reason.tag(),
             result.references.lenient_reasons[at],
@@ -1577,8 +1577,8 @@ fn reportValueReceivers(
         });
     }
 
-    var today = [_]usize{0} ** stop_count;
-    var relaxed = [_]usize{0} ** stop_count;
+    var today: [stop_count]usize = @splat(0);
+    var relaxed: [stop_count]usize = @splat(0);
 
     var parser = try ts.Parser.init(java.grammar);
     defer parser.deinit();
@@ -1612,8 +1612,8 @@ fn reportValueReceivers(
     for (pending) |list| {
         for (list.items) |call| {
             if (!call.located) {
-                today[@intFromEnum(ReceiverStop.invocation_not_located)] += 1;
-                relaxed[@intFromEnum(ReceiverStop.invocation_not_located)] += 1;
+                today[@backingInt(ReceiverStop.invocation_not_located)] += 1;
+                relaxed[@backingInt(ReceiverStop.invocation_not_located)] += 1;
             }
         }
     }
@@ -1626,7 +1626,7 @@ fn reportValueReceivers(
     var today_sum: usize = 0;
     var relaxed_sum: usize = 0;
     for (std.enums.values(ReceiverStop)) |stop| {
-        const at = @intFromEnum(stop);
+        const at = @backingInt(stop);
         today_sum += today[at];
         relaxed_sum += relaxed[at];
         try out.print("{s:<30} {d:>10} {d:>10}\n", .{ stop.tag(), today[at], relaxed[at] });
@@ -1639,10 +1639,10 @@ fn reportValueReceivers(
         );
     }
 
-    const addressable = relaxed[@intFromEnum(ReceiverStop.addressable)];
+    const addressable = relaxed[@backingInt(ReceiverStop.addressable)];
     try out.print("\nGate C (Plan 014 D12)\n", .{});
     try out.print("  value-receiver calls addressable under D10: {d} today, {d} with the guard off entirely (floor 1000)\n", .{
-        today[@intFromEnum(ReceiverStop.addressable)],
+        today[@backingInt(ReceiverStop.addressable)],
         addressable,
     });
     try out.print("\n", .{});
@@ -1756,8 +1756,8 @@ const Classifier = struct {
         pending.located = true;
 
         const stops = self.decide(pending.*, class_node, method_node, class_index, bindings, locals, nested);
-        self.today[@intFromEnum(stops[0])] += 1;
-        self.relaxed[@intFromEnum(stops[1])] += 1;
+        self.today[@backingInt(stops[0])] += 1;
+        self.relaxed[@backingInt(stops[1])] += 1;
     }
 
     /// The conditions Plan 014 D10 lists, asked in order, twice: as the guard

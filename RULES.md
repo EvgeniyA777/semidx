@@ -56,9 +56,9 @@
 - This repository is `semidx`, defined by `ARCHITECTURE_CONSTITUTION.md`: an
   incrementally maintained semantic graph of a codebase, with search, agents,
   IDEs, and impact analysis as consumers.
-- The implementation language target is Zig 0.16.0
-  ([ADR 001](docs/adr/001_choose_zig_implementation_language.md)); do not assume
-  APIs from earlier or later Zig releases. `zig build test-core` runs the shared
+- Use the exact Zig version in [`.zigversion`](.zigversion) and follow the
+  [toolchain upgrade procedure](docs/agent-policy/tooling.md#upgrading-zig).
+  `zig build test-core` runs the shared
   core, `zig build test` runs the full lane, `zig build run -- <files>` runs the
   developer-only inspection command, `zig build mcp -- --root <dir>` starts the
   local MCP stdio preview, `zig build test-mcp` runs its tests and stdio smoke test,
@@ -66,12 +66,13 @@
   `zig build preview-gate` runs the habit loop gate over that copy and a fixture root.
   Frontends parse through local tree-sitter C sources
   ([ADR 002](docs/adr/002_local_tree_sitter_parser_dependency.md)):
-  `./scripts/setup-tree-sitter-grammars.sh` and a local tree-sitter runtime are
+  `./scripts/setup-tree-sitter-grammars.sh` prepares local grammars and the
+  binding generator. These and a local tree-sitter runtime are
   prerequisites for everything except `test-core`. No local service is required,
   and no build or index step uses the network.
 - What exists is the first vertical slice: an in-memory graph over Java,
-  Clojure, and Zig source, under `src/`, `tests/`, and `fixtures/`, plus an
-  experimental local MCP stdio preview in `src/mcp/`
+  Clojure, Zig, Python, Elixir, Kotlin, and Swift source, under `src/`,
+  `tests/`, and `fixtures/`, plus an experimental local MCP stdio preview in `src/mcp/`
   ([ADR 005](docs/adr/005_add_zig_frontend_and_local_mcp_preview.md)) that is a
   consumer, not a contract. There is no persistence, no public contract, no
   HTTP surface, and no `contracts/schemas/`. Do not describe any of those as
@@ -116,9 +117,7 @@ Authority and lifecycle ownership are defined in
 | [testing.md](docs/agent-policy/testing.md) | risk-based verification, lanes, local services, isolation and evidence |
 | [tooling.md](docs/agent-policy/tooling.md) | MCP-first retrieval, code reading, editing tools and their required probes, runtime budget for repository tooling |
 
-- Apply the Plan Readiness Gate before executing a staged implementation plan. A
-  hard fail blocks execution until the plan is corrected; when only cosmetic
-  wording or small defensive clarifications remain, stop reviewing and execute.
+- Apply the [Plan Readiness Gate](docs/agent-policy/documentation.md#plan-readiness-gate) before executing a staged implementation plan.
 
 ## Repository Skills
 
@@ -159,13 +158,17 @@ the task:
 
 ## Working Habits
 
+- Record every review finding in the relevant progress log before reporting the
+  review. Follow the [progress log policy](docs/agent-policy/documentation.md#progress-logs).
 - Verify with the narrowest meaningful command first. If a verification command
   cannot be run, say so plainly rather than implying it passed.
 - Stay on the current branch. Do not create, switch, delete, merge, reset,
   rewrite, or push branches unless the user explicitly asks for that operation.
 - Never run dependent git commands in parallel; `git commit` and `git push` are
   sequential. Parallel tool calls are for independent reads and checks only.
-- Commit whenever code or documentation is touched, and never commit secrets,
-  tokens, credentials, or environment files.
+- Commit whenever code or documentation is touched, without asking each time, and
+  never commit secrets, tokens, credentials, or environment files. This is the
+  operator's standing request and settles any harness default of committing only
+  on request ([git.md](docs/agent-policy/git.md#commit-discipline)).
 - Surface a dirty working tree before risky or multi-file changes, and do not
   revert existing user changes unless asked.

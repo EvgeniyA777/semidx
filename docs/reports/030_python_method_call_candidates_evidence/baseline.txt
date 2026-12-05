@@ -1,0 +1,34 @@
+corpus click 08b803cf32ceb2ae6a772c62d5da42757a897d44
+id	stratum	role	bucket	listed	reachable_in_bucket	reachable_listed	reachable_outside	baseline_cost	best_cost
+click-less_frequent-00	less_frequent	positive	6	6	3	3	0	1	1
+click-less_frequent-01	less_frequent	positive	2	2	2	2	0	1	1
+click-less_frequent-02	less_frequent	positive	4	4	1	1	0	1	1
+click-less_frequent-03	less_frequent	positive	3	3	3	3	0	1	1
+click-less_frequent-04	less_frequent	positive	4	4	1	1	0	4	1
+click-less_frequent-05	less_frequent	positive	2	2	2	2	0	1	1
+click-frequent-00	frequent	positive	27	27	2	2	0	3	1
+click-frequent-01	frequent	positive	22	22	3	3	0	5	1
+click-frequent-02	frequent	positive	508	48	3	3	0	3	1
+click-frequent-03	frequent	positive	31	31	25	25	0	2	1
+click-frequent-04	frequent	positive	88	50	6	6	0	5	1
+click-frequent-05	frequent	positive	12	12	6	6	0	4	1
+click-less_frequent-13	less_frequent	control	5	5	2	2	0	1	1
+click-less_frequent-15	less_frequent	control	4	4	1	1	0	2	1
+click-frequent-06	frequent	control	34	34	2	2	0	11	1
+corpus rich 3a109ccdffe5b2d0e30684a304fbd388e99ce57b
+id	stratum	role	bucket	listed	reachable_in_bucket	reachable_listed	reachable_outside	baseline_cost	best_cost
+rich-less_frequent-01	less_frequent	positive	4	4	4	4	0	1	1
+rich-less_frequent-03	less_frequent	positive	5	5	5	5	0	1	1
+rich-less_frequent-04	less_frequent	positive	3	3	3	3	0	1	1
+rich-less_frequent-05	less_frequent	positive	2	2	2	2	0	1	1
+rich-less_frequent-06	less_frequent	positive	4	4	4	4	0	1	1
+rich-less_frequent-07	less_frequent	positive	2	2	2	2	0	1	1
+rich-frequent-00	frequent	positive	10	10	10	10	0	1	1
+rich-frequent-01	frequent	positive	48	48	1	1	0	16	1
+rich-frequent-02	frequent	positive	36	36	10	10	0	4	1
+rich-frequent-03	frequent	positive	208	50	2	0	0	51	1
+rich-frequent-04	frequent	positive	11	11	1	1	0	11	1
+rich-frequent-05	frequent	positive	20	20	20	20	0	1	1
+rich-less_frequent-00	less_frequent	control	5	5	0	0	0	6	6
+rich-less_frequent-02	less_frequent	control	3	3	0	0	0	4	4
+rich-frequent-06	frequent	control	27	27	0	0	0	28	28

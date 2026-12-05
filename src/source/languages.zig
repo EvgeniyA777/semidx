@@ -21,6 +21,12 @@ pub const mappings = [_]Mapping{
     .{ .extension = ".clj", .language = .clojure },
     .{ .extension = ".cljc", .language = .clojure },
     .{ .extension = ".zig", .language = .zig },
+    .{ .extension = ".py", .language = .python },
+    .{ .extension = ".pyi", .language = .python },
+    .{ .extension = ".ex", .language = .elixir },
+    .{ .extension = ".exs", .language = .elixir },
+    .{ .extension = ".kt", .language = .kotlin },
+    .{ .extension = ".swift", .language = .swift },
 };
 
 /// The language a path is presented to analysis as, or null when no frontend in
@@ -40,6 +46,17 @@ test "a path maps to the language its frontend covers" {
     try testing.expectEqual(model.Language.clojure, forPath("src/demo/greeter.cljc").?);
     try testing.expectEqual(model.Language.zig, forPath("src/core/graph.zig").?);
     try testing.expectEqual(model.Language.zig, forPath("build.zig").?);
+    try testing.expectEqual(model.Language.python, forPath("src/demo/greeter.py").?);
+    try testing.expectEqual(model.Language.python, forPath("src/demo/greeter.pyi").?);
+    try testing.expectEqual(model.Language.elixir, forPath("lib/demo/greeter.ex").?);
+    try testing.expectEqual(model.Language.elixir, forPath("mix.exs").?);
+    try testing.expectEqual(model.Language.kotlin, forPath("Main.kt").?);
+    try testing.expect(forPath("build.gradle.kts") == null);
+    try testing.expectEqual(model.Language.swift, forPath("Sources/App/Main.swift").?);
+    try testing.expectEqual(model.Language.swift, forPath("Package.swift").?);
+    for ([_][]const u8{ "App.swiftinterface", "Legacy.m", "Legacy.mm", "Bridge.h" }) |path| {
+        try testing.expect(forPath(path) == null);
+    }
 }
 
 test "an uncovered path is not a source unit" {
@@ -47,4 +64,8 @@ test "an uncovered path is not a source unit" {
     try testing.expect(forPath("build.zig.zon") == null);
     try testing.expect(forPath("Greeter.java.bak") == null);
     try testing.expect(forPath("noextension") == null);
+    // Elixir templates are not source units of this slice.
+    try testing.expect(forPath("lib/demo/page.eex") == null);
+    try testing.expect(forPath("lib/demo/page.heex") == null);
+    try testing.expect(forPath("lib/demo/page.leex") == null);
 }

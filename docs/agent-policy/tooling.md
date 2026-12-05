@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-09-20"
+updated: "2026-12-04"
 ---
 
 # Tooling Policy
@@ -31,13 +31,22 @@ which is an open requirement owned by [SPEC.md](../../SPEC.md).
 - Use MCP before manual file crawling. When implementation work requires reading
   code before edits, use semidx retrieval first.
 - First-pass flow is strict:
-  1. `semidx_health`
-  2. `semidx_outline` (repeat with a directory `path_prefix` to descend)
-  3. `semidx_repo_map` with the `path_prefix` of one directory or file
-  4. `semidx_find_definitions`
-  5. `semidx_references` or `semidx_context`
-  6. `semidx_refresh` after edits
-- A successful `semidx_health` is not a reason to switch to filesystem browsing.
+  1. `semidx_sync`, first, every session and after every edit — every other
+     graph-reading tool below fails closed (`isError: true`, no graph data)
+     instead of answering when the working copy does not match the published
+     snapshot, so skipping this call does not skip the check, it only means
+     finding out from a tool error instead
+     ([ADR 014](../adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)).
+     `semidx_sync` and every call after it are dependent calls: never launch
+     them in parallel.
+  2. `semidx_health`, only when a diagnostic summary is useful
+  3. `semidx_outline` (repeat with a directory `path_prefix` to descend)
+  4. `semidx_repo_map` with the `path_prefix` of one directory or file
+  5. `semidx_find_definitions`
+  6. `semidx_references` or `semidx_context`
+  7. `semidx_sync` again after edits (`semidx_refresh` remains a compatible
+     alias over the same operation)
+- A successful `semidx_sync` is not a reason to switch to filesystem browsing.
   Continue with `semidx_outline`, a scoped `semidx_repo_map`, and graph-backed
   lookup.
 - When a result is cut, follow its `narrowing_hints` before raising limits or
@@ -53,9 +62,10 @@ which is an open requirement owned by [SPEC.md](../../SPEC.md).
 ## MCP Query And Wire Shape
 
 - The configured server is `semidx` and exposes:
-  `semidx_health`, `semidx_outline`, `semidx_repo_map`,
-  `semidx_find_definitions`, `semidx_references`, `semidx_context`, and
-  `semidx_refresh`.
+  `semidx_sync` (the recommended first call), `semidx_health`,
+  `semidx_outline`, `semidx_repo_map`, `semidx_find_definitions`,
+  `semidx_references`, `semidx_context`, and `semidx_refresh` (a
+  compatibility alias sharing `semidx_sync`'s coordinator and result shape).
 - The server indexes one root at startup. In this repository `.mcp.json` passes
   the repository root explicitly. For other repositories, register
   `/Users/ae/workspaces/semidx/scripts/semidx-mcp.sh` with that repository's
@@ -74,7 +84,8 @@ which is an open requirement owned by [SPEC.md](../../SPEC.md).
   `semidx_context` as part of the answer, not as noise to hide.
 - Treat missing, unresolved, unsupported, stale, approximate, and unavailable
   results as distinct outcomes. Do not convert one into another in prose.
-- Use `semidx_refresh` after edits before trusting later graph answers.
+- Use `semidx_sync` after edits before trusting later graph answers
+  (`semidx_refresh` remains a compatible alias).
 - If MCP returns an error or timeout after two attempts, say
   `SCI MCP unavailable, switching to manual` and proceed with filesystem tools.
 
@@ -148,15 +159,15 @@ edit carries a required safety step. The safety step is not optional.
 
 ## Runtime Budget For Repository Tooling
 
-Building, indexing, and querying require Zig 0.16.0 and a local tree-sitter, and
-nothing else. A tool that quietly widens what a contributor must install has
-changed the project's terms, not just its tooling.
+The core build uses the pinned Zig toolchain. The full build also uses the
+local parser inputs in [ADR 002](../adr/002_local_tree_sitter_parser_dependency.md).
+Network access is limited to explicit dependency setup.
 
 | Class | What it is | What it may require |
 | --- | --- | --- |
 | Guards and launchers | Run by git hooks, by build lanes, or in the daily loop — `check-*.sh`, `semidx-mcp.sh`, `install-git-hooks.sh` | POSIX `sh`. A hook that cannot start is a hook that is not there |
 | Environment setup | Run once to prepare a machine — `setup-*.sh` | External tools and the network, named in the script and failing loudly when absent |
-| Developer tools | Inspection and measurement commands — `semidx-dev`, `semidx-claim-sample`, `semidx-designator-shape`, `semidx-java-coverage` | Zig, built by `zig build` as its own step that no lane depends on |
+| Developer tools | Inspection and measurement commands — `semidx-dev`, `semidx-claim-sample`, `semidx-designator-shape`, `semidx-java-coverage`, `semidx-method-eval` | Zig, built by `zig build` as its own step that no lane depends on |
 
 **A developer tool is written in Zig.** The toolchain is already required, the
 formatter and compiler check it like any other source, and it can read the graph
@@ -186,15 +197,13 @@ Two rules hold whatever the language:
 The implementation language is Zig
 ([ADR 001](../adr/001_choose_zig_implementation_language.md)).
 
-The target version is Zig 0.16.0 exactly, recorded in `.zigversion` and
-`build.zig.zon`. All Zig source, build scripts, examples, tests, and
-agent-generated changes must target Zig 0.16.0. Do not rely on code examples or
-standard-library APIs from earlier or later Zig releases unless they are checked
-against Zig 0.16.0.
+[`.zigversion`](../../.zigversion) records the exact target toolchain.
+The manifest minimum must agree. Check source, scripts, examples, and tests
+against that compiler and its standard library.
 
 | Need | What to use |
 | --- | --- |
-| Verify the selected toolchain | `./scripts/check-zig-version.sh` — fails unless `zig version` is exactly `0.16.0` and `build.zig.zon` agrees. |
+| Verify the selected toolchain | `./scripts/check-zig-version.sh` verifies the exact version and manifest agreement. |
 | Probe after a shared-core edit | `zig build test-core` — compiles and runs `src/core/` alone, with no parser dependency, so it is the fastest signal. |
 | Probe after any other code edit | `zig build test` — the full lane. Required before committing a change to a frontend, the adapter, `build.zig`, or a fixture. |
 | Syntax and formatting check | `zig fmt --check build.zig src tests`; drop `--check` to fix. |
@@ -203,9 +212,91 @@ against Zig 0.16.0.
 
 - The probe after a Zig edit is required, not optional. A compile error is cheap
   to find now and expensive to leave.
-- When using external examples, documentation, or memory for Zig APIs, first
-  verify that the API shape is valid on Zig 0.16.0.
+- When using external examples or documentation for Zig APIs, verify the API
+  against the compiler selected by `.zigversion`.
 - `zig build` fails loudly when the tree-sitter prerequisites are missing and
   names both override flags. Do not work around that message by editing
   `build.zig`; run `./scripts/setup-tree-sitter-grammars.sh` or point the flags
   at the right paths.
+
+### Upgrading Zig
+
+1. Record a baseline on the old compiler and read the target release notes for
+   source, standard-library, build, and behavior changes. Validate the selected
+   official toolchain and update `.zigversion` and the manifest together.
+2. Check the pinned [binding generator](../../scripts/tree-sitter-translate-c.rev)
+   against the new compiler. Run the setup script with the new compiler.
+   Apply [ADR 002](../adr/002_local_tree_sitter_parser_dependency.md) when
+   touching parser inputs. Check the effective header and linked archive paths
+   and expect an incomplete explicit prefix to fail.
+3. Run the version guard, the parser-free core lane, the full lane with a cold
+   build cache and no network, the MCP stdio lane, and the preview gate. Compile
+   the default install and any developer targets with migrated code. Check
+   formatting and the release optimization lane. Record the compiler, runtime,
+   platform and evidence in the migration report.
+4. Update live setup references and `MEMORY.md`. Keep historical reports and
+   release notes tied to the toolchains on which they were produced.
+
+## Elixir Frontend Addendum
+
+The Elixir frontend (`src/frontends/elixir.zig`) pins its `Kernel`, `ExUnit`,
+and OTP `use` tables to **Elixir 1.20.5** (`pinned_elixir_version = "1.20.5"`,
+verified on OTP 28). Elixir is not a build prerequisite for `semidx`: building,
+indexing, and querying stay strictly local and network-free.
+
+- **Upstream release check:** Whenever planning or modifying Elixir frontend
+  coverage, refreshing pinned stdlib/`use` tables, or citing the current Elixir
+  version, verify the latest official Elixir release against
+  `https://github.com/elixir-lang/elixir/releases` (for example with
+  `./scripts/check-elixir-release.sh --latest` or a web/GitHub release lookup)
+  instead of relying on memory.
+- Run `./scripts/check-elixir-release.sh` (offline) to print the repository's
+  `pinned_elixir_version` alongside any local `elixir` binary on `PATH`. Never
+  wire `--latest` or any network check into `zig build`, indexing, or git hooks.
+- When advancing `pinned_elixir_version`, verify `Kernel.__info__(:functions)`,
+  `Kernel.__info__(:macros)`, `Kernel.SpecialForms`, `ExUnit.*`, and the
+  allowlisted OTP/`ExUnit.Case` `use` expansions against the actual target
+  Elixir release before updating comments or tables.
+
+## Kotlin Frontend Addendum
+
+The [Kotlin frontend](../../src/frontends/kotlin.zig) records the compiler
+release used to verify the resolution rules in
+[ADR 017](../adr/017_add_minimal_kotlin_frontend.md) as `pinned_kotlin_version`.
+Kotlin syntax is parsed with the separate tree-sitter grammar pin in
+[`setup-tree-sitter-grammars.sh`](../../scripts/setup-tree-sitter-grammars.sh).
+
+- Run `./scripts/check-kotlin-release.sh` offline to print the compiler pin
+  and the version of any local `kotlinc` on `PATH`.
+- When planning or modifying Kotlin frontend coverage, run the script with
+  `--latest` or check the [stable releases](https://github.com/JetBrains/kotlin/releases/latest).
+  Keep the network check outside builds, indexing, and git hooks.
+- Rerun the relevant ADR 017 compiler probes against a proposed compiler
+  release before advancing the pin.
+
+## Python Frontend Addendum
+
+The [Python frontend](../../src/frontends/python.zig) records the CPython release on
+which its resolution rules were last checked as `pinned_python_version`. CPython is
+not a build prerequisite. Python syntax is parsed with the separate tree-sitter
+grammar pin in
+[`setup-tree-sitter-grammars.sh`](../../scripts/setup-tree-sitter-grammars.sh), which
+can lag behind the language.
+
+- Run `./scripts/check-python-release.sh` offline to print the pin and the version of
+  any local `python3` and `python3.X` of the pinned minor on `PATH`.
+- When planning or modifying Python frontend coverage, run the script with `--latest`
+  or check the [stable releases](https://www.python.org/downloads/source/). Keep the
+  network check outside builds, indexing, and git hooks.
+- Advance the pin only after a rerun on that exact release, with the previous minor
+  version for comparison. Take the scenario tables in `tests/vertical_slice_test.zig`
+  (`PythonCase`, `PythonEdit` steps, and the annotation tables). For each, write the
+  files to an empty directory, run the interpreter with `-I -B` there, import the
+  module, call its source function with a recording stub for each required parameter,
+  and collect the functions it calls with `sys.setprofile`, the exception type, and the
+  annotations where the table is about them. Every recorded target must be called, and
+  both versions must agree, or the difference is a finding.
+- Compile the new syntax of the release and index it. What the grammar does not parse
+  has to end as `analysis_failed`, and the capability matrix names it. Check the ranges
+  in `src/frontends/python_identifiers.zig` against that release's `unicodedata`.
+- Record the run in the progress log of the plan that owns Python coverage.

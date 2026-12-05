@@ -4,11 +4,12 @@
     // server identity. Independent of any semantic contract version.
     .version = "0.1.0-preview.4",
     .fingerprint = 0xbca3ae2dc800f351,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "scripts/tree-sitter-translate-c.rev",
         "src",
         "tests",
         "fixtures",

@@ -254,7 +254,7 @@ pub fn writeError(
     try s.objectField("error");
     try s.beginObject();
     try s.objectField("code");
-    try s.write(@intFromEnum(code));
+    try s.write(@backingInt(code));
     try s.objectField("message");
     try writeString(s, message);
     if (code == .unsupported_protocol_version) {

@@ -70,6 +70,24 @@ pub const default_excluded_directories = [_][]const u8{
     ".lsp-toolchain",
     ".scip-toolchain",
     ".scip-java-toolchain",
+    // Python environments and their test runners' copies hold third-party
+    // packages, not the repository's own source.
+    ".venv",
+    "venv",
+    ".tox",
+    ".nox",
+    // Mix projects put fetched dependencies in `deps` and compilation outputs
+    // in `_build`.
+    "deps",
+    "_build",
+    // Gradle project caches and compilation output. Exclusion is by name.
+    ".gradle",
+    "build",
+    // Swift Package Manager build output and package state, and Xcode's derived
+    // data when it is kept under the project.
+    ".build",
+    ".swiftpm",
+    "DerivedData",
 };
 
 pub const Options = struct {
@@ -87,6 +105,12 @@ pub const SourceScan = struct {
     units: []const ScannedUnit,
     diagnostics: []const ScanDiagnostic,
     budgets: Budgets,
+    /// The effective exclusion policy this scan used, as owned byte-sorted
+    /// strings captured from `Options.excluded_directories` at scan time. Owned
+    /// so a source-state identity computed later never reads mutable
+    /// caller-owned option memory, and sorted so the identity does not depend on
+    /// the order a caller happened to list them in.
+    excluded_directories: []const []const u8,
 
     pub fn deinit(self: *SourceScan) void {
         self.arena.deinit();

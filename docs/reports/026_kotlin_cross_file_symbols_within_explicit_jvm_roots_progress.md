@@ -1,0 +1,1522 @@
+---
+title: "Kotlin cross-file symbols within explicit JVM roots progress"
+doc_type: "progress_log"
+lifecycle: "active"
+status: "in_progress"
+agent_action: "reference_for_context"
+updated: "2026-12-04"
+---
+
+# 026: Kotlin Cross-File Symbols Within Explicit JVM Roots Progress
+
+Progress log for [Plan 026](../plans/026_kotlin_cross_file_symbols_within_explicit_jvm_roots.md)
+and proposed [ADR 023](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md).
+
+## Preconditions And Plan Readiness Gate, 2026-12-03
+
+- **Plan 020 P1 closure:** both P1 findings from the Plan 020 call-soundness
+  review are closed, including receiver refinement on `this` across open
+  classes, external contracts, final classes, and objects (`8242414`) and the
+  follow-up local-annotation regression P2 (`0e15729`; see
+  [Plan 020 progress log](020_minimal_kotlin_frontend_progress.md#receiver-refinement-p1-closure-2026-12-03)).
+- **Kotlin toolchain pin check:** `./scripts/check-kotlin-release.sh --latest`
+  reported pinned and local `kotlinc-jvm 2.4.21` and upstream `2.5.0`. All
+  Stage 0 probes use the pinned `2.4.21` compiler (JRE 25.0.4.1) and pinned
+  `tree-sitter-kotlin` v1.1.0 grammar.
+- **Gate status:** Stage 0 (compiler oracle, reproducible JVM fixtures, labeled
+  queries, and MCP baseline) is completed below. **Stage 1 stays blocked** until
+  the operator reviews the Stage 0 Rule 3 narrowing and accepts ADR 023 (with
+  its register row updated in `docs/adr/README.md`).
+
+## Stage 0: Compiler Oracle And Baseline
+
+Status: **completed** (Stage 1 gated on ADR 023 acceptance).
+
+### Reproducible JVM Fixtures
+
+Created zero-dependency Kotlin/JVM fixtures under
+[`fixtures/kotlin-cross-file/`](../../fixtures/kotlin-cross-file/README.md):
+
+- `fixtures/kotlin-cross-file/compilation_a/` (6 Kotlin files) — primary
+  independent compilation covering `sample.lib` and `sample.app` declarations,
+  explicit imports, import aliases, a dedicated wildcard-import file
+  (`WildcardCallers.kt`), extension/visibility/applicability counterexamples,
+  and parameter-refinement probes.
+- `fixtures/kotlin-cross-file/compilation_b/` (4 Kotlin files) — second
+  independent compilation reusing the exact same packages (`sample.lib`,
+  `sample.app`) and symbol names (`Token`, `top`, `value`, `PeerFinal`,
+  `peerTop`) with distinct runtime values (`lib-b-*`, `peer-b-*`) to prove
+  cross-compilation isolation.
+- `fixtures/kotlin-cross-file/labeled_queries.json` — 48 labeled queries across
+  all three ADR 023 rules (17 closed-root eligible positive targets and 31
+  nearby negative/fallback cases), naming source path, callable, line, written
+  symbol, `kotlinc-jvm 2.4.21` oracle target, and expected ADR 023 outcome.
+
+Compilation assumptions recorded for both roots: source-only Kotlin/JVM
+compilations with stdlib and JDK only, no external dependencies, no Java source
+inputs, no generated sources, no compiler plugins, and no custom implicit
+imports.
+
+### Compiler Oracle Table (`kotlinc-jvm 2.4.21` + `javap -c -p`)
+
+Both `compilation_a` and `compilation_b` compiled independently with exit code 0
+and ran cleanly via `java -cp`. `kotlinc` warned only on the intentional
+impossible cast `token as AltI` in `rule3ParamCastRefinement`.
+
+| Query / Case | Rule | `kotlinc 2.4.21` (`javap -c` / runtime) | Expected ADR 023 outcome |
+| --- | --- | --- | --- |
+| `rule1ImportedAlias(t: Alias): Alias` (`compilation_a`) | Rule 1 | `(Lsample/lib/Token;)Lsample/lib/Token;` | `fact` -> `compilation_a/.../Library.kt:3 Token` |
+| `rule1ImportedAlias(t: Alias): Alias` (`compilation_b`) | Rule 1 | `(Lsample/lib/Token;)Lsample/lib/Token;` (independent JAR) | `fact` -> `compilation_b/.../Library.kt:3 Token` |
+| `rule1SamePackage(p: PeerFinal): PeerFinal` | Rule 1 | `(Lsample/app/PeerFinal;)Lsample/app/PeerFinal;` | `fact` -> `compilation_a/.../Peer.kt:3 PeerFinal` |
+| `rule1InterfaceAndObject(s: ServiceIface, c: ConfigObj): ExplicitFinal` | Rule 1 | `(Lsample/lib/ServiceIface;Lsample/lib/ConfigObj;)Lsample/lib/ExplicitFinal;` | `fact` -> `Library.kt:25,29,17` |
+| `internal fun rule1Internal(i: InternalToken): InternalToken` | Rule 1 | `(Lsample/lib/InternalToken;)Lsample/lib/InternalToken;` | `fact` -> `Library.kt:21 InternalToken` |
+| `fun <Alias> rule1TypeParamShadow(x: Alias): Alias` | Rule 1 neg | Generic `<Alias>(Alias)Alias` (not `Token`) | `unresolved` (type parameter shadows import) |
+| `rule1TypeAlias(a: AliasType): AliasType` | Rule 1 neg | Expands to `sample.lib.Token` | `unresolved` (`typealias` excluded) |
+| `rule1Stdlib(s: String): Int` | Rule 1 neg | `(Ljava/lang/String;)I` | `unresolved` (stdlib/classpath outside closed root) |
+| `wildcardTypeRef(t: Token): Token` (`import sample.lib.*`) | Rule 1 neg | `(Lsample/lib/Token;)Lsample/lib/Token;` | `unresolved` (wildcard import) |
+| `rule2ImportAlias()` (`work()`) (`compilation_a` / `compilation_b`) | Rule 2 | `invokestatic LibraryKt.top`, prints `lib-a-top` / `lib-b-top` | `fact` -> root-local `Library.kt` `top` |
+| `rule2SamePackage()` (`peerTop()`) (`compilation_a` / `compilation_b`) | Rule 2 | `invokestatic PeerKt.peerTop`, prints `peer-a-top` / `peer-b-top` | `fact` -> root-local `Peer.kt:7 peerTop` |
+| `rule2Internal()` (`internalTop()`) | Rule 2 | `invokestatic LibraryKt.internalTop`, prints `lib-a-internal-top` | `fact` -> `Library.kt:67 internalTop` |
+| `rule2ExplicitBeatsSamePackage()` (`shared()`) | Rule 2 | `invokestatic LibraryKt.shared`, prints `lib-a-shared` (beats `sample.app.shared`) | `fact` -> `Library.kt:92 shared` |
+| `rule2LocalShadow()` (`val work = ...; work()`) | Rule 2 neg | `Function0.invoke`, prints `local-work` | `unresolved` (local binding shadows import) |
+| `rule2HiddenDeprecated()` (`import sample.lib.hiddenTop`) | Rule 2 neg | `invokestatic sample/app/PeerKt.hiddenTop`, prints `app-a-visible-hidden-fallback` | `unresolved` (annotated `HIDDEN` skips import and falls back to same-package) |
+| `rule2WithDefault()` / `rule2WithVararg()` | Rule 2 neg | `withDefaultTop$default` / `withVarargTop([I)`, prints `lib-a-default-top-1` / `lib-a-vararg-top-0` | `unresolved` (callee declares parameters) |
+| `rule2Overloaded()` / `rule2CompetingProp()` / `rule2ConstructorCall()` | Rule 2 neg | `overloadedTop()` / `compProp()` / `CompCtor.<init>` | `unresolved` (competing overload / property / constructor blocker) |
+| `rule2NestedLambda()` / `wildcardTopCall()` | Rule 2 neg | `invokestatic LibraryKt.top` | `unresolved` (nested lambda / wildcard import) |
+| `rule3AliasFinalParam(token: Alias)` (`compilation_a` / `compilation_b`) | Rule 3 | `invokevirtual Token.value`, prints `lib-a-token` / `lib-b-token` | `fact` -> root-local `Library.kt:4 Token.value` |
+| `rule3SamePackageFinalParam(peer: PeerFinal)` (`compilation_a` / `compilation_b`) | Rule 3 | `invokevirtual PeerFinal.ping`, prints `peer-a-ping` / `peer-b-ping` | `fact` -> root-local `Peer.kt:4 PeerFinal.ping` |
+| `rule3ExplicitFinalParam(ef: ExplicitFinal)` / `rule3InternalFinalParam(itok: InternalToken)` | Rule 3 | `invokevirtual ExplicitFinal.ping` / `InternalToken.internalValue$main`, prints `lib-a-explicit-final` / `lib-a-internal-member` | `fact` -> `Library.kt:18` / `Library.kt:22` |
+| `rule3ExtensionWinsOverIntMember(token: Alias)` (`token.pick("x")`) | Rule 3 neg | `invokestatic ExtensionsKt.pick`, prints `ext-pick-x` | `unresolved` (argument applicability; extension wins) |
+| `rule3PrivateMemberLostToExt(token: Alias)` (`token.secret()`) | Rule 3 neg | `invokestatic ExtensionsKt.secret`, prints `ext-secret` | `unresolved` (private member inaccessible; `Any.secret` wins) |
+| `rule3TypeArgLostToExt` (`token.value<String>()`) / `rule3TrailingLambdaLostToExt` (`token.value() {}`) / `rule3HiddenMemberLostToExt` | Rule 3 neg | `invokestatic ExtensionsKt.value` / `ExtensionsKt.hiddenMember`, prints `ext-gen-value` / `ext-lambda-value` / `ext-hidden-member` | `unresolved` (type arg / trailing lambda / annotated `HIDDEN` member) |
+| `rule3OpenClassParam` / `rule3InterfaceParam` / `rule3DataClassParam` / `rule3WithSuperParam` / `rule3WithCompanionParam` / `rule3WithNestedParam` / `rule3NullableParam` / `rule3OverloadedMember` / `wildcardParamCall` | Rule 3 neg | `OpenBox.value` / `ServiceIface.value` / `DataBox.value` / `WithSuper.value` / `WithCompanion.value` / `WithNested.value` / null-guarded `Token.value` / `Token.dup` / `Token.value` | `unresolved` (excluded receiver type or member shape) |
+| `rule3ShadowedParam(token: Alias)` (`val token = OpenBox(); token.value()`) | Rule 3 neg | `invokevirtual sample/lib/OpenBox.value`, prints `lib-a-open` | `unresolved` (local `val` shadows parameter) |
+| **`rule3ParamCastRefinement`** (`token as AltI; return token.value()`) | **Rule 3 narrowing** | **`invokeinterface sample/lib/AltI.value`** (not `Token.value`) | **`unresolved` (parameter receiver refined before call)** |
+| **`rule3ParamContractRefinement`** (`token.ensureAltI(); return token.value()`) | **Rule 3 narrowing** | **`invokeinterface sample/lib/AltI.value`** (zero compiler warnings!) | **`unresolved` (parameter receiver refined by external contract)** |
+| **`rule3ParamEqualityRefinement`** (`if (token == alt) return token.value()`) | **Rule 3 narrowing** | **`invokeinterface sample/lib/AltI.value`** (zero compiler warnings!) | **`unresolved` (parameter receiver refined by equality check)** |
+
+### ADR 023 Rule Narrowing From Stage 0 Probes
+
+Compiler probes surfaced one soundness gap in proposed ADR 023 Rule 3 before
+implementation started:
+
+- Even when parameter `r` has an ordinary `final class` type (`sample.lib.Token`,
+  with no supertypes, companion, nested classifier, `data`, or `value`),
+  `kotlinc-jvm 2.4.21` statically redirects `r.value()` to
+  `invokeinterface sample/lib/AltI.value` after `r as AltI`, after an external
+  contract `r.ensureAltI()` (zero warnings), or inside `if (r == alt)` (zero
+  warnings).
+- **Revision applied to proposed ADR 023:** Rule 3 now requires that parameter
+  `r` remain proven unrefined along every execution path from the start of the
+  caller's `function_body` to `r.m()` (paralleling ADR 017 Condition 7 for
+  `this`), leaving `r.m()` unresolved after casts, type/equality checks,
+  external/unresolved calls, non-local property reads, `object_literal`
+  initialization, or loops.
+
+### Pinned Grammar & Live MCP Baseline
+
+Ran `zig-out/bin/semidx-mcp --root fixtures/kotlin-cross-file` over stdio with
+default options (ADR 017 behavior, no `--kotlin-closed-root` yet):
+
+- **Sync and parse verification (`tree-sitter-kotlin` v1.1.0):**
+  `working_copy.status = "in_sync"`, `source_state_id = e95e20f06fabe3b958a205902f50f46fbaf3e14f759a005e3c6c67b68a10e786`,
+  **10/10 Kotlin units `current`**, `pending = 0`, `stale = 0`,
+  `analysis_failed = 0`, `unsupported_construct = 6` (expected uncovered forms:
+  `companion_object`, nested `class_declaration`, `type_alias`,
+  `property_declaration`, `extension function`, `annotated_expression`).
+- **Graph totals (`semidx_health detail="full"`):** 110 definitions, 370
+  recorded assertions (**241 `fact`** — existence, `CONTAINS`, and `DEFINES`
+  only; **129 `unresolved`** `CALLS`; **0 `approximate`**).
+- **Labeled query baseline (48 queries in `labeled_queries.json`):**
+
+| Rule | Slice | Queries | Source def found | Baseline `fact` | Baseline `unresolved` | Baseline absent |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Rule 1 (`REFERENCES`) | Eligible positives | 5 | 5 | 0 | 0 | 5 |
+| Rule 1 (`REFERENCES`) | Negative fallbacks | 4 | 4 | 0 | 0 | 4 |
+| Rule 2 (top-level `CALLS`) | Eligible positives | 6 | 6 | 0 | 6 | 0 |
+| Rule 2 (top-level `CALLS`) | Negative fallbacks | 9 | 9 | 0 | 9 | 0 |
+| Rule 3 (typed-param `CALLS`) | Eligible positives | 6 | 6 | 0 | 6 | 0 |
+| Rule 3 (typed-param `CALLS`) | Negative fallbacks | 18 | 18 | 0 | 18 | 0 |
+| **Total** | | **48** | **48** | **0** | **39** | **9** |
+
+- **Shared-symbol incoming `semidx_references` baseline (across both compilations):**
+  - `Token`: 2 targets, 0 relationships, 2 `unresolved_mentions`
+  - `top`: 2 targets, 0 relationships, 1 `unresolved_mentions` (aliased `work()` calls do not match target name `top`)
+  - `value`: 11 targets, 0 relationships, 16 `unresolved_mentions`
+  - `PeerFinal`: 2 targets, 0 relationships, 2 `unresolved_mentions`
+  - `peerTop`: 2 targets, 0 relationships, 2 `unresolved_mentions`
+  - `ping`: 3 targets, 0 relationships, 3 `unresolved_mentions`
+
+### Pinned External Kotlin/JVM Corpus & Separate Baselines
+
+#### Pinned Pure-JVM Corpus: `pinterest/ktlint`
+
+- **Repository and revision:** `https://github.com/pinterest/ktlint` pinned at
+  commit `a6d2533acb1836e1010af3f7842731f32133ec72`.
+- **Composition:** **417 `.kt` files, 0 `.java` files**, and 0 multiplatform
+  source sets, organized across 20 Gradle subprojects (`build-logic` + 19
+  `ktlint-*` modules; 38 Kotlin source/resource directories).
+- **Screened alternatives rejected before selection:**
+  - `square/kotlinpoet` (`4a62bdeae052bb535830c4e1c238e65714af483a`): rejected
+    because `kotlinpoet/build.gradle.kts` now uses `kotlin("multiplatform")`
+    rather than pure single-target Kotlin/JVM.
+  - `cbeust/klaxon` (`1173bdc568a6d339b45cf24a6a9c5c2f6847f42d`): rejected
+    because `klaxon/src/main/java` mixes Java source input (`1 .java`) and the
+    repository has 0 shared top-level type or function names across packages or
+    subprojects.
+
+#### Compilation Boundaries & Closed-Root Assumptions Audit
+
+- **Compilation roots:** `build-logic/src/main/kotlin` (6 `.kt`) plus 19
+  `ktlint-*` Gradle subprojects whose `src/main/kotlin` and `src/test/kotlin`
+  source sets compile separately, plus 6 `.kt` test fixture files under
+  `ktlint-cli/src/test/resources` (`2 .kt`) and
+  `ktlint-rule-engine/src/test/resources` (`4 .kt`).
+- **Shared names across separate compilations:** **17 shared top-level type
+  names** (`ASTNodeExtensionTest`, `AutocorrectDecision`, `CodeStyleValue`,
+  `Color`, `CommaSeparatedListValueParser`,
+  `DeprecatedEditorConfigPropertyException`, `DummyRule`, `EditorConfig`,
+  `EditorConfigProperty`, `ElementType`, `IdNamingPolicy`,
+  `MetaInfServicesTest`, `NoVarRule`, `RuleExecution`, `RuleId`, `RuleSetId`,
+  `SafeEnumValueParser`) and **40 shared top-level function names**
+  (`afterCodeSibling`, `beforeCodeSibling`, `betweenCodeSiblings`, `cast`,
+  `color`, `createDummyKtFile`, `createRuleExecutionEditorConfigProperty`,
+  `createRuleSetExecutionEditorConfigProperty`, `defaultValue`,
+  `dropTrailingEolComment`, `dummyPsiElement`, `findChildByTypeRecursively`,
+  `findParentByType`, `hasModifier`, `hasNewLineInClosedRange`,
+  `indentInternal`, `isPartOf`, `isPsiType`, `ktLintRuleExecutionPropertyName`,
+  `ktLintRuleSetExecutionPropertyName`, etc.) — notably duplicated between
+  `ktlint-rule-engine-core` and
+  `ktlint-com-pinterest-backward-compatibility`, and between
+  `ktlint-cli-reporter-plain` and `ktlint-cli-reporter-format`.
+- **Closed-root assumptions audit (against ADR 023 build-input contract):**
+  - *Compiler plugin:* `build-logic/src/main/kotlin/KotlinCommonPlugin.kt`
+    applies `org.jetbrains.kotlin.jvm` and the `dev.drewhamilton.poko` compiler
+    plugin across subprojects; `@Poko` appears in 11 `.kt` files across
+    `ktlint-cli-reporter-core`, `ktlint-rule-engine-core`,
+    `ktlint-com-pinterest-backward-compatibility`, `ktlint-rule-engine`, and
+    `ktlint-test`.
+  - *External and inter-project classpath dependencies:* 18 of 19 `ktlint-*`
+    modules declare inter-project (`projects.ktlint*`) and/or Maven classpath
+    dependencies (`kotlin-analysis-api`, `ec4j`, `clikt`, `slf4j`/`kotlin-logging`,
+    `sarif4k`, `junit5`, `assertj`, `janino`, `jimfs`). Only
+    `ktlint-cli-reporter-core/src/main/kotlin` (`4 .kt`) has zero Maven/project
+    dependencies, and it uses `@Poko` on `KtlintCliError`.
+  - *Parser closure (`tree-sitter-kotlin` v1.1.0):* 31 of 38 directories parse
+    100% `current`; 7 directories contain `analysis_failed` units
+    (`build-logic/src/main/kotlin` 4/6, `ktlint-cli/src/main/kotlin` 2/15,
+    `ktlint-rule-engine-core/src/main/kotlin` 1/27,
+    `ktlint-rule-engine/src/main/kotlin` 2/29,
+    `ktlint-ruleset-standard/src/main/kotlin` 1/112,
+    `ktlint-ruleset-standard/src/test/kotlin` 11/114,
+    `ktlint-test/src/main/kotlin` 1/5 — e.g. Kotlin 2.2 `context(...)`
+    parameters and multi-dollar `$$` string interpolation).
+  - *Eligibility verdict:* **0/19 labeled queries in `pinterest/ktlint`**
+    satisfy ADR 023's strict closed-root build-input contract (stdlib and JDK
+    only, no compiler plugins, no external/inter-project classpath
+    dependencies). Stage 0 therefore pairs `fixtures/kotlin-cross-file/`
+    (strict closed-root oracle: 17 eligible positives + 31 nearby negatives)
+    with `pinterest/ktlint@a6d2533acb1836e1010af3f7842731f32133ec72`
+    (real-world multi-module JVM corpus exercising cross-compilation shared
+    names, external classpath shadowing, parser gaps, and ADR 023 fallback
+    boundaries for Stage 5 comparison).
+
+#### Live MCP Baseline on `pinterest/ktlint`
+
+Ran `zig-out/bin/semidx-mcp` against the pinned `pinterest/ktlint` checkout
+with default options (ADR 017 behavior):
+
+- **Sync and parse verification (`tree-sitter-kotlin` v1.1.0):**
+  `working_copy.status = "in_sync"`, `snapshot.revision = 418`,
+  `source_state_id = 316fbbe03c6848b6392db11d729d20d4427f2a570d595f83f1f7e05c8fd95b22`,
+  **417 total units** (`417` Kotlin, `0` Java), **395 `current`**, **22
+  `pending`**, **0 `stale`**.
+- **Diagnostics:** `analysis_unavailable = 0`, `analysis_failed = 22`,
+  `unsupported_construct = 732`, `confirmed_absence = 37`.
+- **Graph totals (`semidx_health detail="full"`):** **2,094 definitions**,
+  **15,122 recorded assertions** (**5,023 `fact`**, **10,099 `unresolved`**,
+  **0 `approximate`**).
+
+#### Labeled Query Set & Baseline Results on `pinterest/ktlint` (19 Queries)
+
+| ID | Rule | Source location (`path:line`, callable, written symbol) | Expected target or fallback | Closed-root eligible? | Observed MCP baseline |
+| --- | --- | --- | --- | --- | --- |
+| Q01 | Rule 1 | `ktlint-cli-reporter-core/.../ReporterV2.kt:26`, `onLintError`, `KtlintCliError` | `ktlint-cli-reporter-core/.../KtlintCliError.kt:16` | No (`poko` plugin; `@Poko` on provider) | `absent` (def `onLintError` L24–27 found, 0 `fact`, 0 `unresolved`) |
+| Q02 | Rule 1 | `ktlint-cli-reporter-plain/.../PlainReporterProvider.kt:12`, `get`, `PlainReporter` | `ktlint-cli-reporter-plain/.../PlainReporter.kt:20` | No (`projects.ktlintCliReporterCore` + `poko`) | `absent` (def `get` L9–19 found, 0 `fact`, 0 `unresolved`) |
+| Q03 | Rule 1 | `ktlint-cli-reporter-plain/.../PlainReporterProvider.kt:23`, `getColor`, `Color` (shared #1) | `ktlint-cli-reporter-plain/.../Color.kt:7` (`enum class`) | No (`projects.ktlintCliReporterCore` + `poko`; `enum class` uncovered) | `absent` (def `getColor` L23–24 found, 0 `fact`, 0 `unresolved`) |
+| Q04 | Rule 1 | `ktlint-cli-reporter-format/.../FormatReporterProvider.kt:22`, `getColor`, `Color` (shared #2) | `ktlint-cli-reporter-format/.../Color.kt:7` (`enum class`) | No (`projects.ktlintCliReporterCore` + `poko`; `enum class` uncovered) | `absent` (def `getColor` L22–23 found, 0 `fact`, 0 `unresolved`) |
+| Q05 | Rule 1 | `ktlint-com-pinterest-backward-compatibility/.../Rule.kt:93`, `beforeFirstNode`, `EditorConfig` (shared #1) | `ktlint-com-pinterest-backward-compatibility/.../EditorConfig.kt:20` | No (external deps + `poko`; `@Poko` on provider) | `absent` (def `beforeFirstNode` L93 found, 0 `fact`, 0 `unresolved`) |
+| Q06 | Rule 1 | `ktlint-rule-engine-core/.../Rule.kt:99`, `beforeFirstNode`, `EditorConfig` (shared #2) | `ktlint-rule-engine-core/.../EditorConfig.kt:17` | No (external deps + `poko` + 1/27 `analysis_failed` in root; `@Poko` on provider) | `absent` (def `beforeFirstNode` L99 found, 0 `fact`, 0 `unresolved`) |
+| Q07 | Rule 1 | `ktlint-com-pinterest-backward-compatibility/.../Rule.kt:332`, `beforeFirstNode`, `EditorConfigIoGithubKtlint` | Cross-module `ktlint-rule-engine-core/.../EditorConfig.kt:17` (import alias) | No (cross-module dep + `poko`; inside `object_literal`, `@Poko` on provider) | `absent` (no enclosing def inside `object_literal`) |
+| Q08 | Rule 1 | `ktlint-rule-engine/.../CodeFormatter.kt:30`, `format`, `Code` | `ktlint-rule-engine/.../Code.kt:17` | No (external deps + `poko` + 2/29 `analysis_failed` in root) | `absent` (def `format` L29–90 found, 0 `fact`, 0 `unresolved`) |
+| Q09 | Rule 1 | `ktlint-rule-engine/.../ThreadSafeEditorConfigCache.kt:29`, `get`, `EditorConfigLoader` | External `org.ec4j.core.EditorConfigLoader` (explicit import shadows same-package `internal/EditorConfigLoader.kt:39`) | No (external `ec4j` dep + `poko` + 2/29 `analysis_failed` in root) | `absent` (def `get` L27–46 found, 0 `fact`, 0 `unresolved`) |
+| Q10 | Rule 2 | `ktlint-cli/.../GitHookCliktCommand.kt:28`, `installGitHook`, `exitKtLintProcess(...)` | `ktlint-cli/.../ExitCode.kt:5` (1 parameter; member caller) | No (external deps + `poko` + 2/15 `analysis_failed` in root) | `unresolved` (`Kotlin call passes value arguments whose types are unverified`) |
+| Q11 | Rule 2 | `ktlint-cli/.../KtlintCommandLine.kt:324`, `ruleProviders` initializer, `loadRuleProviders(...)` | `ktlint-cli/.../LoadRuleProviders.kt:17` (1 parameter; property initializer) | No (external deps + `poko` + 2/15 `analysis_failed` in root) | `absent` (property initializer uncovered; enclosing def is `KtlintCommandLine`) |
+| Q12 | Rule 2 | `ktlint-cli/.../ReporterAggregator.kt:58`, `aggregatedReporter`, `loadReporters(it)` | `ktlint-cli/.../LoadReporterProviders.kt:7` (1 parameter; nested lambda) | No (external deps + `poko` + 2/15 `analysis_failed` in root) | `unresolved` (`Kotlin call is inside a lambda, anonymous function, or local function declaration`) |
+| Q13 | Rule 2 | `ktlint-ruleset-standard/.../ImportOrderingRule.kt:242`, `companion object` property, `parseImportsLayout(value)` | `ktlint-ruleset-standard/.../ImportLayoutParser.kt:10` (1 parameter; `companion object`) | No (external deps + `poko` + 1/112 `analysis_failed` in root) | `absent` (`companion object` uncovered; enclosing def is `ImportOrderingRule`) |
+| Q14 | Rule 2 | `ktlint-rule-engine/.../RuleExecutionContext.kt:274`, `createRuleExecutionContext`, `buildPositionInTextLocator(normalizedText)` | `ktlint-rule-engine/.../PositionInTextLocator.kt:8` (1 parameter; caller unit failed parse) | No (external deps + `poko` + caller `analysis_failed`) | `absent` (`RuleExecutionContext.kt` is `pending` / `analysis_failed`, 0 defs) |
+| Q15 | Rule 2 | `ktlint-ruleset-standard/.../WrappingRule.kt:157`, `beforeVisitBlock`, `hasNewLineInClosedRange(...)` (shared fn) | Cross-module `ktlint-rule-engine-core/.../ASTNodeExtension.kt:472` (distinct from backward-compat L707) | No (cross-module dep + `poko` + 1/112 `analysis_failed`; extension caller, 2 params) | `absent` (extension method uncovered; enclosing def is `WrappingRule`) |
+| Q16 | Rule 3 | `ktlint-rule-engine/.../CodeFormatter.kt:35`, `format`, `code.fileNameOrStdin()` (`code: Code`) | `ktlint-rule-engine/.../Code.kt:24` (`Code` has companion; lambda in member fn) | No (external deps + `poko` + 2/29 `analysis_failed`) | `unresolved` (`Kotlin navigation or safe call has an unestablished receiver`) |
+| Q17 | Rule 3 | `ktlint-rule-engine/.../CodeFormatter.kt:61`, `format`, `code.filePathOrStdin()` (`code: Code`) | `ktlint-rule-engine/.../Code.kt:31` (`Code` has companion; lambda + loop) | No (external deps + `poko` + 2/29 `analysis_failed`) | `unresolved` (`Kotlin navigation or safe call has an unestablished receiver`) |
+| Q18 | Rule 3 | `ktlint-rule-engine/.../CodeFormatter.kt:117`, `hasLintErrorsThatCanBeAutocorrectedAfterFormat`, `noAutocorrectHandler.autocorrectDecision(...)` | `ktlint-rule-engine/.../AutocorrectHandler.kt:20` (extension caller; supertype `AutocorrectHandler`; 1 param) | No (external deps + `poko` + 2/29 `analysis_failed`) | `absent` (extension method uncovered; enclosing def is `CodeFormatter`) |
+| Q19 | Rule 3 | `ktlint-rule-engine/.../ThreadSafeEditorConfigCache.kt:57`, `reloadIfExists`, `cacheValue.editorConfigLoader.load(resource)` | External `org.ec4j.core.EditorConfigLoader.load` (chained property in nested lambdas, 1 param) | No (external `ec4j` dep + `poko` + 2/29 `analysis_failed`) | `unresolved` (`Kotlin navigation or safe call has an unestablished receiver`) |
+
+Baseline summary across the 19 `ktlint` queries:
+
+| Rule | Queries | Closed-root eligible | Baseline `fact` | Baseline `unresolved` | Baseline `absent` (`analysis_failed`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rule 1 (`REFERENCES`) | 9 | 0 | 0 | 0 | 9 (0) |
+| Rule 2 (top-level `CALLS`) | 6 | 0 | 0 | 2 | 4 (1) |
+| Rule 3 (typed-param `CALLS`) | 4 | 0 | 0 | 3 | 1 (0) |
+| **Total** | **19** | **0** | **0** | **5** | **14 (1)** |
+
+#### Shared-Symbol Incoming `semidx_references` Baseline (`pinterest/ktlint`)
+
+- `EditorConfig`: 2 targets, 0 relationships, 36 `unresolved_mentions`
+- `EditorConfigProperty`: 2 targets, 0 relationships, 2 `unresolved_mentions`
+- `ElementType`: 2 targets, 0 relationships, 0 `unresolved_mentions`
+- `RuleId`: 2 targets, 0 relationships, 3 `unresolved_mentions`
+- `RuleSetId`: 2 targets, 0 relationships, 0 `unresolved_mentions`
+- `AutocorrectDecision`: 0 targets (`enum class` uncovered), 0 relationships, 0 `unresolved_mentions`
+- `Color`: 0 targets (`enum class` uncovered), 0 relationships, 0 `unresolved_mentions`
+- `NoVarRule`: 2 targets, 0 relationships, 3 `unresolved_mentions`
+- `hasNewLineInClosedRange`: 2 targets, 0 relationships, 2 `unresolved_mentions`
+- `Code`: 1 target, 0 relationships, 0 `unresolved_mentions`
+- `EditorConfigLoader`: 1 target
+  (`io.github.ktlint.core.rule.engine.internal.EditorConfigLoader`, distinct
+  from external `org.ec4j.core.EditorConfigLoader`), 0 relationships, 2
+  `unresolved_mentions`
+
+#### Retained Plan 020 Multiplatform Baseline
+
+- **Retained Plan 020 multiplatform baseline (`kotlinx.coroutines` 1.10.2,
+  111 common files under `kotlinx-coroutines-core/common/src`):** 109 current +
+  2 parse failures (`Channel.kt`, `Semaphore.kt`), 916 definitions, 1,868
+  unresolved calls, 0 call facts
+  ([Plan 020 log](020_minimal_kotlin_frontend_progress.md#computed-call-fix-2026-12-01)).
+  Retained separately because common multiplatform sources do not satisfy
+  ADR 023's source-only JVM closed-root assumptions.
+
+### Stage 0 Verification & Handoff
+
+- Compiler oracle: both `compilation_a` and `compilation_b` compiled with
+  `kotlinc-jvm 2.4.21`, executed via `java -cp`, and inspected with `javap -c -p`.
+- Live MCP baseline (fixtures): `zig-out/bin/semidx-mcp --root fixtures/kotlin-cross-file`
+  served `semidx_sync`, `semidx_health`, `semidx_find_definitions`,
+  `semidx_context`, and `semidx_references` over all 48 queries and exited 0.
+- Live MCP baseline (external JVM corpus): `zig-out/bin/semidx-mcp` indexed the
+  pinned `pinterest/ktlint@a6d2533acb1836e1010af3f7842731f32133ec72` checkout
+  and served `semidx_sync`, `semidx_health`, `semidx_repo_map`,
+  `semidx_find_definitions`, `semidx_context`, and `semidx_references` over all
+  19 labeled queries; no third-party repository files were added to this
+  workspace.
+- Full repository lanes with the new committed fixtures in place:
+  - `zig fmt --check build.zig src tests` — passed.
+  - `zig build test test-mcp preview-gate --summary all` — passed, 37/37 steps,
+    457/459 tests (2 skipped), with dogfood recovery exercising all 116 units
+    (including the 10 new Kotlin fixture files: 32 one-shot / 27 rebuilds,
+    32 sticky / 28 rebuilds).
+  - `./scripts/check-plan-status.sh` — Plan 026 and this progress log agree
+    (`blocked`); `./scripts/check-register-status.sh` — register drift: none;
+    `./scripts/check-readme-stewardship.sh --all` — passed.
+- **Next:** Operator review of the Stage 0 oracle table and narrowed Rule 3 in
+  [ADR 023](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md),
+  then acceptance of ADR 023 (updating both frontmatter and `docs/adr/README.md`)
+  before starting Stage 1.
+
+### Independent review of the `ktlint` baseline, 2026-12-03
+
+- **P2, open: the real-project baseline does not exercise admission of the new
+  facts.** All 19 labeled queries are outside ADR 023's build-input contract.
+  The new option takes the caller's assertion that the configured source root
+  describes a closed compilation. It does not read Gradle or discover `poko`
+  and classpath inputs. Keep `ktlint` under default options as a compatibility
+  and parser baseline. Do not interpret zero new facts there as a test that the
+  resolver rejects unsupported Gradle compilations with the option enabled.
+  Before enabling new fact rules, select a positive real Kotlin/JVM sample
+  inside the contract or explicitly approve fixture-only evidence for positive
+  admission at Stage 5. This evidence gap does not block work on scope and
+  declaration inventory after ADR 023 is accepted.
+- Independently checked the clean `ktlint` checkout at
+  `a6d2533acb1836e1010af3f7842731f32133ec72` and re-ran MCP under default
+  options. The source-state ID, 417 units (395 current and 22 pending), 2,094
+  definitions, 5,023 facts, and 10,099 unresolved assertions matched. Checked
+  the 19 labeled source occurrences with `semidx_find_definitions` and
+  `semidx_context`: zero facts, five unresolved calls, and 14 absent claims.
+  The `poko` application in the common Kotlin build plugin is present in the
+  pinned source. This review covers the new `ktlint` evidence in `12528e6`.
+
+### Independent Stage 1 working-copy review, 2026-12-03
+
+Reviewed the uncommitted Stage 1 implementation over `24d6837`, including the
+untracked `src/frontends/kotlin_scope.zig`. The snapshot adds explicit roots,
+declaration inventory, reader hints, and MCP startup and recovery plumbing.
+
+- **P2, confirmed, open: the Stage 1 closure test fails.** In
+  `tests/vertical_slice_test.zig`, adding `package a\nclass Broken {\n` keeps
+  its own root open. The test expects `unclosed_unit`, but `Scope.closureStatus`
+  returns `pending_or_stale_unit` first for the pending graph unit. Align the
+  reason and its assertion deliberately. An isolated copy with only that
+  expectation adjusted passed the later repair, scan blocker, and availability
+  cases in the same test.
+- **P2, confirmed, open: a moved reader is reanalyzed by its former root.**
+  `kotlin_scope.Scope.moveUnit` updates membership and inventory and leaves
+  the old reader hints in place. `Upkeep.collectKotlinOwed` consumes them
+  without checking the reader's current scope. In an isolated vertical-slice
+  probe, registered `a/Reader.kt` for `demo.work`, moved it into `b`, then
+  added a parameter to `a/Provider.kt`. The normal rescan invoked the frontend
+  twice, once for the edited provider and once for the moved reader. Stages
+  with active reader registration would violate the disjoint-root reanalysis
+  boundary. Filter hints by current root or remove obsolete hints on moves.
+- **P2, confirmed, open: partial aspect allocation leaks.** In
+  `kotlin_scope.upsertAspect`, the cleanup starts after all owned fields have
+  been copied. An isolated `checkAllAllocationFailures` probe failed the name
+  allocation after duplicating `demo` and reported 4 bytes allocated and 0
+  freed. Give each allocation an owner before the next fallible step.
+  Exercise the scoped path under failure injection alongside default recovery.
+- Live MCP on the Stage 0 fixtures accepted two disjoint roots and rejected a
+  missing or overlapping root. The source-state ID and graph totals matched
+  with the option omitted and enabled (110 definitions, 241 facts and 129
+  unresolved). `zig fmt --check build.zig src tests` passed. The combined
+  `zig build test test-mcp preview-gate --summary all` exited 1, with 35/37
+  steps succeeded, 464 tests passed, two skipped and one failed. Both dogfood
+  recovery modes and `preview-gate` passed.
+- **Review disposition:** `blocked` for Stage 1. Implementation 5/8 (6.6/10):
+  semantic correctness 2, supported coverage 2, incremental equivalence 1,
+  failure handling 0. No fix score applies to this implementation review.
+
+### Stage 1 fix cycle 1, 2026-12-04
+
+Fixes for the three P2 findings of the Stage 1 working-copy review, made on
+`d45e3d6` (the checkpoint commit of the reviewed working copy). Stage 2 has not
+started. This is fix cycle 1; it awaits an independent review.
+
+- **P2 closure reason, fixed.** A Kotlin unit that does not parse is never
+  marked analyzed, so the graph holds it `pending` (or `stale`, if it was
+  current before the edit). `Scope.closureStatus` checks the graph's freshness
+  before the unit's inventory, and that order is kept on purpose: the
+  inventory is only consulted for a current unit. The test now expects
+  `pending_or_stale_unit` for the broken file, asserts the unit is `pending`
+  and that its inventory still records `!parse_clean` and `opens_scope`, and
+  adds the `stale` case by breaking the repaired file again. A new unit test,
+  `Scope reports a unit's graph freshness before its inventory`, pins both
+  reasons: `pending_or_stale_unit` for a never-analyzed unit whose inventory
+  opens the root, and `unclosed_unit` once the same unit is current with an
+  opening inventory or with none. Files: `src/frontends/kotlin_scope.zig`,
+  `tests/vertical_slice_test.zig`.
+- **P2 moved reader, fixed.** Root cause confirmed: a move cleared membership
+  and inventory and kept the reader's hints under its former root, which
+  `Upkeep.collectKotlinOwed` reads without checking membership. A unit that
+  leaves a root, by move, retrack, or removal, now leaves that root's scope,
+  name and member reader lists (`Scope.leaveScope`). An emptied list stays in
+  its map until `deinit`, so the removal cannot fail. Before the fix the new
+  vertical-slice test, `a Kotlin reader moved to another closed root is no
+  longer reanalyzed for its former root's providers`, failed with
+  `expected 1, found 2` frontend invocations for a provider edit in the former
+  root after the reader moved through an ordinary rescan. After the fix it
+  passes. Its positive control (two invocations while the reader is still in
+  `a`) passes on both revisions. The test also checks that a removed reader
+  leaves no hint. Stage 1 registers no hints from the frontend, so the test
+  notes them directly through `Scope`. File: `src/frontends/kotlin_scope.zig`.
+- **P2 partial aspect allocation, fixed.** `upsertAspect` now gives each copied
+  string to the aspect before the next copy or the append, and one errdefer
+  frees exactly the copies made. The new failure-injection test
+  `Kotlin closed-root bookkeeping that fails at any allocation leaks nothing`
+  (`src/frontends/root.zig`) runs `checkAllAllocationFailures` over inventory
+  extraction, scope tracking, reader hints, `aspectsOf`, and a move between
+  roots. With the old `upsertAspect` body restored it failed at
+  `fail_index: 63/78` with 63 allocations and 62 frees, on the `name` copy after
+  the `package` copy, which matches the review's reproduction. It passes with
+  the fix.
+- **Same defect class found by the new failure-injection test, fixed.** The
+  first run of that test failed earlier, at `fail_index: 19/78`, in
+  `kotlin.extractUnitInventory`: a signature string was lost when
+  `getOrPut` failed. Reading the function found the same pattern at every
+  append of a freshly copied name in `extractUnitInventory` and
+  `extractClassInventory`, a lost class name when `toOwnedSlice` failed, and
+  lost slices when a later `toOwnedSlice` failed. Each append now reserves
+  capacity before copying, and the final slices move into the returned
+  inventory one by one under its errdefer. `Scope.noteNameReader` and
+  `noteMemberReader` freed no key when `getOrPut` failed. They now share
+  `noteReader`, which owns the key. All of these are covered by the
+  failure-injection test above. `Upkeep.noteChangedKotlinName` and
+  `noteChangedKotlinMember` (`src/root.zig`) had the same key leak and were
+  fixed the same way. That fix comes from reading the code. No leak-detecting
+  test covers it, because the MCP recovery harness allocates through
+  `std.heap.c_allocator`. Files: `src/frontends/kotlin.zig`,
+  `src/frontends/kotlin_scope.zig`, `src/root.zig`.
+- **Scoped recovery under failure injection.** `src/mcp/root.zig` adds
+  `KotlinRootsTree`, which has two closed roots and units outside them. The
+  refresh edits a provider's surface, moves a reader between roots, removes a
+  unit, adds a broken unit, and adds Java input to a root. It runs through the
+  same `expectRecovery` harness as the default `SmallTree`, failing every
+  allocation in turn, one-shot and sticky. The recovery projection now also
+  covers each root's closure verdict and the root of every tracked unit
+  (`projectServer`). For a tree without closed roots it is unchanged. Server
+  options come from the tree (`treeOptions`). The id-stability check allows the
+  moves a tree declares (`pathAfter`), because a moved unit keeps its entity
+  ids at a new path. Both scoped tests pass.
+- **New finding, P2, pre-existing, open, outside Plan 026: a new Java package
+  crashes the rebuild after a failed refresh.** In
+  `java_packages.Packages.note` and `noteImports`, a failure of the key copy
+  after a successful `getOrPut` leaves the entry's list undefined. The
+  retired index then segfaults in `Packages.deinit` at `0xaaaaaaaaaaaaaaaa`
+  (`src/mcp/sync.zig` `retired.deinit()`). It was reproduced with
+  `KotlinRootsTree` whose refresh adds `comp_a/src/Interop.java` as the first
+  unit of Java package `demo`, and again with the tree's closed roots removed,
+  so it does not depend on ADR 023. The default `SmallTree` never introduces a
+  new Java package, so its recovery tests missed it. `KotlinRootsTree` now
+  keeps `outside/Legacy.java` in package `demo` on both sides, so the scoped
+  tests exercise Kotlin state. The Java defect is left for the operator to
+  schedule. It is a follow-up candidate, and this fix cycle does not touch it.
+- **Verification.**
+  - `./scripts/check-zig-version.sh`: Zig 0.16.0 matches.
+  - `zig fmt --check build.zig src tests`: passed.
+  - `zig build test --summary all` before any fix: 459/463 passed, 2 skipped,
+    with 2 failures (the moved-reader test and the failure-injection test).
+  - `zig build test-mcp --summary all` after the fixes: 11/11 steps, 88/89
+    tests passed, 1 skipped.
+  - `zig build test test-mcp preview-gate --summary all`: exit 0, 37/37 steps,
+    470/472 tests passed (2 skipped). Dogfood recovery over 117 units had 32
+    one-shot failure points with 27 rebuilds and 32 sticky failure points with
+    28 rebuilds. `preview-gate` recorded 48 hard passes and no failures.
+- **Fix rubric (self-assessed, pending independent review).** Root cause 2:
+  the original reproductions identify each cause. Before and after 2: the
+  moved-reader and aspect-leak reproductions fail before their fixes and pass
+  after them. The closure reason fix changes no behavior, so its evidence is
+  the updated assertions. Neighboring counterexample 2: a stale unit gives the
+  same reason, a current unit with an opening inventory gives `unclosed_unit`,
+  and a removed reader drops its hints. Positive control 2: the reader is
+  reanalyzed while it stays in its root, and every closure and recovery case
+  converges to a fresh index.
+- **Residual risk.** No frontend registers reader hints until Stage 2, so the
+  hint removal is proven only through hints noted directly. The `Upkeep` key
+  fix has no leak-detecting test. Stage 1 stays `blocked` until a review of
+  this fix cycle.
+
+### Stage 1 fix cycle 1 acceptance review, 2026-12-04
+
+- **Accepted revision:** `5dc47f0`. Stage 1 required one completed fix cycle.
+  All three P2 findings from the working-copy review are closed. The closure
+  reason mismatch came from the original test, and the moved-reader and
+  partial-allocation defects were present in the original implementation.
+- Broken pending and stale units preserve the `pending_or_stale_unit`
+  reason. The unit test separately checks an analyzed unit with unavailable
+  inventory yields `unclosed_unit`. The focused review probes from the prior
+  round now pass for partial aspect allocation and moving across roots. An
+  additional probe confirms re-registration in the destination root survives
+  a same-root rename and is cleared when the unit leaves that root. Frontend
+  registration of these hints is still future Stage 2 work.
+- In an isolated test, `checkAllAllocationFailures` passed for the `Upkeep`
+  changed-name and changed-member keys, including repeated insertion. The
+  checked-in scoped recovery tests also passed in both failure modes.
+- Independently ran `zig fmt --check build.zig src tests` and
+  `zig build test test-mcp preview-gate --summary all`. The latter passed
+  37/37 steps, with 470 tests passed and two skipped.
+- **Java P2, confirmed, pre-existing, open.** The first-provider refresh
+  probe reproduced the crash during `Packages.deinit` on both `24d6837` and
+  `5dc47f0` with default MCP options. [Follow-up 028](../followups/028_java_new_package_refresh_allocation_failure.md)
+  tracks it separately from Stage 1.
+- **Implementation: 8/8 (10/10).** Semantic correctness 2, supported coverage
+  2, incremental equivalence 2, failure handling 2 within the Stage 1 scope.
+  **Fix: 8/8 (10/10).** Root cause 2, before and after 2, neighboring
+  counterexamples 2, positive controls 2.
+- Stage 2 is the next implementation stage. Before new facts are enabled,
+  the Stage 0 real-project evidence gap still needs either an eligible JVM
+  sample or an explicit decision to use the closed-root fixtures for positive
+  admission evidence.
+
+### Real-project evidence for rule 1, 2026-12-04
+
+- **Operator decision, 2026-12-04:** select a real Kotlin/JVM module inside
+  the ADR 023 build-input contract before new facts are enabled, rather than
+  accept fixture-only positive admission evidence.
+- **Selected corpus:** `stan-roelofs/Kotlin-Gameboy-Emulator` at commit
+  `902ff72ce1dd47e1f669514b431a49c2ef5d2434` (GPL-3.0), closed root
+  `gameboy-lib/src/main/kotlin`: 183 `.kt` files, 0 `.java` files, in packages
+  under `nl.stanroelofs.gameboy`. No third-party file was added to this
+  workspace.
+- **Build-input audit.** The root `build.gradle` applies
+  `org.jetbrains.kotlin.jvm` 1.4.31 to every subproject and declares
+  `kotlin-stdlib` and `kotlin-reflect`. `gameboy-lib/build.gradle` adds
+  `java-library`, `dokka`, `maven-publish` and `signing`, none of which is a
+  compiler plugin, and a test-only `junit` dependency. The main source set
+  imports nothing from outside the project except `kotlin.random.Random`, so
+  `kotlin-reflect` is declared but unused.
+- **Compilation assumption, stated as a narrowing.** The evidence compilation
+  is not the Gradle build. It is the pinned compiler over the 183 main files
+  with the stdlib and the JDK only:
+  `kotlinc-jvm -no-reflect -d <out> @<list of gameboy-lib/src/main/**/*.kt>`.
+  With `kotlinc-jvm 2.4.21` it exited 0 with no warnings and wrote 220 classes.
+  Results apply to that compilation. The Gradle build also puts the unused
+  `kotlin-reflect` on the classpath.
+- **Reproduction.** `git clone --filter=blob:none --no-checkout
+  https://github.com/stan-roelofs/Kotlin-Gameboy-Emulator.git`, then
+  `git sparse-checkout set gameboy-lib/src/main gameboy-lib/build.gradle
+  build.gradle settings.gradle` and `git checkout 902ff72`. Compile as above,
+  then run `javap -s -p` on the classes named in the oracle column below.
+  `semidx-mcp --root <clone> [--kotlin-closed-root gameboy-lib/src/main/kotlin]`
+  serves the MCP baseline.
+- **Parser closure and Stage 1 verdict.** The pinned `tree-sitter-kotlin`
+  v1.1.0 left all 183 units `current`, with no `analysis_failed` unit and no
+  scan diagnostic. A temporary, uncommitted vertical-slice probe against
+  `5dc47f0`/`67fd058` reported `closed` for the root and closed packages
+  `cpu`, `cpu.instructions`, `memory`, `memory.cartridge` and
+  `memory.io.graphics`. No unit inventory opened its package.
+- **Live MCP baseline.** With the option omitted and enabled the results are
+  identical: `source_state_id = aa8391b9284f573f8983e332fbee776657c71edd779fba364018c9af4fd98bef`,
+  183/183 units `current`, `unsupported_construct = 360`,
+  `confirmed_absence = 3`, 698 definitions and 3,015 assertions (1,766 `fact`,
+  1,249 `unresolved`, 0 `approximate`). `semidx_find_definitions` found every
+  labeled caller below as a covered `method`. `semidx_references` reported 0
+  incoming relationships for `Instruction`, `SpritePosition`,
+  `VSyncListener`, `Color`, `Pixel`, `Register` and `Buffer`, so every rule 1
+  query below is `absent` at baseline.
+
+#### Labeled rule 1 queries on `gameboy-lib`
+
+Paths are relative to `gameboy-lib/src/main/kotlin/nl/stanroelofs/gameboy/`.
+Oracle descriptors come from `javap -s -p` on the `kotlinc-jvm 2.4.21`
+output.
+
+| ID | Source (`path:line`, callable, written type) | Lookup | Expected ADR 023 outcome | Oracle |
+| --- | --- | --- | --- | --- |
+| G01 | `cpu/InstructionsPool.kt:6`, `InstructionsPool.getInstruction`, return `Instruction` | explicit import, other package | `fact` -> `cpu/instructions/Instruction.kt:9` (`abstract class`) | `(I)Lnl/stanroelofs/gameboy/cpu/instructions/Instruction;` |
+| G02 | `cpu/InstructionsPoolImpl.kt:836`, `InstructionsPoolImpl.getInstruction`, return `Instruction` | explicit import beside eight wildcard imports of other packages | `fact` -> `Instruction.kt:9` | same descriptor |
+| G03 | `memory/io/graphics/Fetcher.kt:167`, `Fetcher.startFetchingSprite`, `SpritePosition` | same package | `fact` -> `memory/io/graphics/SpritePosition.kt:3` (final class) | `(Lnl/stanroelofs/gameboy/memory/io/graphics/SpritePosition;I)V` |
+| G04 | `memory/io/graphics/Lcd.kt:39`, `Lcd.addListener`, `VSyncListener` | same package | `fact` -> `memory/io/graphics/VSyncListener.kt:4` (interface) | `(Lnl/stanroelofs/gameboy/memory/io/graphics/VSyncListener;)V` |
+| G05 | `memory/io/graphics/Palette.kt:24`, `Palette.getColor`, return `Color` | same package | `fact` -> `memory/io/graphics/Color.kt:3` | `(I)Lnl/stanroelofs/gameboy/memory/io/graphics/Color;` |
+| G06 | `memory/io/graphics/Palette.kt:32`, abstract `Palette.applyPalette`, return `Color` | same package | `fact` -> `Color.kt:3` | same descriptor |
+| G07 | `memory/io/graphics/Palette.kt:45`, `PaletteDMG.applyPalette`, return `Color` | same package | `fact` -> `Color.kt:3` | same descriptor |
+| G08 | `memory/io/graphics/Palette.kt:60`, `PaletteCGB.applyPalette`, return `Color` | same package | `fact` -> `Color.kt:3` | same descriptor |
+| G09 | `memory/io/graphics/PixelRenderer.kt:4`, `PixelRenderer.renderPixel`, `bgPixel: Pixel` | same package | `fact` -> `memory/io/graphics/Pixel.kt:3` (`abstract class`) | `(Lnl/stanroelofs/gameboy/memory/io/graphics/Pixel;Lnl/stanroelofs/gameboy/memory/io/graphics/Pixel;)V` |
+| G10 | `memory/io/graphics/PixelRenderer.kt:16`, `PixelRendererCGB.renderPixel`, `bgPixel: Pixel` | same package | `fact` -> `Pixel.kt:3` | same descriptor |
+| G11 | `memory/io/graphics/PixelRenderer.kt:35`, `PixelRendererDMG.renderPixel`, `bgPixel: Pixel` | same package | `fact` -> `Pixel.kt:3` | same descriptor |
+| G12 | `memory/Register.kt:11`, `Register.inc`, return `Register` | same file | `fact` -> `memory/Register.kt:5` (`open class`) | `()Lnl/stanroelofs/gameboy/memory/Register;` |
+| G13 | `memory/io/graphics/PixelRenderer.kt:4`, `:16`, `:35`, `oamPixel: Pixel?` | nullable written type, same package | `fact` -> `Pixel.kt:3` after the [rule 1 amendment](#adr-023-rule-1-amendment-2026-12-04); `unresolved` before it | second parameter `Lnl/stanroelofs/gameboy/memory/io/graphics/Pixel;` |
+| G14 | `cpu/InstructionsPool.kt:6`, `getInstruction`, `opcode: Int` | stdlib | `unresolved` (classpath type outside the closed root) | `(I)...` |
+| G15 | `memory/io/graphics/Ppu.kt:142`, `Ppu.getMode`, return `ModeEnum` | nested `enum class` in `Ppu` | `unresolved` (nested classifier; enum uncovered) | `()Lnl/stanroelofs/gameboy/memory/io/graphics/Ppu$ModeEnum;` |
+| G16 | `memory/cartridge/MBC.kt:15`, `MBC.loadRom`, `Buffer<Byte>` | explicit import, type arguments | `absent`: no claim, type arguments are outside rule 1 (corrected from `unresolved` after the Stage 2 review P3) | `(Lnl/stanroelofs/gameboy/utils/Buffer;)V` |
+| G17 | `memory/io/graphics/mode/PixelTransfer.kt:22`, `PixelTransfer.start`, `Array<SpritePosition?>` | project type only as a type argument | `absent`: no claim, type arguments are outside rule 1 | `([Lnl/stanroelofs/gameboy/memory/io/graphics/SpritePosition;)V` |
+
+- **Totals:** 12 eligible positive occurrences: 11 cross-file and 1
+  same-file. Two are cross-package through an explicit import and ten are
+  same-package. Their providers are an abstract class, an open class, final
+  classes and an interface. There are 3 nullable occurrences awaiting a
+  decision and 4 nearby negatives. The baseline is `absent` for all of them.
+- **Rules 2 and 3 in this module: no callers.** Both rules apply only inside
+  an ordinary covered top-level function, and `gameboy-lib` declares none. Its
+  only top-level functions are extension functions in `utils/`. Real-project
+  evidence for Stages 3 and 4 is still open. A rough text count found 10
+  possible rule 2 occurrences in `y9san9/kotlin-simple-json`
+  (`bc25b4548c9da0d655fe8ac1001321aa85bf1ad2`, default package, 35 units
+  `current`, compiles with the stdlib only). That count is unverified.
+- **Open question for Stage 2: nullable signature types.** ADR 023 rule 1
+  admits "a simple written type name" and does not mention nullability, while
+  rule 3 explicitly requires a non-null type. A nullable type such as `Pixel?`
+  names the same classifier, and the compiler emits `Pixel` in the
+  descriptor. Until the operator decides, G13 is counted outside acceptance
+  and the conservative reading (unresolved) applies. **Resolved** by the
+  operator on 2026-12-04; see the next section.
+
+#### Candidate screening
+
+The screening used a GitHub repository search by topic (`lox`, `interpreter`,
+`compiler`, `emulator`, `raytracer` and others) and by keyword
+(`interpreter`, `advent of code`, `parser combinator`, `solver`, `chess`,
+`json parser` and others), restricted to Kotlin. Topic search contributed 173
+repositories, screened from 10 stars up, and keyword search 252 more with at
+least 5 stars. Of these, 297 were 60 MB or smaller and readable, and
+25 had only Kotlin sources and build files with no multiplatform, Android,
+`kapt`, KSP, serialization, Compose, `allopen`, `noarg`, Spring, JPA or ANTLR
+plugin and no main dependency other than the Kotlin stdlib or reflect.
+Maven `pom.xml` dependencies were checked by hand. Candidates rejected after
+inspection:
+
+- `sekwiatkowski/komputation`, `iamgio/pikt`: external main dependencies in
+  `pom.xml` (`jblas`, `jcuda`, `commons-io`; `zip4j`, `snakeyaml`,
+  `log4j-core`).
+- `searles/parsing` (`6e25f29`): imports `kotlin.reflect.jvm.jvmErasure`,
+  which needs `kotlin-reflect`; the repository has no license.
+- `pin3da/CraftingInterpreters` (`85dc527`): does not compile with
+  `kotlinc-jvm 2.4.21` (`Parser.kt:239`, non-exhaustive `when`).
+- `zogar1993/jsonkraken` (`94d600d`): 2 of 50 units `pending` under the
+  pinned grammar, so the root cannot close.
+- `tginsberg/advent-2023-kotlin`, `tginsberg/advent-2024-kotlin`: closed and
+  compiling, but every rule 1 candidate (5 and 6) targets one class,
+  `Point2D`.
+- `sargunv/cakeparse`, `d-plaindoux/parsec.kotlin`: closed and compiling,
+  with one rule 1 candidate each.
+- `y9san9/kotlin-simple-json`: closed and compiling. Its 5 rule 1 candidates
+  all target one interface, `Consumer`.
+- `aurelilia/klox`, `ixionlang/ixion`, `ReevaJS/reeva`, `CASC-Lang/Yakou`,
+  `moirai-lang/moirai-kt`, `mrjameshamilton/klox`, `korlibs/ktcc`,
+  `Rhovas/Interpreter`: compiler plugins, multiplatform targets, ANTLR
+  generation or external dependencies.
+
+### ADR 023 rule 1 amendment, 2026-12-04
+
+- **Operator decision:** admit nullable signature types under rule 1 (option
+  A). `T` and `T?` use the same lookup and guards, the `REFERENCES` target is
+  the declaration of `T`, and the evidence keeps the written `T?`. Rule 3 keeps
+  its non-null receiver; admitting nullable receivers for `CALLS` is a separate
+  decision this step does not need. The operator's rationale: Kotlin Symbol
+  Processing models a resolved type as a declaration plus a nullability flag,
+  and keeps the written type reference separately. Acceptance: `Pixel` and
+  `Pixel?` reach one declaration under the same visibility conditions, and a
+  `T?` whose `T` is a type parameter shadowing a same-name class does not.
+  `Buffer<Byte>` and `Array<SpritePosition?>` stay outside current coverage.
+- **Compiler probes before the amendment.** `kotlinc-jvm 2.4.21` probes,
+  read with `javap -s -p`, checked the lookup order rule 1 relies on. They
+  found a gap in the accepted text. Inside a subclass method, a nested
+  classifier of any class in the superclass chain takes precedence over a
+  same-package class and over an explicit import, even when it is `private`.
+  A JDK superclass does the same: under `Thread`, `State` is
+  `Thread$State`. The type's own companion contributes its nested classifiers;
+  a superclass's companion and implemented interfaces contribute none.
+  [ADR 023](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md#rule-1-amendment-2026-12-04)
+  records the probe table, and rule 1 now names these sources and leaves a
+  lookup in a type whose superclass is outside the root unresolved.
+- **Fixture twins.** `compilation_a/src/sample/app/Callers.kt` gains, after
+  its last existing line so no labeled line moves,
+  `rule1SamePackageNullable(p: PeerFinal?)`,
+  `<PeerFinal> rule1TypeParamShadowNullable(x: PeerFinal?)`, a superclass
+  `NestedHolder` with nested `PeerFinal` and `ConfigObj`, a subclass
+  `InheritsNested` with an inherited-shadow method, an
+  inherited-beats-explicit-import method and a chain positive
+  (`t: Alias?` -> `Token`, return `ExplicitFinal`), and
+  `OutsideSuper : Exception()`. The existing `rule1Nullable(t: Alias?)` is the
+  explicit-import nullable twin. All compile with the pinned compiler; the
+  only warning is the existing `this cast can never succeed` at line 134.
+  `labeled_queries.json` gains seven rule 1 queries (55 in all) with their
+  descriptors: `r1-nullable-import-alias`, `r1-nullable-same-package`,
+  `r1-neg-type-param-shadow-nullable`, `r1-neg-inherited-nested`,
+  `r1-neg-inherited-nested-beats-import`, `r1-inherited-chain-positive` and
+  `r1-neg-outside-superclass`. The last is a conservative fallback: the
+  compiler selects `sample.app.PeerFinal` there.
+- **Real-project labels.** G13 becomes 3 eligible positives, so `gameboy-lib`
+  has 15 eligible rule 1 positives. The superclass chains of the labeled
+  callers stay inside the root: `PaletteDMG` and `PaletteCGB` extend the
+  same-package `Palette`, which declares no nested classifier, and the
+  other callers implement interfaces or declare no supertype.
+
+## Stage 2: Inter-File Type References And Provider Invalidation, 2026-12-04
+
+Status: implemented on `dev` and awaiting review. Base `59ef7eb` (rule 1
+amendment).
+
+### What changed
+
+- **Rule 1 resolver.** The new `src/frontends/kotlin_types.zig` answers each
+  simple written signature type of a unit in an explicit closed root before
+  the frontend runs, in this order:
+  1. **Root closure.** The verdict is computed as the reader sees it: its own
+     fresh inventory replaces its unsettled graph freshness, and a fixed
+     blocker precedence keeps the verdict independent of membership order.
+  2. **Inherited nested classifiers (methods only).** The walk follows the
+     enclosing type's superclass chain through the inventories of the units
+     that declare each class. A superclass outside the root, an ambiguous
+     import of a superclass name, or a qualified superclass name leaves the
+     lookup unresolved. Interfaces end a branch.
+  3. **Explicit import.** An import that cannot be settled stays unresolved:
+     a competing import, a package the root does not declare, or a path
+     whose parent is a top-level type of the root (a possible nested
+     classifier).
+  4. **Same package.** No match falls back to a wildcard or library reason.
+
+  A unique, eligible match becomes `.local` for the reader's own unit, or an
+  `.external` target with a provider dependency. That target is the current
+  `frontend.kotlin` definition of the provider unit. Every lookup first
+  records a name hint (`scope/package/name`), and a unit with any signature
+  type registers as a scope reader.
+- **Frontend.** `kotlin.analyze` now takes a `Context`. A unit outside a root
+  gets `Context.empty` and records no signature claim, so ADR 017 behavior is
+  unchanged. The frontend settles callable and owner type parameters, and
+  classifiers nested in the owner or its companion, before it reads the
+  context. It accepts `user_type` with one identifier, or a `nullable_type`
+  wrapping one. Evidence spans the whole written type, so `Pixel?` keeps its
+  `?`. Generic, qualified, function, annotated and `T??` types record nothing.
+  Signature references are emitted after all of the unit's definitions, so
+  definition order is unchanged. `capabilities` now lists `.references` and
+  describes rule 1 coverage.
+- **Inventory and invalidation.** Each top-level type records its nested
+  classifier names (its companion object included) and its superclass
+  candidates with their import binding. `aspectsOf` adds `type_nested` and
+  `type_super` aspects and puts the type kind and chain completeness in
+  `top_type`. `Upkeep` maps the new kinds to name keys.
+- **A dependency removed during the work.** I first made a reader depend on
+  the unit that kept its root open. A mutation run showed it redundant: a
+  changed unit is stale only during its own analysis, and analyzing,
+  removing or repairing a blocking unit changes root aspects that wake every
+  scope reader. The dependency would only have reanalyzed readers when a
+  still-broken unit was edited, so it was dropped.
+
+Files: `src/frontends/{kotlin,kotlin_scope,kotlin_types,root}.zig`,
+`src/root.zig`, `tests/vertical_slice_test.zig`, `MEMORY.md`.
+
+### Tests
+
+- `kotlin.zig`:
+  - "Kotlin signature types resolve T and T? alike and leave shadowing names
+    to local syntax" covers:
+    - `Pixel`, `Pixel?` and a method return all reaching one external target;
+    - `<Pixel> shadowed(p: Pixel?)`, an owner type parameter, and a nested
+      or companion classifier overriding a context answer;
+    - a same-unit local target;
+    - no claim for generic, qualified, `??` and function types, or outside a
+      root.
+  - "Kotlin inventory records nested classifiers and the superclass
+    candidates a subclass inherits from" covers alias-bound, bare
+    secondary-constructor, ambiguous-import and qualified superclasses, and
+    shows that a companion's nested classifiers are not inherited.
+- `vertical_slice_test.zig`:
+  - "Kotlin rule 1 signature references agree with every compiler-labeled
+    fixture query" reads `labeled_queries.json` and checks all 16 rule 1
+    labels. For each written symbol it checks the target path, role, name
+    and line, or the designator and reason fragment. It also checks that
+    each root's reader depends on its own provider and not on the other
+    root's.
+  - "Kotlin signature references match a fresh index across provider,
+    closure, chain and root edits" compares every Kotlin `REFERENCES` claim
+    with a fresh index after each step. The comparison covers source and
+    target by path and name, resolution, reason, freshness, and evidence
+    range and text. The steps are:
+    - a provider body edit, with the provider's identity preserved;
+    - a nested classifier added to a superclass in its own file, and removed;
+    - a provider renamed away, then renamed back in place, which only the
+      name hint can wake;
+    - the provider removed and added back;
+    - a competing declaration in the package;
+    - a broken sibling and its repair;
+    - the reader and its provider edited in one scan;
+    - the provider moved to the other root and back;
+    - an import edit, with the superclass changed to `Exception()`.
+  - The Stage 1 fixture test now requires ADR 017 calls unchanged, zero
+    references without roots, and some rule 1 facts with them.
+  - The moved-reader test now notes that the provider, which writes `Int`,
+    remains a reader of its own root.
+- `frontends/root.zig`: the `checkAllAllocationFailures` probe now also covers
+  chain data, chain aspects and `Resolver.context` (4 answers) at every
+  allocation.
+- Mutation checks, each run and reverted:
+  - skipping the inherited-classifier walk fails both new vertical-slice
+    tests;
+  - dropping name hints fails the parity test;
+  - dropping `type_nested` aspects fails the parity test.
+
+### Verification
+
+- `./scripts/check-zig-version.sh`: 0.16.0.
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test --summary all`: 22/22 steps, 467/469 tests passed
+  (2 skipped).
+- `zig build test-mcp preview-gate --summary all`: 25/25 steps, 95/96 tests
+  passed (1 skipped). The scoped MCP recovery tests on `KotlinRootsTree`
+  (one-shot and sticky) now exercise a cross-file rule 1 fact and pass
+  against the fresh-index oracle.
+
+### Real-project labels on `gameboy-lib`
+
+`semidx-mcp --root <clone> --kotlin-closed-root gameboy-lib/src/main/kotlin`
+(ReleaseSafe build) with outgoing `semidx_references` from each labeled
+caller:
+
+- **G01–G12:** each is a `fact` on the expected declaration (`Instruction`,
+  `SpritePosition`, `VSyncListener`, `Color` ×4, `Pixel` ×3, `Register`).
+  G07 and G08 pass through the walk over `Palette`.
+- **G13:** each `renderPixel` has a second `Pixel` fact. Its evidence spans
+  columns 46–52, the six characters of `Pixel?`. That makes 15 of 15
+  eligible positives.
+- **G14 (`Int`):** `unresolved`. The reason is the library fallback in
+  `InstructionsPool.kt`, and the wildcard reason in `InstructionsPoolImpl.kt`,
+  which has wildcard imports.
+- **G15 (`ModeEnum`):** `unresolved` (a classifier nested in the enclosing
+  type).
+- **G16 and G17:** no claim (`Buffer<Byte>` and `Array<SpritePosition?>` are
+  outside coverage). The callers resolve as methods.
+- **First-scan cost.** The first sync analyzes 260 times for 183 units: 77
+  readers analyzed before later units are read again once. Startup to the
+  first sync response takes 0.09 s with the option and 0.05 s without it.
+
+### Exit criteria and remaining scope
+
+- Explicit-import (`Alias`, `Alias?`) and same-package (`PeerFinal`,
+  `PeerFinal?`) fixtures resolve to the compiler-confirmed providers. The
+  type-parameter, nested-classifier and out-of-root-superclass negatives stay
+  unresolved. `compilation_b` resolves to its own `Token` and does not depend
+  on `compilation_a`.
+- **Conservative outcomes, recorded as residual coverage gaps:**
+  - in a type whose superclass is outside the root (for example
+    `Exception()`), every name stays unresolved;
+  - a private same-file provider stays unresolved;
+  - `T??` records no claim.
+- **Deferred to Stage 5 per the plan:** the capability matrix, `SPEC.md` and
+  corpus totals. `MEMORY.md` gained one line for the opt-in behavior.
+- **Not started:** Stage 3.
+
+### Independent Stage 2 review of `b0090f0`, 2026-12-04
+
+- **P1, confirmed, open: a same-file import alias can publish a false type
+  reference.** Put `import demo.Pixel as Alias`, `class Pixel`, `class Alias`,
+  and `fun aliased(x: Alias?): Alias? = x` in one file in package `demo` under
+  an explicit closed root. `kotlinc-jvm 2.4.21` compiles it and `javap -s -p`
+  shows `(Ldemo/Pixel;)Ldemo/Pixel;`. Both recorded MCP `REFERENCES` facts
+  target `demo.Alias`. Removing `class Alias` makes both occurrences unresolved,
+  although `kotlinc` still selects `Pixel`. Moving `Pixel` to a separate file
+  in the same compilation restores both correct facts. In
+  `kotlin_types.Resolver.admit`, the payload-free `.local` discards the
+  resolved classifier name. `kotlin.recordSignatureTypes` then looks up the
+  spelling at the use site in `type_indices`. Retain the resolved declaration
+  through local references and use the written alias only as evidence. Cover
+  same-file aliases with and without a collision, the existing cross-file
+  positive, and a transfer back and forth with `sync` and a fresh index.
+- **P3, confirmed, open: the G16 expected outcome is inconsistent.** The
+  real-project table labels `Buffer<Byte>` `unresolved`. The Stage 2 results
+  and MCP omit the occurrence because its type has arguments. Use `absent`
+  for G16 and G17 in the Stage 5 comparison oracle so a skipped occurrence
+  cannot be counted as a recorded unresolved claim.
+- A live transfer of `Pixel` into the reader's file and back kept the callable
+  ID and matched a fresh MCP index on all three source states. The two claims
+  followed `Pixel -> Alias -> Pixel`; the middle target is wrong in both the
+  incremental and fresh indexes.
+- Independently compiled the pinned 183-file `gameboy-lib` scope with
+  `kotlinc-jvm 2.4.21` and rechecked the `renderPixel` descriptors. Live MCP
+  matched all 15 labeled positive targets. The cold scoped run also reproduced
+  260 analyses for 183 units. `zig fmt --check build.zig src tests` and
+  `zig build test test-mcp preview-gate --summary all` passed (37/37 steps,
+  474 tests passed, two skipped).
+- **Stage 2 acceptance: `blocked`.** Implementation 6/8 (7.8/10): semantic
+  correctness 0, supported coverage 2, incremental equivalence 2, failure
+  handling 2. The P1 was introduced by the initial Stage 2 implementation.
+  Keep Stage 3 pending until the Stage 2 correction is independently reviewed.
+
+### Stage 2 fix cycle 1, 2026-12-04
+
+Fixes on top of `090f4e5` for the review of `b0090f0`. Fix cycle count: 1.
+
+- **P1: fixed.** `kotlin.TypeAnswer.local` now carries the name of the
+  declaration the lookup selected. `kotlin_types.Resolver.admit` copies
+  `match.type.name` into the context allocator, and
+  `kotlin.recordSignatureTypes` finds the local target by that name, never by
+  the written spelling. The written type, `Alias?` included, stays the
+  evidence. External answers already carried the selected entity, and the
+  context is still keyed by the written name, which is the query.
+  - **Oracle.** `kotlinc-jvm 2.4.21` with `javap -s -p` gives
+    `(Ldemo/Pixel;)Ldemo/Pixel;` for the review's file, both with and
+    without `class Alias`.
+  - **Tests.**
+    - `kotlin.zig` "Kotlin records a same-unit alias target by the selected
+      declaration, not by the spelling": both `Alias?` occurrences are facts
+      on the local index of `Pixel` while `class Alias` is present.
+    - `vertical_slice_test.zig` "a Kotlin import alias resolves to the
+      selected class in the reader's file or another, as a fresh index does"
+      covers four states: the same-file alias with the colliding
+      `class Alias`, the same-file alias without it, `Pixel` moved to its own
+      file, and `Pixel` moved back with the collision. In each state both
+      claims are `fact` on the expected `Pixel` with evidence `'Alias?'`, and
+      every Kotlin reference matches a fresh index.
+    - Mutation: restoring the lookup by the written name fails both tests.
+  - **Live MCP.** A `ReleaseSafe` `semidx-mcp` with the closed root `mod`,
+    synced across the three states of the review's transfer, reports
+    `Pixel -> Pixel -> Pixel`. The target is in `Same.kt`, then `Pixel.kt`,
+    then `Same.kt`. Each evidence spans the six columns of `Alias?`. The
+    callable keeps id 4 throughout.
+  - **Origin.** The initial Stage 2 implementation introduced this regression;
+    no earlier revision recorded same-file references.
+- **P3: fixed.** In the `gameboy-lib` table, G16 and G17 now expect
+  `absent`: type arguments are outside rule 1, so no claim is recorded. G16
+  was labeled `unresolved` before. The Stage 5 comparison must not count
+  either as an unresolved claim.
+- **Verification:**
+  - `./scripts/check-zig-version.sh`: 0.16.0.
+  - `zig fmt --check build.zig src tests`: clean.
+  - `zig build test test-mcp preview-gate --summary all`: 37/37 steps,
+    476/478 tests passed (2 skipped).
+- **Status:** awaiting an independent review of the correction. Stage 3 is
+  not started.
+
+### Independent review of Stage 2 fix cycle 1, 2026-12-04
+
+- **Same-file alias P1 and G16/G17 P3: fixed in `4dcfe8b`.** The local answer
+  retains the selected declaration name. An independent live MCP probe
+  checked four states: same-file `Pixel` alongside `class Alias`, removal
+  of the colliding class, move of `Pixel` to another file, and return to the
+  original file. Both claims target `Pixel` in every state. Byte offsets
+  delimit `Alias?`, the callable ID survives, and each state matches a fresh
+  MCP process. Both generic corpus queries now expect `absent`.
+- **P1, confirmed, open: an imported hidden superclass can select the wrong
+  signature type.** This is a previously missed defect in `b0090f0`, also
+  reproduced in `4dcfe8b`. In one closed root, `other.Base` is an open class
+  marked `@Deprecated("hidden", level = DeprecationLevel.HIDDEN)`. Package
+  `demo` has its own top-level `Token` and `open class Base { class Token }`.
+  In a `demo` file with `import other.Base`, write
+  `class Derived : Base() { fun chosen(x: Token?): Token? = x }`.
+  Use multiline class bodies in the fixture. `kotlinc-jvm 2.4.21` compiles
+  `Derived` extending `demo.Base`, with descriptor
+  `(Ldemo/Base$Token;)Ldemo/Base$Token;`. Live MCP emits two facts on the
+  top-level `demo.Token`. `kotlin_types.Resolver.inheritedShadow` walks the
+  matching imported classifier without proving it is available for the
+  superclass binding. Treat an unproven superclass binding as unresolved
+  before using its inventory or skipping it as an interface.
+- The same false fact appears with `import other.HiddenBase as Base` when
+  `HiddenBase` is a hidden interface. As a positive control, removing the
+  annotation from the imported open class makes kotlinc select `other.Base`
+  and the top-level `demo.Token`, matching MCP. A live add/remove annotation
+  edit preserved the reader ID and matched a fresh MCP index at each step.
+  Both indexes retained the wrong fact at the hidden step.
+- `zig fmt --check build.zig src tests` passed. The independent
+  `zig build test test-mcp preview-gate --summary all` passed 37/37 steps,
+  with 476 tests passed and two skipped.
+- **Stage 2 acceptance: `blocked` on the newly found P1.** Fix cycle 1
+  scores 8/8 (10/10) for the alias correction: root cause 2, before and after
+  2, neighboring counterexamples 2, positive controls 2. Stage 2 implementation
+  remains 6/8 (7.8/10): semantic correctness 0, supported coverage 2,
+  incremental equivalence 2, failure handling 2. Stage 3 remains pending.
+
+### Stage 2 fix cycle 2, 2026-12-04
+
+Fixes for the review of fix cycle 1 (`c30789a`). Completed fix cycles: 2.
+
+- **P1 (hidden superclass binding): fixed.**
+  `kotlin_types.Resolver.inheritedShadow` now accepts a superclass name's
+  match only when the matched declaration is `eligible`: a unique, public or
+  internal, unannotated class or interface without `expect`, `actual` or
+  `external`. Any other match returns `unresolved` before the walk reads
+  the match's nested classifiers or skips it as an interface. An annotation
+  such as `@Deprecated(level = HIDDEN)`, or a visibility that hides the
+  declaration, can make the compiler pass it over, so the inventory cannot
+  prove that binding. The same rule applies when the name has no import and
+  matches in the same package.
+  - **Oracle (`kotlinc-jvm 2.4.21`, no warnings).** With a hidden imported
+    `other.Base`, and with a hidden interface imported `as Base`, both
+    `chosen` descriptors are `(Ldemo/Base$Token;)Ldemo/Base$Token;`. When
+    the annotation is removed from `other.Base` only, `Derived.chosen`
+    becomes `(Ldemo/Token;)Ldemo/Token;`.
+  - **ADR 023 rule 1** now says so explicitly. The amendment's probe table
+    gains this case. The change only narrows the rule.
+  - **Test.** `vertical_slice_test.zig` "a Kotlin superclass name bound to a
+    hidden declaration leaves inherited lookups unresolved, as a fresh index
+    does" edits the annotation from hidden to removed and back to hidden.
+    `Derived` is unresolved, then a `fact` on the top-level `demo.Token`,
+    then unresolved again. `ViaAlias` stays unresolved throughout. Each
+    state matches a fresh index. Mutation: dropping the eligibility check
+    fails this test.
+  - **Origin.** A defect of the initial Stage 2 implementation (`b0090f0`),
+    as the review recorded.
+  - **Real project.** Re-running `gameboy-lib` keeps 15 of 15 positive
+    facts, because `Palette`, the superclass that G07 and G08 walk through,
+    is eligible.
+- **Verification.**
+  - `./scripts/check-zig-version.sh`: 0.16.0.
+  - `zig fmt --check build.zig src tests`: clean.
+  - `zig build test test-mcp preview-gate --summary all`: 37/37 steps,
+    477/479 tests passed (2 skipped).
+  - `./scripts/check-register-status.sh`: no drift.
+- **Status.** Awaiting independent review. Stage 3 is not started.
+
+### Stage 2 fix cycle 2 acceptance review, 2026-12-04
+
+- **Accepted revision:** `3b79db7`. Stage 2 required two completed fix cycles.
+  Both P1 findings were in the initial Stage 2 implementation and discovered
+  in separate reviews. The two corrections and the G16/G17 expectation
+  correction are independently verified.
+- In a live MCP edit, adding and removing `HIDDEN` on `other.Base` produced
+  `fact → unresolved → fact` for both signature occurrences, kept the reader
+  ID and `Token?` evidence, and matched a fresh index at each state. The same
+  guard declined the hidden interface imported under an alias. In an
+  additional compiler probe without an explicit import, kotlinc selects
+  `java.lang.Thread$State` after passing over the hidden same-package
+  `Thread`; MCP now leaves the signature type unresolved. A visible
+  same-package superclass still reports the nested-classifier reason.
+- Rechecked the earlier alias correction through live MCP with the type in
+  the reader, a colliding class added or removed, a separate provider file,
+  and the provider returned to the reader. Both references target `Pixel`
+  in every state and preserve `Alias?`. All 15 labeled positive occurrences
+  on pinned `gameboy-lib` still resolve to their expected declarations.
+- Independent verification passed: `zig fmt --check build.zig src tests`,
+  `zig build test test-mcp preview-gate --summary all` (37/37 steps, 477 tests
+  passed, two skipped), and `./scripts/check-register-status.sh`.
+- **Stage 2 acceptance: `accepted`.** Implementation 8/8 (10/10): semantic
+  correctness 2, supported coverage 2, incremental equivalence 2, failure
+  handling 2 in the reviewed rule 1 slice. Fix cycle 2 scores 8/8 (10/10):
+  root cause 2, before and after 2, neighboring counterexamples 2, positive
+  controls 2.
+- Stage 3 is the next implementation stage. `gameboy-lib` validates rule 1;
+  rule 2 still needs its own real-project sample or an explicit decision to
+  use the labeled fixtures for positive admission evidence.
+
+## Stage 3: Top-Level Calls, 2026-12-04
+
+Status: implemented on `dev` and awaiting independent review. Base `9efeee9`.
+The concurrent commits `7e4fdeb`, `5ff7672` and `a7ab87f` touch only Plan 032,
+ADR 027 and the ADR register. Toolchain: Zig 0.17.1 (`.zigversion`),
+`kotlinc-jvm 2.4.21` (`./scripts/check-kotlin-release.sh`: pinned and local
+2.4.21).
+
+### What changed
+
+- **Rule 2 resolver.** `kotlin_types.Resolver.resolveCall` answers each bare
+  call name written in a top-level function of a unit in an explicit closed
+  root, before the frontend runs. It runs in this order:
+  1. **Root closure.** The rule 1 verdict applies.
+  2. **Explicit import.** If an import binds the written name, only that
+     import is consulted, at its package and original name. An ambiguous import,
+     a package the root does not declare, or a path whose parent is a top-level
+     type of the root (a possible member import) stays unresolved.
+  3. **Same package.** Otherwise the reader's package is consulted. No match
+     gives the wildcard reason or the library reason.
+
+  `Scope.lookupCallable` counts every top-level declaration a bare call can
+  reach: functions, properties, extensions, unclassified declarations, and the
+  constructor or `invoke` entry each classifier and type alias already records
+  in the inventory. Exactly one eligible function is admitted: public or
+  internal, unannotated, no value or type parameters, not `suspend`, `expect`,
+  `actual` or `external`. Every other match keeps a specific reason. A reader
+  unit gets `.local` with the selected function's name. Any other unit gets
+  `.external` on its current `frontend.kotlin` definition, with a provider
+  dependency.
+- **Hints.** Every call lookup records a name hint (`scope/package/name`).
+  A unit with any top-level call query registers as a reader of its root, even
+  without a signature type. The existing `top_callable`, `top_type` and
+  `package_surface` aspects wake those readers. No new aspect kind was needed.
+- **Frontend.** `Context` gains `calls`. In a covered top-level function of a
+  scoped unit, `resolveTopLevelCall` admits only a bare call directly in the
+  body. Explicit type arguments, a trailing lambda, value arguments, a local
+  binding of the name (parameters and local functions included) and nested
+  callables keep their own reasons. The context is consulted only after those
+  checks. A local answer is found by the selected name, never the spelling, so
+  an alias of a same-file function cannot pick the function named like the
+  alias. Outside a root, every top-level call keeps the ADR 017 reason.
+  `capabilities` describes rule 2.
+
+Files: `src/frontends/{kotlin,kotlin_scope,kotlin_types,root}.zig`,
+`src/mcp/root.zig`, `tests/vertical_slice_test.zig`, `MEMORY.md`.
+
+### Wildcard imports: interpretation
+
+ADR 023 rule 2 lists wildcard imports among the rejections, in the same terms
+rule 1 uses. The accepted Stage 2 resolver rejects a name only a wildcard
+import could supply, and admits a same-package or explicitly imported
+declaration beside a wildcard import (G02). Stage 3 applies the same reading
+to calls. Star imports rank below the package level, and a package level with
+an applicable candidate ends resolution. Compiler evidence:
+
+- the probe `fun viaWildcard() = pick()` in package `app` with
+  `import other.*`, where both `app` and `other` declare `pick()`, compiles to
+  `invokestatic app/PickKt.pick`;
+- in `kotlin-simple-json`, `JsonBooleanParser.kt` imports `parser.base.*` and
+  its same-file calls compile to `invokestatic jsonTrueParser` and
+  `jsonFalseParser`.
+
+A name no higher level declares stays unresolved with the wildcard reason
+(`r2-neg-wildcard-import`). **This reading needs operator confirmation.** The
+stricter alternative rejects every call in a file with a wildcard import, and
+would turn the two `kotlin-simple-json` same-file facts below into unresolved
+claims. The [Stage 3 review](#independent-stage-3-review-of-b66acc5-2026-12-04)
+confirmed the lookup-level reading, and
+[fix cycle 1](#stage-3-fix-cycle-1-2026-12-04) recorded it in ADR 023.
+
+### Compiler oracle (`kotlinc-jvm 2.4.21`, `javap -c -p`)
+
+- Both fixture compilations compile with exit 0. The only warning is the
+  existing `this cast can never succeed` at `Callers.kt:134`. All 15 rule 2
+  labels reproduce their Stage 0 bytecode: six `invokestatic` positives, and
+  nine negatives that compile to `Function0.invoke`, `$default`, a vararg
+  `([I)`, the zero-parameter overload, the function beside a same-name
+  property, `CompCtor.<init>`, the same-package fallback past `HIDDEN`, a call
+  inside a lambda, and the wildcard-imported `top`.
+- `main` in each compilation makes 13 (A) and 2 (B) zero-argument calls to
+  same-package functions. All compile to `invokestatic sample/app/CallersKt.*`
+  or `WildcardCallersKt.*`, and all 15 are rule 2 facts.
+- Additional Stage 3 probes:
+  - same-package beats wildcard (above);
+  - a same-file callee and recursion (`invokestatic helper`, `recurse`);
+  - a same-package `println()` beats `kotlin.io.println`;
+  - a same-package `object invoked` with `operator fun invoke()` takes
+    `invoked()` (`invokevirtual app/invoked.invoke`), which is why
+    classifiers stay blockers;
+  - a default-package cross-file call (`invokestatic AKt.defaultTop`);
+  - `import app.helper as h` in a file that also declares `fun h()` selects
+    `helper`, both with and without `fun h()` (`invokestatic helper`).
+
+### Tests
+
+- `vertical_slice_test.zig`:
+  - "Kotlin rule 2 top-level calls agree with every compiler-labeled fixture
+    query" checks all 15 rule 2 labels: target path, role, name and line, or
+    the designator and the reason fragment. It also checks each root's provider
+    dependency, isolation from the other root, and the incoming `CALLS` of
+    `top` per compilation. The rule 1 label check now shares the
+    `KotlinLabeledFixture` helper.
+  - "Kotlin top-level calls match a fresh index across provider, competitor,
+    closure, import and root edits" compares every current Kotlin `CALLS` and
+    `REFERENCES` claim with a fresh index after each step. The reader writes no
+    signature type, so only rule 2 registers it. The steps are:
+    - a provider body edit, with the provider's identity preserved;
+    - three competitors added and removed: a property in another file, an
+      overload beside the provider, and an `object` of the name;
+    - three provider shapes, each restored: a parameter, `HIDDEN`, and
+      `private`;
+    - a provider that does not parse, then its repair;
+    - a provider renamed away and back, which only the name hint can wake;
+    - removal and re-addition;
+    - a move to the other root and back;
+    - the same-file target moved to another file and back;
+    - a local binding over the import, a wildcard-only name, and a
+      same-package name beside a wildcard import;
+    - an unscoped caller.
+  - "a Kotlin provider edit in one closed root reanalyzes no top-level caller
+    of the other" counts frontend invocations. The positive control is 2 in
+    root `a`; the same change in `b` is also 2, with `a`'s caller untouched.
+  - "a Kotlin import alias resolves a top-level call to the selected function
+    in the reader's file or another, as a fresh index does" covers the four
+    alias states probed above.
+  - "Kotlin closed roots isolate compilations…" now expects the baseline's
+    call facts plus 21 and an unchanged call count.
+  - `expectKotlinParity` compares both relationship kinds, current claims
+    only. An incremental index keeps the claims of a unit whose new contents
+    fail to parse and marks them stale; a fresh index never saw them. Each
+    stale claim must belong to a unit whose analysis is not current. A rule 1
+    `REFERENCES` claim of a broken provider showed this difference first.
+- `kotlin.zig` "Kotlin top-level calls take a context answer only for a bare
+  zero-argument call in the function body" covers explicit type arguments, a
+  trailing lambda, value arguments, a lambda, a local function, a function-typed
+  parameter, a same-unit target, an unsettled name, and a method under ADR 017.
+  Without a context, every case keeps the ADR 017 reason.
+- `frontends/root.zig`: the `checkAllAllocationFailures` probe now also runs
+  two call lookups, one imported and one same-file.
+- `mcp/root.zig`: `KotlinRootsTree` gains `comp_a/src/Caller.kt`, whose rule 2
+  fact the change withdraws, in both recovery modes. A new positive control
+  checks that the tree starts with the rule 1 and rule 2 cross-file facts.
+- Mutation checks, each run and reverted:
+
+  | Mutation | Failing tests |
+  | --- | --- |
+  | no call name hint | parity |
+  | scope reader only with type queries | parity, fixture count |
+  | package level before the explicit import | labels, fixture count |
+  | eligibility ignored | labels, parity, isolation, fixture count |
+  | local bindings ignored | labels, parity, fixture count |
+  | local answer looked up by the spelling | alias |
+
+### Live MCP on the fixture
+
+ReleaseSafe `semidx-mcp --root <copy of fixtures/kotlin-cross-file>
+--kotlin-closed-root compilation_a --kotlin-closed-root compilation_b`, driven
+over stdio. A fresh process on the same files is compared at every state by
+every Kotlin definition's outgoing `CALLS` (target path, name and line,
+resolution and reason, freshness, evidence position).
+
+- **Options omitted vs enabled.** Both report the same
+  `source_state_id = 49712fa56f0c6156…`, 10/10 units `current`, 119
+  definitions and 130 calls. Without the option: 259 facts, 130 unresolved,
+  0 call facts. With it: 396 facts, 214 unresolved, 21 call facts.
+- **Outgoing.** In both compilations `rule2ImportAlias -> Library.kt:top`
+  (A line 65, B line 7) and `rule2SamePackage -> Peer.kt:peerTop` (line 7).
+- **Incoming.** `top` and `peerTop` each have one incoming fact per
+  compilation, from that compilation's `Callers.kt`. `rule2SamePackage` has one
+  from `Main.kt:main`.
+- **Competing declaration.** `val top: () -> String` added to
+  `compilation_a/src/sample/lib/Compete.kt`:
+  - `work()` becomes `unresolved: more than one top-level Kotlin declaration in
+    the package uses this name`;
+  - incoming `top` in A drops to none, and B keeps its fact;
+  - removing it restores 21 facts.
+- **Broken provider.** `compilation_a/.../Peer.kt` no longer parses:
+  - root A opens, and every A call is `unresolved: a unit of the explicit
+    Kotlin closed root is pending or stale…`;
+  - B keeps its 4 facts;
+  - the repair restores 21.
+- All five states matched the fresh process. Each process exited 0 with no
+  trailing stdout.
+
+### Real project: `y9san9/kotlin-simple-json` (rule 2)
+
+- **Pin and audit.** Commit `bc25b4548c9da0d655fe8ac1001321aa85bf1ad2`, MIT,
+  35 `.kt` and 0 `.java` files. Closed root `src/main/kotlin`, packages
+  `parser`, `parser.base`, `parser.dsl`, `ast` and the default package
+  (`Main.kt`). `build.gradle.kts` applies `kotlin("jvm") 1.8.21` and
+  `application` and declares no dependency. Neither plugin is a compiler
+  plugin. No third-party file was added to this workspace.
+- **Evidence compilation.** `kotlinc-jvm -no-reflect -d <out> @<all 35 files>`
+  with 2.4.21 exits 0, without warnings, and writes 54 classes.
+- **MCP.** The option omitted and enabled give the same `source_state_id
+  6ae0f4aa…`, 35/35 units `current`, no `analysis_failed`, 50 definitions and
+  166 calls. Call facts go from 0 to 7. The first sync analyzes 58 times for
+  35 units with the option and 35 times without it.
+- **Labels.** These cover every bare zero-argument call naming one of the
+  project's own top-level functions. Paths are relative to `src/main/kotlin`.
+
+  | ID | Caller (`path:line`) | Callee | Outcome | Oracle |
+  | --- | --- | --- | --- | --- |
+  | K01–K02 | `parser/JsonBooleanParser.kt:8` `jsonBooleanParser` | `jsonTrueParser`, `jsonFalseParser` (same file, beside `import parser.base.*`) | `fact` -> lines 10, 11 | `invokestatic jsonTrueParser`, `jsonFalseParser` |
+  | K03–K07 | `parser/JsonPrimitiveParser.kt:7` `jsonPrimitiveParser` | `jsonNullParser`, `jsonBooleanParser`, `jsonFloatParser`, `jsonIntegerParser`, `jsonStringParser` (same package) | `fact` -> each provider file | `invokestatic parser/Json*ParserKt.*` |
+  | K08 | `Main.kt:12` `main` | `jsonNodeParser()` | `unresolved`: declares value parameters | `jsonNodeParser$default` |
+  | K09–K15 | `JsonArrayParser`, `JsonObjectParser`, `JsonStringParser` | `commaConsumer` ×2, `pairParser`, `specialCharacters`, `unescapedString`, `unicodeCharacter`, `jsonNodeParser` | `unresolved`: inside a lambda | (not needed for a fallback) |
+
+  Rule 2 admits 7 of 7 occurrences in its scope with no incorrect target:
+  2 same-file and 5 cross-file. Six eligible callees are reached only from
+  lambdas (`parser { … }`), which rule 2 excludes. They are recorded as a
+  coverage gap for Stage 5.
+- With the option, 21 trailing-lambda calls and 13 value-argument calls also
+  change their reason from ADR 017's member-receiver wording to the rule 2
+  guard, still unresolved.
+
+### Verification
+
+- `./scripts/check-zig-version.sh`: Zig 0.17.1 matches.
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test --summary all` before the change: 23/23 steps.
+- `zig build test test-mcp preview-gate --summary all` with a cold
+  `ZIG_LOCAL_CACHE_DIR`: exit 0, 38/38 steps, 483/485 tests passed (2
+  skipped).
+  - `preview-gate`: 48 hard passes, no failures.
+  - Dogfood recovery over 118 units: 32 one-shot failure points with 28
+    rebuilds, and 32 sticky failure points with 28 rebuilds.
+- `./scripts/check-plan-status.sh`: no drift. `./scripts/check-register-status.sh`:
+  no drift.
+
+### Residual scope and risk
+
+- **Conservative outcomes.** These remain unresolved:
+  - a private same-file callee;
+  - a call inside a lambda, local function or annotation;
+  - a callee with default or vararg parameters;
+  - any name shared with a property, classifier, type alias or extension of
+    the selected level.
+- **Wildcard reading.** It awaits operator confirmation; see above.
+- **Not started:** Stage 4.
+
+### Independent Stage 3 review of `b66acc5`, 2026-12-04
+
+**Stage 3 is `blocked`.** The first review found an incorrect call fact and
+unnecessary provider invalidation. Stage 4 remains pending. The fix-cycle count
+starts at zero.
+
+- **P1, confirmed, fixed in [fix cycle 1](#stage-3-fix-cycle-1-2026-12-04). A same-package alias hides the original spelling.**
+  [`ImportSet.binding`](../../src/frontends/kotlin.zig#L258) searches by visible
+  name. [`resolveCall`](../../src/frontends/kotlin_types.zig#L179) then falls
+  back to an unfiltered package lookup at line 202. In a closed root,
+  `Local.kt` defines `app.pick()` and `Stars.kt` defines `stars.pick()`.
+  `Reader.kt` is in `app` with `import app.pick as renamed` and `import stars.*`.
+  The compiler emits `invokestatic stars/StarsKt.pick` for `pick()` and
+  `invokestatic app/LocalKt.pick` for `renamed()`. MCP emits `fact` targeting
+  `Local.kt` for both. Moving the `app.pick` declaration into the reader
+  reproduces the miss on the local path too. Adding and removing the alias in
+  a live session gives the same results as a fresh index at each step. Both
+  indexes select the wrong declaration while the alias is present. The parent
+  `a7ab87f` publishes this call as unresolved. Without
+  the alias the same-package fact is correct. Rule 2 should leave the original
+  spelling unresolved after the rename because the remaining candidate comes
+  from a wildcard import. Retain explicit resolution for the alias. Filter the
+  package fallback by the reader's renaming imports and add this compiler-backed
+  control and edit replay. The positive alias test in Stage 3 checks the alias
+  spelling alone.
+
+  The same gap exists in rule 1's package fallback at
+  [`Resolver.resolve`](../../src/frontends/kotlin_types.zig#L117). With
+  `import app.Token as Alias` and
+  `import stars.*`, the compiler gives `fun read(t: Token): Token = t`
+  the JVM signature `(Lstars/Token;)Lstars/Token;`. MCP publishes two references
+  to `app.Token` on both the reviewed revision and its parent. Include a type
+  control in the shared import correction.
+
+- **P2, confirmed, fixed in [fix cycle 1](#stage-3-fix-cycle-1-2026-12-04). Rejected call sites create provider dependencies.**
+  [`topLevelCallQueries`](../../src/frontends/kotlin.zig#L1088) collects names
+  under lambdas and other excluded shapes. The context resolves them and
+  registers provider dependencies before the frontend applies its call-site
+  guards ([query loop](../../src/frontends/kotlin_types.zig#L81),
+  [dependency](../../src/frontends/kotlin_types.zig#L227)). In one root with
+  41 current files, 20 callers only write `run { pick() }`, which leaves
+  `pick()` unresolved as a nested call. Another 20 control readers write
+  `run { "control" }`. Changing only the body of `pick()` reanalyzes 21
+  units and invalidates the 20 excluded readers. The same edit on `a7ab87f`
+  analyzes only the provider. The emitted reasons stay the same. Collect names
+  only for sites eligible to consult rule 2, with
+  shared syntax guards where possible. Keep name hints for eligible calls
+  that cannot resolve. Add a provider-body edit test covering both an excluded
+  reader and a direct-call positive control.
+
+**Wildcard decision.** Apply rejection at the lookup level. An eligible
+explicit or same-package binding can coexist with a star import. A remaining
+star-only candidate stays unresolved. The
+[Kotlin lookup order](https://kotlinlang.org/spec/overload-resolution.html#call-without-an-explicit-receiver)
+and separate same-package and explicit import control probes agree with this
+reading. The [renaming import rule](https://kotlinlang.org/spec/packages-and-imports.html#importing)
+explains the counterexample above. Clarify the scope of the wildcard exclusion
+in ADR 023 with the correction and keep both positive controls.
+
+**Independent verification.** The Zig version guard confirmed 0.17.1 and the
+Kotlin release check confirmed 2.4.21. `zig fmt --check build.zig src tests`
+passed. A warmed `zig build test test-mcp preview-gate
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter --summary all` exited 0 with
+38/38 steps and 48 hard passes. Cached suites were reused. The source, test and
+build files in the tested `HEAD` match `b66acc5`. Both documentation status
+checks passed. The fresh MCP fixture comparison used five states, from initial
+through competitor addition/removal and parse failure/repair, and kept
+compilation B's incoming and outgoing call facts unchanged. A fresh checkout
+of `kotlin-simple-json` at `bc25b4548c9da0d655fe8ac1001321aa85bf1ad2` compiled
+all 35 files. The seven K01–K07 call targets matched `javap -c -p` and MCP.
+
+**Review rubric, 6/8.** Semantic correctness **0** (the P1 false target).
+Supported coverage **2** (the seven corpus positives and two lookup-level
+controls). Incremental equivalence **2** (fresh parity over the five fixture
+states and alias edit replay, with the extra work separately recorded under
+P2). Failure handling **2** (preview gate, 32 one-shot and 32 sticky recovery
+points, and the independent provider break/repair check).
+
+### Stage 3 fix cycle 1, 2026-12-04
+
+Fixes on top of `54eca78` for the review of `b66acc5`. Fix cycle count: 1.
+Toolchain: Zig 0.17.1 and `kotlinc-jvm 2.4.21`.
+
+- **P1: fixed.** The fix applies to rule 2, rule 1 and the rule 1 superclass
+  chain.
+  - **Change.** `kotlin.ImportSet.hides(package, name)` reports a renaming
+    import `import package.name as other`.
+    - `kotlin_types.Resolver.resolve` (rule 1) and `resolveCall` (rule 2)
+      check it after the explicit binding and before the package lookup. A
+      hidden name gets the new reason "a renaming Kotlin import hides the
+      package's declaration of this name, so a wildcard import or the
+      Kotlin/JVM library may supply it".
+    - `kotlin.extractChainData` takes the unit's package. It marks the
+      superclasses unknown when a renaming import hides an unbound superclass
+      name there. The reason reads "a superclass of the enclosing Kotlin
+      type is not a simple name its unit binds to an explicit import or a
+      package declaration". The flag is already part of the `top_type`
+      aspect, so an import edit in the superclass's unit wakes its readers.
+    - The alias spelling keeps its explicit binding.
+  - **Oracle.** `kotlinc-jvm 2.4.21` with `javap -c -p -s` gives:
+    - the review's `pick()` and `Token` resolve to `stars`, and `renamed()`
+      to `app.pick`;
+    - the same holds for a renamed function in the reader's own file;
+    - without the star import, `pick()` and `Token` are compile errors
+      (`unresolved reference`);
+    - a renaming import of `stars.pick` leaves the package's `app.pick`
+      visible;
+    - `class Derived : Base()` with `import app.Base as B` extends
+      `stars.Base`.
+
+    The [ADR 023 amendment](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md#rules-1-and-2-amendment-wildcard-scope-and-renaming-imports-2026-12-04)
+    records the probe table.
+  - **Fixture.** `compilation_a` gains `sample/stars/Stars.kt` and
+    `sample/app/RenamedCallers.kt`, compiled with the rest of the root
+    (`main` output unchanged). Seven labels in `labeled_queries.json` check
+    `javap` targets:
+    - `r1-neg-renamed-import-hides-package-type`: `PeerFinal` resolves to
+      `sample.stars.PeerFinal`;
+    - `r1-renamed-import-alias`: `RenamedPeer` resolves to
+      `sample.app.PeerFinal`;
+    - `r1-neg-renamed-import-hides-superclass`: `RenamedHolder extends
+      sample.stars.Shell`, and `Mark` resolves to `Shell$Mark`;
+    - `r2-neg-renamed-import-hides-package-function`: `peerTop()` resolves to
+      `StarsKt.peerTop`;
+    - `r2-renamed-import-alias`: `renamedTop()` resolves to `PeerKt.peerTop`;
+    - `r2-neg-renamed-import-hides-same-file-function`: `renamedLocal()`
+      resolves to `StarsKt.renamedLocal`;
+    - `r2-renamed-import-alias-same-file`: `localAlias()` resolves to the
+      same-file `renamedLocal`.
+  - **Tests.**
+    - The labeled-fixture tests now check 19 rule 1 and 19 rule 2 labels.
+      The isolation test expects 12 units and baseline + 23 call facts: the
+      two new alias positives join the earlier 21.
+    - The new `vertical_slice_test.zig` test "a Kotlin renaming import hides
+      its original name from the package level, as a fresh index does" walks
+      five states: no renaming import, adding it, moving the renamed
+      declarations into the reader, removing the import, and restoring the
+      provider with the import. In each state it checks the call and both
+      references of the original spelling, and the alias call and
+      references. It also requires call and reference parity with a fresh
+      index.
+    - On the pre-fix resolver, with only the fixture and tests changed, the
+      labeled tests fail on `r1-neg-renamed-import-hides-package-type` and
+      `r2-neg-renamed-import-hides-package-function`.
+  - **Origin.**
+    - The rule 2 false fact is new in `b66acc5`.
+    - The rule 1 package fallback was already wrong on its parent; the review
+      shows it on `a7ab87f`.
+    - The superclass variant is a previously unrecorded defect of the Stage 2
+      superclass chain. It was found while fixing P1, and mutant M2 below
+      restores it.
+- **P2: fixed.** `kotlin.topLevelCallQueries` now collects only the calls
+  that consult the context.
+  - **Change.**
+    - The walk skips what `recordCalls` leaves unresolved on its own: lambdas,
+      anonymous functions, local functions, class and object bodies,
+      annotations and type aliases.
+    - It treats a trailing-lambda fragment as part of its outer call.
+    - It admits a call only if the new shared `topLevelCallBlocker` passes
+      (type arguments, trailing lambda, value arguments) and no local binding
+      of the caller takes the name.
+    - `resolveTopLevelCall` uses the same blocker.
+    - Every remaining name still records its reader hints, including names
+      that do not resolve.
+  - **Tests.**
+    - The new `kotlin.zig` test "Kotlin top-level call queries name only the
+      calls rule 2 consults" pins the exact set: `work`, `maker`, `inner`,
+      `tagged` and `helper` out of every call its source writes. It then answers only those
+      names and requires that no covered call falls back to "did not
+      settle". That check guards against under-collection.
+    - The new `vertical_slice_test.zig` test "a Kotlin provider body edit
+      reanalyzes no reader that rule 2 leaves unresolved on its own" covers a
+      lambda reader, an object-literal reader, a local-binding reader and a
+      direct caller. Only the direct caller depends on the provider. A body
+      edit of the provider analyzes 2 units, and every call matches a fresh
+      index.
+  - **Live MCP** (`ReleaseSafe` `semidx-mcp`, the review's shape). One closed
+    root holds `Pick.kt`, 20 readers writing `run { pick() }` and 20 controls.
+    - A body-only edit of `pick()` reports `analyzed: 1, invalidated: 0`. The
+      review measured 21 before the fix.
+    - With a direct caller added, the same edit reports `analyzed: 2,
+      invalidated: 1`.
+    - Calls match a fresh process.
+  - **Origin.** New in `b66acc5`.
+- **Live MCP for P1.** The live server replays the review's `Reader.kt`
+  through alias, plain and alias again, and matches a fresh process for calls
+  and references at every step.
+  - With the alias, `viaOriginal -> ?pick` and both `read -> ?Token` carry the
+    renaming reason, and `viaAlias -> Local.kt pick` is a fact.
+  - Without it, all three are facts on `Local.kt`.
+- **`kotlin-simple-json`.** The live corpus run still yields exactly the seven
+  K01–K07 facts.
+- **Mutations.** Each mutant ran the full `zig build test`, and every one was
+  killed:
+  - M1, the old query walk: the query unit test and the provider-body test.
+  - M2, the superclass ignores renaming imports: the rule 1 labels.
+  - M3, rule 2 ignores renaming imports: the rule 2 labels, isolation and
+    renaming replay.
+  - M4, rule 1 ignores renaming imports: the rule 1 labels and renaming
+    replay.
+  - M5, queries ignore locals: the query unit test and the provider-body test.
+  - M6, queries enter annotations: the query unit test.
+  - M7, queries enter lambdas: the query unit test and the provider-body test.
+  - M8, queries skip the syntax guard: the query unit test.
+  - M10, the fragment is treated as a call: the query unit test.
+
+  The first draft also skipped the head of a trailing-lambda fragment, and
+  mutant M9, which visits it, survived. Adding `maker()() { }` to the unit
+  test showed that `recordCalls` does consult `maker`, so the skip itself
+  caused a "did not settle" fallback. The skip was removed, and the test now
+  expects `maker`.
+- **ADR 023.** Rules 1 and 2 now reject "a name only a wildcard import could
+  supply" and a name a renaming import hides. A dated amendment records the
+  wildcard decision of the review and the renaming-import probes. The fixture
+  README lists the new files and their compile command.
+- **Verification:**
+  - `./scripts/check-zig-version.sh`: 0.17.1. `zig fmt --check build.zig src
+    tests`: clean.
+  - `zig build test test-mcp preview-gate --summary all` (warm cache): exit
+    0, 38/38 steps.
+    - The summary counts 360/361 tests passed, 1 skipped, over the test steps
+      that ran. Three unchanged test binaries were reused from the cache and
+      are not counted.
+    - The two changed suites ran in full: frontends 110/110 and vertical
+      slice 154/154.
+    - `preview-gate`: 48 hard passes, no failures.
+    - Dogfood recovery over 120 units: 32 one-shot failure points with 28
+      rebuilds, and 32 sticky failure points with 28 rebuilds. There are two
+      more units than before, the new fixture files.
+  - `./scripts/check-plan-status.sh` and `./scripts/check-register-status.sh`:
+    no drift.
+- **Status:** awaiting an independent review of fix cycle 1. Stage 4 is not
+  started.

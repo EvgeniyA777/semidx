@@ -47,6 +47,23 @@ focused repro.
    paths, startup, cleanup, and error reporting.
 8. Check whether tests prove behavior at the lowest sufficient level and whether
    higher-level checks add distinct evidence.
+9. For behavior changes, apply the
+   [review quality rubric](../../../docs/agent-policy/testing.md#review-quality-rubric)
+   before deciding whether to accept the implementation or mark a finding
+   fixed. Use the
+   [progress log policy](../../../docs/agent-policy/documentation.md#progress-logs)
+   to record the assessment and its evidence. Follow the
+   [review fix cycle policy](../../../docs/agent-policy/documentation.md#review-fix-cycles)
+   for follow-up reviews and final acceptance.
+
+For changes to hooks, MCP launchers, or agent permissions, trace the changed
+entry from its trigger to the executable and arguments. Check which directory
+and environment it inherits, which files it can read or write, and where its
+output goes. Compare any new permission or data destination with the task that
+needs it. For a guard, inspect what the caller observes if the command fails.
+For example, piping a failing check through a successful output filter can
+make a hook allow the commit. Use a harmless failing input when a runtime
+check is needed.
 
 ## Response Shape
 

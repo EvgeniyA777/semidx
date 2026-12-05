@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-09-17"
+updated: "2026-12-02"
 ---
 
 # Documentation Policy
@@ -109,6 +109,11 @@ change improves none of those, put it in the owning document instead.
   and no numbered filename: root `README.md`, directory index files such as
   `plans/README.md`, `RULES.md`, `AGENTS.md`, `CLAUDE.md`, `MEMORY.md`,
   `intake/*`, and sample `README.md` files.
+- Structured evaluation inputs and evidence (for example JSON, JSONL, and CSV)
+  may use schema-oriented filenames without YAML frontmatter in a report-owned
+  artifact directory. Its README must identify the owning numbered report and
+  the data schemas/provenance. Narrative documents there still follow the normal
+  filename and frontmatter rules; machine-readable data do not own lifecycle.
 - The fields are `title`, `doc_type`, `lifecycle`, `status`, `agent_action`, and
   `updated`.
 - Keep `status` consistent with document type:
@@ -124,6 +129,7 @@ change improves none of those, put it in the owning document instead.
     being written, `active` once it is current and stable, `superseded` when
     another document replaces it.
   - Policy: `active` or `superseded`.
+- An idea carries the further fields in [Idea Frontmatter](#idea-frontmatter).
 - `draft` describes the document, not the thing it describes. A specification is
   `active` when its own text is settled, even when the work it specifies has not
   started and no evidence exists yet.
@@ -134,10 +140,55 @@ change improves none of those, put it in the owning document instead.
   agents. Executed plans and progress logs are marked historical, never left
   looking like active work queues.
 
+### Idea Frontmatter
+
+Agents usually meet an idea through its frontmatter alone, in
+`scripts/docs-active.sh` or a quick read of the file's head. So an idea's
+frontmatter must say what the idea proposes, how far its facts can be trusted,
+and what it touches, without the body. Add it in the commit that adds the idea;
+an idea committed without it gets it in the next commit that touches the file.
+Every value stays on one line, so shell checks can read it.
+
+```yaml
+---
+title: "What is proposed, not where it came from"
+doc_type: "idea"
+lifecycle: "concept"
+status: "proposed"
+agent_action: "use_as_input_for_future_plan_only"
+updated: "YYYY-MM-DD"
+summary: "One sentence: what it proposes, and for what."
+origin: "conversation"
+claims: "unchecked"
+claims_as_of: "YYYY-MM-DD"
+related: ["docs/plans/NNN_slug.md", "docs/adr/NNN_slug.md"]
+conflicts: "One sentence naming the current decision it contradicts, and where."
+promote_when: "One sentence: the evidence or decision that would turn it into a plan, ADR, or plan input."
+body_language: "ru"
+---
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `title` | always | What is proposed. A title naming only the source ("chat about X") tells an agent nothing. |
+| `lifecycle` | always | `concept` while it is an idea; `superseded` or `archived` once replaced or dropped. |
+| `status` | always | `source_intake` for material committed as received (a transcript, raw notes) and not yet distilled; `draft` while it is being written up; `proposed` once distilled; `historical` once promoted or dropped. |
+| `agent_action` | always | `use_as_input_for_future_plan_only` while open; `historical_reference_only` once `historical`. |
+| `summary` | always | One sentence, readable on its own. |
+| `origin` | always | `conversation`, `operator_note`, `review`, `external_reading`, or `unknown` when neither the file nor its history says. |
+| `claims` | always | Whether the idea's external facts (releases, sizes, licenses, APIs, prices) were checked against their sources: `none` when it makes no such claim, `unchecked`, `partly_checked` when the body names which were checked, or `checked`. |
+| `claims_as_of` | when `claims` is not `none` | The date those facts describe. External facts age; an agent must not reuse them without checking again. |
+| `related` | always | Repository paths the idea bears on, as an inline list; `[]` when none. |
+| `conflicts` | when one exists | A current decision the idea contradicts. It records the contradiction; it does not resolve it, and it does not make the idea actionable. |
+| `promote_when` | while open | What would turn it into a plan, an ADR, or an input to an existing plan. |
+| `body_language` | when the body is not English | Repository documentation is English, so a non-English body is source intake awaiting a distilled English version. |
+
 ## Architectural Decision Records
 
 - The ADR procedure is active. The sequence starts at `001`, and
-  [docs/adr/README.md](../adr/README.md) is its index.
+  [docs/adr/README.md](../adr/README.md) is its index. Each index row carries the
+  record's frontmatter `status`; change both in the same commit.
+  `scripts/check-register-status.sh` guards this in `pre-push`.
 - Records removed before the procedure was enabled do not reserve numbers, which
   is why `001` is free. From the first ADR written under this procedure the
   no-reuse rule applies strictly: a number is never reassigned, and a superseded
@@ -268,19 +319,57 @@ repo-local skill instead of growing this policy section.
 ## Progress Logs
 
 - When executing a documented plan, create or update a companion progress log
-  before or during the first implementation stage. Store it under root
-  `reports/` unless the plan names another location, with the standard
-  frontmatter.
+  before or during the first implementation stage. Store it under
+  `docs/reports/` unless the plan names another location, with the standard
+  frontmatter. The plan links its own log, numbered like the plan.
+- A plan and its progress log agree on status: an `in_progress`, `blocked`, or
+  `completed` plan has a log with the same status, and a `draft` or `planned`
+  plan has no log yet. Change both frontmatters in the same commit.
+  `scripts/check-plan-status.sh` guards this in `pre-push`.
+- To find the active plan and its log, run `scripts/check-plan-status.sh`
+  instead of reading every plan's frontmatter. It lists unfinished plans, their
+  logs, and any status drift in the working copy.
+- To see all open documentation at once, run `scripts/docs-active.sh`. It reads
+  frontmatter only and lists proposed ADRs, unfinished plans, open follow-ups,
+  open ideas, and numbered documents that carry no status. It is an overview,
+  not a register, and nothing gates on it.
 - If a plan is split into stages, update the log as each stage completes, and
   keep the update in the same commit as the stage implementation when practical.
 - Record stage status, a meaningful summary of what changed, changed files or
   commit hash when available, verification commands and results, known blockers,
   skipped checks, and environment limitations.
-- Record review findings in the same log, including whether each was accepted,
-  rejected, deferred, or fixed. When fixing one, record the fix summary, changed
-  files or commit hash, and verification results.
+- Use the plan's companion progress log for review findings, including findings
+  from a standalone review of completed work. If the plan requires a companion
+  log and it is missing, create it and link it from the plan. For a review with
+  no applicable progress log and no plan eligible for one, use a numbered
+  review report under `docs/reports/`.
+- Record evidence and the disposition of each finding. Use `open`, `accepted`,
+  `rejected`, `deferred`, or `fixed` as applicable. When fixing a finding,
+  record the fix summary, changed files or commit hash, and verification results.
+- For reviews of behavior changes, record the reviewed scope and revision, the
+  acceptance decision, and the per-criterion assessment from the
+  [review quality rubric](testing.md#review-quality-rubric). Include a test
+  name or evidence reference for each score and note any verification gap.
+  Use the same format in a standalone review report.
 - Do not leave progress logs as stale checklists. Label backfilled entries as
   historical notes instead of pretending they were updated live.
+
+### Review Fix Cycles
+
+Track fix cycles in the progress log or standalone review report for the
+reviewed work. Count one cycle for each set of review fixes followed by a
+review. The initial review starts the count at zero.
+
+For each follow-up review, record the reviewed revision, the outcome of the
+original reproductions, and the reasons for another cycle when one is needed.
+Record whether a reported finding remains open, the fix introduced a
+regression, or the review uncovered a previously unrecorded defect that
+already existed. Use evidence from the previous revision to distinguish
+regressions from existing defects and record uncertainty when the origin is
+unknown.
+
+At acceptance, record the accepted revision and the total number of completed
+fix cycles.
 
 ## Follow-up Reports
 
@@ -298,3 +387,7 @@ repo-local skill instead of growing this policy section.
   plan or report where it was found.
 - When a follow-up is resolved, update its status to `fixed`, `wont_fix`, or
   `completed` and link the resolving plan, ADR, report, or commit.
+- The index row carries the follow-up's frontmatter `status`, under "Open
+  Follow-ups" while it is `open` and under "Completed Follow-ups" otherwise.
+  Move the row in the same commit that changes the status;
+  `scripts/check-register-status.sh` guards this in `pre-push`.

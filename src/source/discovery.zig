@@ -30,6 +30,92 @@ pub const Error = error{
     RootUnavailable,
 } || Allocator.Error;
 
+pub const DirectoryStatus = enum {
+    ok,
+    missing,
+    not_directory,
+    symlink,
+    unreadable,
+};
+
+fn classifySegmentError(io: Io, parent: Io.Dir, segment: []const u8, err: anyerror) DirectoryStatus {
+    if (parent.statFile(io, segment, .{ .follow_symlinks = false })) |st| {
+        if (st.kind == .sym_link) return .symlink;
+        if (st.kind != .directory) return .not_directory;
+    } else |_| {}
+    return classifyOpenDirError(err);
+}
+
+fn classifyOpenDirError(err: anyerror) DirectoryStatus {
+    return switch (err) {
+        error.FileNotFound => .missing,
+        error.NotDir => .not_directory,
+        error.SymLinkLoop => .symlink,
+        else => .unreadable,
+    };
+}
+
+/// Checks whether a normalized root-relative directory path exists as a
+/// readable non-symlink directory under `root`.
+pub fn checkRelativeDirectory(
+    io: Io,
+    root: []const u8,
+    normalized_rel: []const u8,
+) DirectoryStatus {
+    var root_dir = Io.Dir.cwd().openDir(io, root, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch |err| return classifyOpenDirError(err);
+    defer root_dir.close(io);
+
+    return checkRelativeDirectoryAt(io, root_dir, normalized_rel);
+}
+
+/// Checks whether a normalized root-relative directory path exists as a
+/// readable non-symlink directory under an already-open `root_dir`.
+pub fn checkRelativeDirectoryAt(
+    io: Io,
+    root_dir: Io.Dir,
+    normalized_rel: []const u8,
+) DirectoryStatus {
+    if (std.mem.eql(u8, normalized_rel, ".")) {
+        var check = root_dir.openDir(io, ".", .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch |err| return classifyOpenDirError(err);
+        defer check.close(io);
+        var it = check.iterate();
+        _ = it.next(io) catch return .unreadable;
+        return .ok;
+    }
+
+    var current = root_dir;
+    var owns_current = false;
+    defer if (owns_current) current.close(io);
+
+    var segments = std.mem.splitScalar(u8, normalized_rel, '/');
+    while (segments.next()) |segment| {
+        if (segment.len == 0) continue;
+        if (current.statFile(io, segment, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return .symlink;
+            if (st.kind != .directory) return .not_directory;
+        } else |stat_err| {
+            if (stat_err == error.FileNotFound) return .missing;
+        }
+        const next = current.openDir(io, segment, .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch |err| return classifySegmentError(io, current, segment, err);
+        if (owns_current) current.close(io);
+        current = next;
+        owns_current = true;
+    }
+
+    var it = current.iterate();
+    _ = it.next(io) catch return .unreadable;
+    return .ok;
+}
+
 /// Walks `root` and returns everything it found and everything it declined.
 pub fn scan(
     gpa: Allocator,
@@ -83,13 +169,30 @@ pub fn scanDir(
     std.mem.sort(ScannedUnit, units, {}, lessByPath);
     std.mem.sort(ScanDiagnostic, diagnostics, {}, lessDiagnosticByPath);
 
+    const excluded_directories = try ownedSortedExclusions(arena.allocator(), options.excluded_directories);
+
     return .{
         .arena = arena,
         .root = owned_root,
         .units = units,
         .diagnostics = diagnostics,
         .budgets = options.budgets,
+        .excluded_directories = excluded_directories,
     };
+}
+
+/// Copies every excluded-directory name into the scan's own arena and sorts
+/// them, so the returned scan owns its exclusion policy independent of
+/// `options.excluded_directories`'s lifetime or order.
+fn ownedSortedExclusions(arena: Allocator, excluded_directories: []const []const u8) Allocator.Error![]const []const u8 {
+    const owned = try arena.alloc([]const u8, excluded_directories.len);
+    for (excluded_directories, owned) |name, *dest| dest.* = try arena.dupe(u8, name);
+    std.mem.sort([]const u8, owned, {}, lessBytes);
+    return owned;
+}
+
+fn lessBytes(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }
 
 fn lessByPath(_: void, a: ScannedUnit, b: ScannedUnit) bool {
@@ -341,6 +444,48 @@ test "a scan finds zig units and skips zig build outputs" {
     try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
 }
 
+test "a scan finds python units and skips virtual environments" {
+    var tree = Tree.init();
+    defer tree.deinit();
+
+    try tree.file("app/main.py", "def main():\n    pass\n");
+    try tree.file("app/types.pyi", "def main() -> None: ...\n");
+    try tree.file(".venv/lib/python3.12/site-packages/dep.py", "def dep():\n    pass\n");
+    try tree.file("venv/lib/dep.py", "def dep():\n    pass\n");
+    try tree.file(".tox/py312/lib/dep.py", "def dep():\n    pass\n");
+    try tree.file(".nox/tests/lib/dep.py", "def dep():\n    pass\n");
+
+    var found = try tree.scan(.{});
+    defer found.deinit();
+
+    try testing.expectEqual(@as(usize, 2), found.units.len);
+    try testing.expectEqualStrings("app/main.py", found.units[0].path);
+    try testing.expectEqual(model.Language.python, found.units[0].language);
+    try testing.expectEqualStrings("app/types.pyi", found.units[1].path);
+    try testing.expectEqual(model.Language.python, found.units[1].language);
+    try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
+}
+
+test "a scan finds elixir units and skips Mix deps and _build directories" {
+    var tree = Tree.init();
+    defer tree.deinit();
+
+    try tree.file("lib/x.ex", "defmodule X do\n  def f, do: :ok\nend\n");
+    try tree.file("mix.exs", "defmodule X.MixProject do\nend\n");
+    try tree.file("lib/x.heex", "<p>template</p>\n");
+    try tree.file("deps/x/lib/x.ex", "defmodule Dep do\nend\n");
+    try tree.file("_build/dev/lib/x.ex", "defmodule Built do\nend\n");
+
+    var found = try tree.scan(.{});
+    defer found.deinit();
+
+    try testing.expectEqual(@as(usize, 2), found.units.len);
+    try testing.expectEqualStrings("lib/x.ex", found.units[0].path);
+    try testing.expectEqualStrings("mix.exs", found.units[1].path);
+    for (found.units) |unit| try testing.expectEqual(model.Language.elixir, unit.language);
+    try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
+}
+
 test "a scan of the same tree twice is identical" {
     var tree = Tree.init();
     defer tree.deinit();
@@ -462,4 +607,73 @@ test "an empty tree scans to no units and no diagnostics" {
     defer found.deinit();
     try testing.expectEqual(@as(usize, 0), found.units.len);
     try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
+}
+
+test "a scan finds Kotlin units and skips scripts and Gradle outputs by policy" {
+    var tree = Tree.init();
+    defer tree.deinit();
+
+    try tree.file("src/Main.kt", "fun main() = Unit\n");
+    try tree.file("build.gradle.kts", "plugins {}\n");
+    try tree.file(".gradle/cache/Cached.kt", "fun cached() = Unit\n");
+    try tree.file("module/build/generated/Built.kt", "fun built() = Unit\n");
+    try tree.file("module/build/Generated.java", "class Generated {}\n");
+
+    var found = try tree.scan(.{});
+    defer found.deinit();
+
+    try testing.expectEqual(@as(usize, 1), found.units.len);
+    try testing.expectEqualStrings("src/Main.kt", found.units[0].path);
+    try testing.expectEqual(model.Language.kotlin, found.units[0].language);
+    try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
+}
+
+test "a scan finds SwiftPM units and skips interfaces and Swift build outputs by policy" {
+    var tree = Tree.init();
+    defer tree.deinit();
+
+    try tree.file("Package.swift", "// swift-tools-version:5.9\n");
+    try tree.file("Sources/App/Main.swift", "func main() {}\n");
+    try tree.file("Sources/App/App.swiftinterface", "public func main()\n");
+    try tree.file(".build/debug/Generated.swift", "func generated() {}\n");
+    try tree.file(".swiftpm/xcode/Cached.swift", "func cached() {}\n");
+    try tree.file("DerivedData/App/Built.swift", "func built() {}\n");
+
+    var found = try tree.scan(.{});
+    defer found.deinit();
+
+    try testing.expectEqual(@as(usize, 2), found.units.len);
+    try testing.expectEqualStrings("Package.swift", found.units[0].path);
+    try testing.expectEqualStrings("Sources/App/Main.swift", found.units[1].path);
+    for (found.units) |unit| try testing.expectEqual(model.Language.swift, unit.language);
+    try testing.expectEqual(@as(usize, 0), found.diagnostics.len);
+}
+
+test "checkRelativeDirectoryAt validates directories, symlinks, files, and missing paths" {
+    var tree = Tree.init();
+    defer tree.deinit();
+
+    try tree.directory("mod_a/src");
+    try tree.file("mod_a/src/Main.kt", "fun main() = Unit\n");
+    try tree.file("plain_file.txt", "not a dir\n");
+    try tree.directory("real_dir");
+
+    try testing.expectEqual(DirectoryStatus.ok, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "."));
+    try testing.expectEqual(DirectoryStatus.ok, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "mod_a/src"));
+    try testing.expectEqual(DirectoryStatus.missing, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "missing/src"));
+    try testing.expectEqual(DirectoryStatus.not_directory, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "plain_file.txt"));
+
+    tree.tmp.dir.symLink(test_io, "real_dir", "sym_root", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.Unexpected => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expectEqual(DirectoryStatus.symlink, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "sym_root"));
+    try testing.expectEqual(DirectoryStatus.symlink, checkRelativeDirectoryAt(test_io, tree.tmp.dir, "sym_root/nested"));
+
+    tree.tmp.dir.symLink(test_io, "plain_file.txt", "sym_file", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.Unexpected => return error.SkipZigTest,
+        else => return err,
+    };
+    const sym_file_status = checkRelativeDirectoryAt(test_io, tree.tmp.dir, "sym_file");
+    try testing.expect(sym_file_status == .symlink or sym_file_status == .not_directory);
 }

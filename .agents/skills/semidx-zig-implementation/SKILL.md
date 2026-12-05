@@ -8,9 +8,9 @@ description: "Work on semidx's Zig implementation, build, tests, or frontend/cor
 Use this skill when modifying or reviewing the Zig implementation in `src/`,
 `tests/`, `build.zig`, or implementation-facing fixtures.
 
-Target Zig version: 0.16.0 exactly. All source, build scripts, examples, tests,
-and agent-generated changes must target and be verified against Zig 0.16.0. Do
-not assume APIs from earlier or later Zig releases remain valid.
+Target the exact compiler in [`.zigversion`](../../../.zigversion).
+Follow the [toolchain upgrade procedure](../../../docs/agent-policy/tooling.md#upgrading-zig)
+when changing the pin.
 
 ## Read First
 
@@ -27,10 +27,11 @@ not assume APIs from earlier or later Zig releases remain valid.
 - `src/core/` is pure Zig shared core. It must not depend on parser inputs,
   tree-sitter headers, grammar sources, frontend-specific syntax, or C ABI.
 - `src/frontend/tree_sitter.zig` is the only layer that talks to tree-sitter
-  through the C ABI.
-- `src/frontends/{java,clojure}.zig` translate language parse evidence into
-  shared-core assertions and language-extension payloads; they do not define the
-  shared core.
+  through the C ABI. [ADR 002](../../../docs/adr/002_local_tree_sitter_parser_dependency.md)
+  owns the matching header and archive requirement.
+- Language frontends under `src/frontends/` translate parse evidence
+  into assertions and language-extension payloads using the shared-core
+  frontend contract.
 - `src/root.zig` assembles indexing behavior. `src/main.zig` is a
   developer-only inspection command; its printed output is not a public
   contract.
@@ -58,8 +59,8 @@ not assume APIs from earlier or later Zig releases remain valid.
   `SPEC.md`.
 - Keep language-specific constructs and meanings in `ExtensionPayload` unless
   shared-core admission has been completed.
-- Treat Java and Clojure fixture coverage as current evidence for the slice, not
-  as a supported-language roster.
+- Use the [preview capability matrix](../../../docs/spec/capability_matrix.md)
+  for the scope of each frontend's fixture coverage.
 - Keep source-derived outbound behavior local by default; no Zig build, index,
   or verification step should require network access.
 

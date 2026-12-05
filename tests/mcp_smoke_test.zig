@@ -73,7 +73,7 @@ test "semidx-mcp serves both protocol eras over stdio with nothing but protocol 
 
     const list = try client.request(2, "tools/list", "{" ++ modern_meta ++ "}");
     const listed = list.object.get("result").?.object.get("tools").?.array.items;
-    const expected_tools = [_][]const u8{ "semidx_health", "semidx_outline", "semidx_repo_map", "semidx_find_definitions", "semidx_references", "semidx_context", "semidx_refresh" };
+    const expected_tools = [_][]const u8{ "semidx_health", "semidx_outline", "semidx_repo_map", "semidx_find_definitions", "semidx_references", "semidx_context", "semidx_refresh", "semidx_sync" };
     try testing.expectEqual(expected_tools.len, listed.len);
     for (expected_tools, listed) |name, tool| try testing.expectEqualStrings(name, tool.object.get("name").?.string);
 
@@ -173,4 +173,314 @@ test "semidx-mcp serves both protocol eras over stdio with nothing but protocol 
         try testing.expect(std.mem.indexOf(u8, client.transcript.items, text) == null);
     }
     try testing.expect(std.unicode.utf8ValidateSlice(client.transcript.items));
+}
+
+// -- Plan 015 Stage 1: default-off Jev ranking consent -----------------------
+
+fn envWithKey(gpa: std.mem.Allocator, key_value: ?[]const u8) !std.process.Environ.Map {
+    var map = std.process.Environ.Map.init(gpa);
+    errdefer map.deinit();
+    if (key_value) |value| try map.put("TYPESAFE_API_KEY", value);
+    return map;
+}
+
+test "semidx-mcp fails before serving when --enable-jev-ranking is given alone" {
+    const gpa = testing.allocator;
+    const result = try std.process.run(gpa, io, .{
+        .argv = &.{ build_options.mcp_exe, "--root", ".", "--enable-jev-ranking" },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+    });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+    try testing.expectEqualStrings("", result.stdout);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "--jev-endpoint is required") != null);
+}
+
+test "semidx-mcp rejects incomplete Jev consent naming the missing item, not the key" {
+    const gpa = testing.allocator;
+    var env = try envWithKey(gpa, null);
+    defer env.deinit();
+    const result = try std.process.run(gpa, io, .{
+        .argv = &.{
+            build_options.mcp_exe,  "--root",         ".",
+            "--enable-jev-ranking", "--jev-endpoint", "https://api.typesafe.ai/v1/systemone",
+            "--jev-model",          "jev-1.13.0",
+        },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+    });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+    // Endpoint and model are both valid, so --jev-send, the next item the
+    // fixed check order looks at, is the named violation.
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "--jev-send is required") != null);
+}
+
+test "semidx-mcp rejects a moving model alias even with a complete consent set and a key" {
+    const gpa = testing.allocator;
+    var env = try envWithKey(gpa, "unused-test-key-value");
+    defer env.deinit();
+    const result = try std.process.run(gpa, io, .{
+        .argv = &.{
+            build_options.mcp_exe,       "--root",         ".",
+            "--enable-jev-ranking",      "--jev-endpoint", "https://api.typesafe.ai/v1/systemone",
+            "--jev-model",               "jev-latest",     "--jev-send",
+            "query-text,graph-metadata",
+        },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+    });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "moving alias") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "unused-test-key-value") == null);
+}
+
+test "semidx-mcp stays default-off even when the key is present without the enable flag" {
+    const gpa = testing.allocator;
+    var root_dir = testing.tmpDir(.{});
+    defer root_dir.cleanup();
+    var log_dir = testing.tmpDir(.{});
+    defer log_dir.cleanup();
+    try root_dir.dir.writeFile(io, .{ .sub_path = "greeter.zig", .data = "pub fn greet() void {}\n" });
+    const root = try root_dir.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var env = try envWithKey(gpa, "unused-test-key-value");
+    defer env.deinit();
+    const stderr_file = try log_dir.dir.createFile(io, "stderr.log", .{});
+    const client = client: {
+        defer stderr_file.close(io);
+        break :client try stdio_client.Client.startWithEnviron(gpa, build_options.mcp_exe, root, &.{}, log_dir.dir, stderr_file, &env);
+    };
+    defer client.destroy();
+
+    const list = try client.request(1, "tools/list", "{" ++ modern_meta ++ "}");
+    const listed = list.object.get("result").?.object.get("tools").?.array.items;
+    try testing.expectEqual(@as(usize, 8), listed.len);
+
+    const health = try client.callTool(2, "semidx_health", "{}");
+    try testing.expect(health.get("outbound_projection") == null);
+
+    const rank_call = try client.request(3, "tools/call", "{" ++ modern_meta ++ ",\"name\":\"semidx_rank_context\",\"arguments\":{}}");
+    try testing.expectEqual(@as(i64, -32602), errorCode(rank_call));
+    try testing.expect(std.mem.indexOf(u8, rank_call.object.get("error").?.object.get("message").?.string, "Unknown tool") != null);
+
+    const ended = try client.shutdown();
+    try testing.expectEqual(@as(u8, 0), ended.exit_code);
+
+    const stderr_text = try log_dir.dir.readFileAlloc(io, "stderr.log", gpa, .limited(1 << 20));
+    defer gpa.free(stderr_text);
+    try testing.expect(std.mem.indexOf(u8, stderr_text, "Jev") == null);
+    try testing.expect(std.mem.indexOf(u8, stderr_text, "unused-test-key-value") == null);
+}
+
+test "semidx-mcp advertises and serves semidx_rank_context under complete consent, always falling back" {
+    const gpa = testing.allocator;
+    var root_dir = testing.tmpDir(.{});
+    defer root_dir.cleanup();
+    var log_dir = testing.tmpDir(.{});
+    defer log_dir.cleanup();
+    try root_dir.dir.writeFile(io, .{ .sub_path = "greeter.zig", .data = "pub fn greet() void {}\n" });
+    const root = try root_dir.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var env = try envWithKey(gpa, "unused-test-key-value");
+    defer env.deinit();
+    const stderr_file = try log_dir.dir.createFile(io, "stderr.log", .{});
+    const client = client: {
+        defer stderr_file.close(io);
+        break :client try stdio_client.Client.startWithEnviron(gpa, build_options.mcp_exe, root, &.{
+            "--enable-jev-ranking",
+            "--jev-endpoint",
+            "https://api.typesafe.ai/v1/systemone",
+            "--jev-model",
+            "jev-1.13.0",
+            "--jev-send",
+            "graph-metadata,query-text",
+        }, log_dir.dir, stderr_file, &env);
+    };
+    defer client.destroy();
+
+    const list = try client.request(1, "tools/list", "{" ++ modern_meta ++ "}");
+    const listed = list.object.get("result").?.object.get("tools").?.array.items;
+    try testing.expectEqual(@as(usize, 9), listed.len);
+    var saw_rank_tool = false;
+    for (listed) |tool| {
+        if (std.mem.eql(u8, tool.object.get("name").?.string, "semidx_rank_context")) saw_rank_tool = true;
+    }
+    try testing.expect(saw_rank_tool);
+
+    const health = try client.callTool(2, "semidx_health", "{}");
+    const projection = health.get("outbound_projection").?.object;
+    try testing.expectEqualStrings("https://api.typesafe.ai", projection.get("destination_origin").?.string);
+    try testing.expectEqualStrings("jev-1.13.0", projection.get("model").?.string);
+    const categories = projection.get("categories").?.array.items;
+    try testing.expectEqualStrings("query-text", categories[0].string);
+    try testing.expectEqualStrings("graph-metadata", categories[1].string);
+
+    // No adapter is wired in before Plan 015 Stage 3, so even fully consented
+    // and advertised, the tool always falls back visibly: every candidate
+    // still comes back, in original graph order, with an honest reason.
+    const ranked = try client.callTool(3, "semidx_rank_context", "{\"query\":\"who calls greet?\",\"name\":\"greet\"}");
+    const ranking = ranked.get("ranking").?.object;
+    try testing.expectEqualStrings("approximate_projection", ranking.get("kind").?.string);
+    try testing.expectEqualStrings("unavailable", ranking.get("status").?.string);
+    try testing.expectEqualStrings("https://api.typesafe.ai", ranking.get("destination_origin").?.string);
+    try testing.expect(ranking.get("reason").?.string.len > 0);
+    try testing.expect(ranked.get("focus").?.array.items.len > 0);
+
+    const ended = try client.shutdown();
+    try testing.expectEqual(@as(u8, 0), ended.exit_code);
+
+    const stderr_text = try log_dir.dir.readFileAlloc(io, "stderr.log", gpa, .limited(1 << 20));
+    defer gpa.free(stderr_text);
+    try testing.expect(std.mem.indexOf(u8, stderr_text, "Jev ranking is enabled") != null);
+    try testing.expect(std.mem.indexOf(u8, stderr_text, "unused-test-key-value") == null);
+}
+
+test "two independent server processes over the same content report the same source_state_id" {
+    // Follow-up 021 / ADR 014 D2: a source-state identity is comparable across
+    // processes, unlike snapshot.revision. This proves it with two real
+    // semidx-mcp processes, not two scans inside one test process.
+    const gpa = testing.allocator;
+
+    const fixture_path = try std.fs.path.join(gpa, &.{ build_options.fixtures_dir, "zig", "greeter.zig" });
+    defer gpa.free(fixture_path);
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(io, fixture_path, gpa, .limited(1 << 20));
+    defer gpa.free(fixture);
+
+    const Instance = struct {
+        root_dir: testing.TmpDir,
+        root: [:0]u8,
+        log_dir: testing.TmpDir,
+        client: *Client,
+
+        fn start(contents: []const u8) !@This() {
+            var root_dir = testing.tmpDir(.{});
+            errdefer root_dir.cleanup();
+            try root_dir.dir.writeFile(io, .{ .sub_path = "greeter.zig", .data = contents });
+            const root = try root_dir.dir.realPathFileAlloc(io, ".", gpa);
+            errdefer gpa.free(root);
+
+            var log_dir = testing.tmpDir(.{});
+            errdefer log_dir.cleanup();
+            const stderr_file = try log_dir.dir.createFile(io, "stderr.log", .{});
+            const client = client: {
+                defer stderr_file.close(io);
+                break :client try Client.start(gpa, build_options.mcp_exe, root, &.{}, log_dir.dir, stderr_file);
+            };
+            return .{ .root_dir = root_dir, .root = root, .log_dir = log_dir, .client = client };
+        }
+
+        fn deinit(self: *@This()) void {
+            self.client.destroy();
+            self.log_dir.cleanup();
+            gpa.free(self.root);
+            self.root_dir.cleanup();
+        }
+    };
+
+    var a = try Instance.start(fixture);
+    defer a.deinit();
+    var b = try Instance.start(fixture);
+    defer b.deinit();
+
+    const health_a = try a.client.callTool(1, "semidx_health", "{}");
+    const health_b = try b.client.callTool(1, "semidx_health", "{}");
+    const id_a = health_a.get("snapshot").?.object.get("source_state_id").?.string;
+    const id_b = health_b.get("snapshot").?.object.get("source_state_id").?.string;
+    try testing.expectEqual(@as(usize, 64), id_a.len);
+    try testing.expectEqualStrings(id_a, id_b);
+}
+
+test "two servers over different roots can publish the same revision, distinguished only by source_state_id" {
+    // Follow-up 021: a revision alone does not identify content across
+    // processes. Two structurally identical but differently-named single-unit
+    // roots reach the same revision (nothing content-specific drives how many
+    // times a fresh index republishes before its first snapshot), while their
+    // source_state_id values differ because the content differs.
+    const gpa = testing.allocator;
+
+    const Instance = struct {
+        root_dir: testing.TmpDir,
+        root: [:0]u8,
+        log_dir: testing.TmpDir,
+        client: *Client,
+
+        fn start(contents: []const u8) !@This() {
+            var root_dir = testing.tmpDir(.{});
+            errdefer root_dir.cleanup();
+            try root_dir.dir.writeFile(io, .{ .sub_path = "a.zig", .data = contents });
+            const root = try root_dir.dir.realPathFileAlloc(io, ".", gpa);
+            errdefer gpa.free(root);
+
+            var log_dir = testing.tmpDir(.{});
+            errdefer log_dir.cleanup();
+            const stderr_file = try log_dir.dir.createFile(io, "stderr.log", .{});
+            const client = client: {
+                defer stderr_file.close(io);
+                break :client try Client.start(gpa, build_options.mcp_exe, root, &.{}, log_dir.dir, stderr_file);
+            };
+            return .{ .root_dir = root_dir, .root = root, .log_dir = log_dir, .client = client };
+        }
+
+        fn deinit(self: *@This()) void {
+            self.client.destroy();
+            self.log_dir.cleanup();
+            gpa.free(self.root);
+            self.root_dir.cleanup();
+        }
+    };
+
+    var a = try Instance.start("pub fn a() void {}\n");
+    defer a.deinit();
+    var b = try Instance.start("pub fn totallyDifferentName() void {\n    return;\n}\n");
+    defer b.deinit();
+
+    const health_a = try a.client.callTool(1, "semidx_health", "{}");
+    const health_b = try b.client.callTool(1, "semidx_health", "{}");
+    try testing.expectEqual(health_a.get("snapshot").?.object.get("revision").?.integer, health_b.get("snapshot").?.object.get("revision").?.integer);
+    try testing.expect(!std.mem.eql(u8, health_a.get("snapshot").?.object.get("source_state_id").?.string, health_b.get("snapshot").?.object.get("source_state_id").?.string));
+}
+
+test "a server restarted over unchanged content does not resume the revision it had before" {
+    // Follow-up 021: nothing persists the revision counter across restarts.
+    const gpa = testing.allocator;
+
+    var root_dir = testing.tmpDir(.{});
+    defer root_dir.cleanup();
+    try root_dir.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "pub fn a() void {}\n" });
+    const root = try root_dir.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var log_dir = testing.tmpDir(.{});
+    defer log_dir.cleanup();
+
+    const first_stderr = try log_dir.dir.createFile(io, "stderr.log", .{});
+    const first_revision = revision: {
+        const client = client: {
+            defer first_stderr.close(io);
+            break :client try Client.start(gpa, build_options.mcp_exe, root, &.{}, log_dir.dir, first_stderr);
+        };
+        defer client.destroy();
+        const health = try client.callTool(1, "semidx_health", "{}");
+        break :revision health.get("snapshot").?.object.get("revision").?.integer;
+    };
+
+    const second_stderr = try log_dir.dir.createFile(io, "stderr.log", .{});
+    const second_revision = revision: {
+        const client = client: {
+            defer second_stderr.close(io);
+            break :client try Client.start(gpa, build_options.mcp_exe, root, &.{}, log_dir.dir, second_stderr);
+        };
+        defer client.destroy();
+        const health = try client.callTool(1, "semidx_health", "{}");
+        break :revision health.get("snapshot").?.object.get("revision").?.integer;
+    };
+
+    try testing.expectEqual(first_revision, second_revision);
 }

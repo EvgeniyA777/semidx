@@ -24,6 +24,7 @@ const ObjectMap = std.json.ObjectMap;
 
 const semidx = @import("semidx");
 const protocol = @import("protocol.zig");
+pub const ranking = @import("ranking.zig");
 
 const model = semidx.model;
 const Snapshot = semidx.Snapshot;
@@ -36,6 +37,12 @@ pub const Tool = enum {
     semidx_references,
     semidx_context,
     semidx_refresh,
+    /// The recommended first call (ADR 014 D3): idempotent scan/compare/apply/
+    /// publish, sharing its handler and result shape with `semidx_refresh`.
+    semidx_sync,
+    /// Advertised and callable only when the server was started with complete
+    /// Jev ranking consent (ADR 013 D2); see `byName` and `writeToolList`.
+    semidx_rank_context,
 };
 
 pub const Definition = struct {
@@ -75,8 +82,9 @@ fn countParam(comptime name: []const u8, comptime default: u32, comptime maximum
 
 fn choiceParam(comptime E: type, comptime name: []const u8, comptime default: ?E, comptime description: ?[]const u8) Param {
     const values = comptime values: {
-        var list: [std.meta.fields(E).len][]const u8 = undefined;
-        for (std.meta.fields(E), &list) |field, *value| value.* = field.name;
+        const names = @typeInfo(E).@"enum".field_names;
+        var list: [names.len][]const u8 = undefined;
+        for (names, &list) |field_name, *value| value.* = field_name;
         break :values list;
     };
     return .{
@@ -154,8 +162,14 @@ fn define(comptime tool: Tool, comptime title: []const u8, comptime description:
 }
 
 pub const definitions = [_]Definition{
-    define(.semidx_health, "Index health", "Report the configured root, the published snapshot revision, source-unit and graph counts, " ++
-        "per-language frontend coverage and parser availability, diagnostic counts, and the last scan outcome.", &.{}),
+    define(.semidx_health, "Index health", "Report the configured root, the published snapshot's revision and source-state identity, " ++
+        "working-copy status against a fresh scan (in_sync, out_of_date, or scan_failed — reported, never repaired; call " ++
+        "semidx_sync to repair), source-unit and diagnostic counts, per-language parser availability, and recovery state. " ++
+        "compact (default) keeps exactly that; full adds graph entity/assertion counts, per-language producer and " ++
+        "coverage details, and the last scan outcome. The revision orders this server's own snapshots and identifies no " ++
+        "content by itself: source_state_id is what makes two observations of the same source state comparable.", &.{
+        shared_params.detail,
+    }),
     define(.semidx_outline, "Repository outline", "List the directories and files directly under one directory, each with counts of " ++
         "source units by language and analysis state, diagnostics by kind, and top-level and nested definitions, without " ++
         "listing any definition. Start orientation here, then call semidx_repo_map with a path_prefix. Bounded; results report truncation.", &.{
@@ -225,20 +239,51 @@ pub const definitions = [_]Definition{
         shared_params.detail,
         shared_params.max_response_bytes,
     }),
-    define(.semidx_refresh, "Refresh index", "Rescan the configured root, reconcile the changes into the graph, and publish the next " ++
-        "snapshot. Later calls observe the new snapshot; a failed refresh keeps the previous one.", &.{}),
+    define(.semidx_refresh, "Refresh index", "A compatibility alias for semidx_sync over the same idempotent operation: scan the " ++
+        "configured root and compare it with the published snapshot's source-state identity. An unchanged identity keeps the " ++
+        "current snapshot, revision, and entity ids untouched; a changed one reconciles and publishes the next snapshot exactly " ++
+        "once. A failed refresh keeps the previous snapshot published.", &.{}),
+    define(.semidx_sync, "Synchronize with the working copy", "Scan the configured root and compare it with the published snapshot's " ++
+        "source-state identity. An unchanged identity keeps the current snapshot, revision, and entity ids untouched " ++
+        "(idempotent); a changed one reconciles through the same incremental path as semidx_refresh and publishes the next " ++
+        "snapshot exactly once.", &.{}),
+    define(.semidx_rank_context, "Rank context candidates (experimental, opt-in)", "Select a bounded semidx_context-shaped candidate " ++
+        "set for `query` and, when Jev ranking is enabled, ask an external TypeSafe Jev model which candidates are most useful for " ++
+        "it. The graph alone selects candidates and never resolves anything for Jev; Jev only proposes an order. Every candidate " ++
+        "is always returned; only its position and an added `ranking` block ever depend on the provider. On any provider failure " ++
+        "this returns the same candidates in their original graph order with `ranking.status = \"unavailable\"`. Only " ++
+        "`query`, bounded graph metadata named in ADR 013 D3, and never source text or evidence, ever leave this process.", &.{
+        .{ .name = "query", .type = .string, .description = "The question this ranking is for. Sent to the provider verbatim." },
+        shared_params.entity_id,
+        shared_params.name,
+        shared_params.path,
+        shared_params.language,
+        shared_params.freshness,
+        choiceParam(DirectionArg, "direction", .both, "Which relationships to traverse for candidates: into the focus, out of it, or both (default)."),
+        countParam("depth", 1, 3, "Steps to follow relationships from each focus entity, as in semidx_context."),
+        countParam("relationship_limit", 50, 500, "Maximum relationships considered per entity per pass."),
+        countParam("candidate_limit", ranking.default_candidates, ranking.max_candidates, "Maximum candidates selected and ranked."),
+        shared_params.max_response_bytes,
+    }),
 };
 
 /// The secret a server generates per process to authenticate its cursors.
 pub const CursorKey = Cursor.Key;
 
-pub fn byName(name: []const u8) ?Tool {
-    return std.meta.stringToEnum(Tool, name);
+/// `jev_ranking_enabled` gates `.semidx_rank_context` the same way for both
+/// this and `writeToolList`, so a tool omitted from discovery can never be
+/// invoked by name (ADR 013 A1): a disabled call gets exactly the same
+/// "unknown tool" answer as any name the process never recognized.
+pub fn byName(name: []const u8, jev_ranking_enabled: bool) ?Tool {
+    const tool = std.meta.stringToEnum(Tool, name) orelse return null;
+    if (tool == .semidx_rank_context and !jev_ranking_enabled) return null;
+    return tool;
 }
 
-pub fn writeToolList(s: *Stringify) Writer.Error!void {
+pub fn writeToolList(s: *Stringify, jev_ranking_enabled: bool) Writer.Error!void {
     try s.beginArray();
     for (definitions) |definition| {
+        if (definition.tool == .semidx_rank_context and !jev_ranking_enabled) continue;
         try s.beginObject();
         try s.objectField("name");
         try s.write(@tagName(definition.tool));
@@ -252,9 +297,10 @@ pub fn writeToolList(s: *Stringify) Writer.Error!void {
         s.endWriteRaw();
         try s.objectField("annotations");
         try s.beginObject();
+        const publishes = definition.tool == .semidx_refresh or definition.tool == .semidx_sync;
         try s.objectField("readOnlyHint");
-        try s.write(definition.tool != .semidx_refresh);
-        if (definition.tool == .semidx_refresh) {
+        try s.write(!publishes);
+        if (publishes) {
             // It rebuilds the server's own index and touches no file;
             // repeating it over unchanged files changes nothing.
             try s.objectField("destructiveHint");
@@ -290,6 +336,18 @@ pub const Status = struct {
     languages: []const LanguageStatus,
     last_scan: semidx.Index.ScanOutcome,
     recovery: Recovery,
+    /// Present only when the server was started with complete Jev ranking
+    /// consent (ADR 013 D2). Never carries the API key.
+    outbound_projection: ?OutboundProjection = null,
+};
+
+/// A redacted summary of accepted outbound ranking consent: destination,
+/// versioned model, and consented data categories, in their documented order.
+/// Never the secret, the query, or any candidate data.
+pub const OutboundProjection = struct {
+    destination_origin: []const u8,
+    model: []const u8,
+    categories: [2][]const u8 = .{ "query-text", "graph-metadata" },
 };
 
 pub const Recovery = struct {
@@ -301,11 +359,28 @@ pub const Recovery = struct {
     needs_rebuild: bool,
 };
 
+/// Working-copy synchronization state
+/// ([ADR 014](../../docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
+/// D1): whether a source discovery scan run immediately before this result
+/// matched the source-state identity paired with the published snapshot. It
+/// is a separate axis from snapshot-relative freshness (`current`/`stale`).
+pub const WorkingCopyStatus = enum { in_sync, out_of_date, scan_failed };
+
 pub const Context = struct {
     arena: Allocator,
     snapshot: *const Snapshot,
     /// Whether evidence text may be rendered.
     evidence_text: bool,
+    /// The source-state identity paired with `snapshot`, rendered as 64
+    /// lowercase hex characters, and the outcome of comparing it with a scan
+    /// run immediately before this call. The caller sets these from a real
+    /// preflight before invoking a tool; every graph-reading tool other than
+    /// `semidx_health` is only ever invoked after a preflight that found
+    /// `in_sync`, so `working_copy_status` is `out_of_date` or `scan_failed`
+    /// only in a health result.
+    source_state_id: []const u8 = &@as([64]u8, @splat('0')),
+    working_copy_status: WorkingCopyStatus = .in_sync,
+    observed_source_state_id: ?[]const u8 = &@as([64]u8, @splat('0')),
     /// Authenticates the cursors this process issues. Revision numbers start
     /// again in a new process, and a client may hand back anything, so a
     /// cursor is honored only when it verifies under this key.
@@ -423,7 +498,7 @@ fn resolutionMatches(arg: ResolutionArg, resolution: model.Resolution) bool {
 fn Args(comptime tool: Tool) type {
     return struct {
         const Self = @This();
-        const params = definitions[@intFromEnum(tool)].params;
+        const params = definitions[@backingInt(tool)].params;
 
         ctx: *Context,
         map: ?ObjectMap,
@@ -502,7 +577,7 @@ fn Args(comptime tool: Tool) type {
                 else => return self.ctx.fail("argument \"{s}\" must be an integer", .{name}),
             };
             if (n < 0 or n > std.math.maxInt(u32)) return self.ctx.fail("argument \"{s}\" is not an entity id", .{name});
-            return @enumFromInt(@as(u32, @intCast(n)));
+            return @fromBackingInt(@intCast(@as(u32, @intCast(n))));
         }
 
         /// A choice read as `E`, whose tag names must be the declared values.
@@ -510,7 +585,7 @@ fn Args(comptime tool: Tool) type {
         fn choice(self: Self, comptime E: type, comptime name: []const u8) Error!(if (declared(name, .choice).type.choice.default == null) ?E else E) {
             const declaration = comptime declared(name, .choice).type.choice;
             comptime {
-                const tags = std.meta.fieldNames(E);
+                const tags = @typeInfo(E).@"enum".field_names;
                 if (tags.len != declaration.values.len) @compileError("\"" ++ name ++ "\" is not declared with the values of " ++ @typeName(E));
                 for (tags, declaration.values) |tag, declared_value| {
                     if (!std.mem.eql(u8, tag, declared_value)) @compileError("\"" ++ name ++ "\" is not declared with the values of " ++ @typeName(E));
@@ -621,7 +696,7 @@ const Cursor = struct {
 
     fn encode(self: Cursor, arena: Allocator, key: *const Key) Allocator.Error![]const u8 {
         const signed = try arena.alloc(u8, header_bytes + self.arguments.len + Mac.mac_length);
-        signed[0] = @intFromEnum(self.tool);
+        signed[0] = @backingInt(self.tool);
         std.mem.writeInt(u64, signed[1..9], self.revision, .little);
         std.mem.writeInt(u64, signed[9..17], self.position, .little);
         std.mem.writeInt(u32, signed[17..21], @intCast(self.arguments.len), .little);
@@ -651,7 +726,7 @@ const Cursor = struct {
         const arguments_len = std.mem.readInt(u32, body[17..21], .little);
         if (body.len - header_bytes != arguments_len) return null;
         return .{
-            .tool = @enumFromInt(body[0]),
+            .tool = @fromBackingInt(@intCast(body[0])),
             .revision = std.mem.readInt(u64, body[1..9], .little),
             .position = std.math.cast(usize, std.mem.readInt(u64, body[9..17], .little)) orelse return null,
             .arguments = body[header_bytes..],
@@ -694,7 +769,7 @@ fn canonicalArguments(comptime tool: Tool, map: ?ObjectMap, arena: Allocator) Al
     };
 
     var out: std.ArrayList(u8) = .empty;
-    inline for (definitions[@intFromEnum(tool)].params) |param| {
+    inline for (definitions[@backingInt(tool)].params) |param| {
         const paged = comptime std.mem.eql(u8, param.name, "cursor") or std.mem.eql(u8, param.name, "limit") or
             std.mem.eql(u8, param.name, "max_response_bytes");
         if (!paged) {
@@ -793,11 +868,24 @@ pub fn beginStructured(ctx: *Context, s: *Stringify) Error!void {
     try s.beginObject();
     try s.objectField("revision");
     try s.write(ctx.snapshot.revision);
+    try s.objectField("source_state_id");
+    try protocol.writeString(s, ctx.source_state_id);
     try s.endObject();
     // The preview publishes no semantic contract; saying so explicitly keeps a
     // client from assuming one.
     try s.objectField("semantic_contract_version");
     try s.write(null);
+    try s.objectField("working_copy");
+    try s.beginObject();
+    try s.objectField("status");
+    try s.write(@tagName(ctx.working_copy_status));
+    try s.objectField("observed_source_state_id");
+    if (ctx.observed_source_state_id) |observed| {
+        try protocol.writeString(s, observed);
+    } else {
+        try s.write(null);
+    }
+    try s.endObject();
 }
 
 /// Lines are 1-based; columns and bytes, rendered only in full, are 0-based.
@@ -879,7 +967,7 @@ fn writeUnitRef(ctx: *Context, s: *Stringify, id: model.SourceUnitId, detail: De
     try s.beginObject();
     if (detail == .full) {
         try s.objectField("id");
-        try s.write(@intFromEnum(id));
+        try s.write(@backingInt(id));
     }
     try s.objectField("path");
     if (ctx.snapshot.unit(id)) |view| try protocol.writeString(s, view.path) else try s.write(null);
@@ -890,7 +978,7 @@ pub fn writeUnit(ctx: *Context, s: *Stringify, view: semidx.core.graph.SourceUni
     _ = ctx;
     try s.beginObject();
     try s.objectField("id");
-    try s.write(@intFromEnum(view.id));
+    try s.write(@backingInt(view.id));
     try s.objectField("path");
     try protocol.writeString(s, view.path);
     try s.objectField("language");
@@ -899,7 +987,7 @@ pub fn writeUnit(ctx: *Context, s: *Stringify, view: semidx.core.graph.SourceUni
     try s.write(@tagName(view.analysis()));
     if (detail == .compact) return s.endObject();
     try s.objectField("file_entity_id");
-    try s.write(@intFromEnum(view.entity));
+    try s.write(@backingInt(view.entity));
     try s.objectField("content_revision");
     try s.write(view.content_revision);
     try s.objectField("analysis_revision");
@@ -955,7 +1043,7 @@ const EntityShape = enum {
 fn writeEntity(ctx: *Context, s: *Stringify, entity: model.Entity, shape: EntityShape) Error!void {
     try s.beginObject();
     try s.objectField("id");
-    try s.write(@intFromEnum(entity.id));
+    try s.write(@backingInt(entity.id));
     if (shape == .id) return s.endObject();
     if (shape != .listed) {
         try s.objectField("kind");
@@ -992,7 +1080,7 @@ fn writeEntity(ctx: *Context, s: *Stringify, entity: model.Entity, shape: Entity
             try s.beginObject();
             if (detail == .full) {
                 try s.objectField("assertion_id");
-                try s.write(@intFromEnum(assertion.id));
+                try s.write(@backingInt(assertion.id));
             }
             try s.objectField("resolution");
             try writeResolution(s, assertion.resolution, detail);
@@ -1037,7 +1125,7 @@ fn writeEntityRef(ctx: *Context, s: *Stringify, id: model.EntityId, shape: Entit
     // A stale relationship may name an entity that has since been withdrawn.
     try s.beginObject();
     try s.objectField("id");
-    try s.write(@intFromEnum(id));
+    try s.write(@backingInt(id));
     try s.objectField("present_in_snapshot");
     try s.write(false);
     try s.endObject();
@@ -1078,7 +1166,7 @@ fn writeMention(ctx: *Context, s: *Stringify, assertion: model.Assertion, detail
     const relationship = assertion.relationship().?;
     try s.beginObject();
     try s.objectField("assertion_id");
-    try s.write(@intFromEnum(assertion.id));
+    try s.write(@backingInt(assertion.id));
     try s.objectField("kind");
     try s.write(@tagName(relationship.kind));
     try s.objectField("source");
@@ -1113,7 +1201,7 @@ fn writeRelationship(ctx: *Context, s: *Stringify, assertion: model.Assertion, d
     };
     try s.beginObject();
     try s.objectField("assertion_id");
-    try s.write(@intFromEnum(assertion.id));
+    try s.write(@backingInt(assertion.id));
     if (direction) |value| {
         try s.objectField("direction");
         try s.write(value);
@@ -1122,7 +1210,7 @@ fn writeRelationship(ctx: *Context, s: *Stringify, assertion: model.Assertion, d
         try s.objectField("distance");
         try s.write(found.distance);
         try s.objectField("from");
-        try s.write(@intFromEnum(found.from));
+        try s.write(@backingInt(found.from));
     }
     try s.objectField("kind");
     try s.write(@tagName(relationship.kind));
@@ -1216,7 +1304,8 @@ pub fn writeUnitCounts(ctx: *Context, s: *Stringify) Error!void {
 // -- tools ------------------------------------------------------------------
 
 pub fn health(ctx: *Context, s: *Stringify, arguments: ?ObjectMap, status: Status) Error!void {
-    _ = try Args(.semidx_health).init(ctx, arguments);
+    const args = try Args(.semidx_health).init(ctx, arguments);
+    const detail = try args.choice(DetailArg, "detail");
     const snapshot = ctx.snapshot;
 
     try beginStructured(ctx, s);
@@ -1236,32 +1325,34 @@ pub fn health(ctx: *Context, s: *Stringify, arguments: ?ObjectMap, status: Statu
     try s.objectField("units");
     try writeUnitCounts(ctx, s);
 
-    try s.objectField("graph");
-    try s.beginObject();
-    try s.objectField("entities");
-    try s.beginObject();
-    for (std.enums.values(model.EntityKind)) |kind| {
-        try s.objectField(@tagName(kind));
-        try s.write(snapshot.countEntities(.{ .kind = kind }));
+    if (detail == .full) {
+        try s.objectField("graph");
+        try s.beginObject();
+        try s.objectField("entities");
+        try s.beginObject();
+        for (std.enums.values(model.EntityKind)) |kind| {
+            try s.objectField(@tagName(kind));
+            try s.write(snapshot.countEntities(.{ .kind = kind }));
+        }
+        try s.objectField("stale");
+        try s.write(snapshot.countEntities(.{ .freshness = .stale }));
+        try s.endObject();
+        try s.objectField("assertions");
+        try s.beginObject();
+        try s.objectField("recorded");
+        try s.write(snapshot.assertions.len);
+        try s.objectField("current");
+        try s.beginObject();
+        for (std.enums.values(model.ResolutionCategory)) |category| {
+            try s.objectField(@tagName(category));
+            try s.write(snapshot.countAssertions(.{ .resolution = category }));
+        }
+        try s.endObject();
+        try s.objectField("stale");
+        try s.write(snapshot.countAssertions(.{ .freshness = .stale }));
+        try s.endObject();
+        try s.endObject();
     }
-    try s.objectField("stale");
-    try s.write(snapshot.countEntities(.{ .freshness = .stale }));
-    try s.endObject();
-    try s.objectField("assertions");
-    try s.beginObject();
-    try s.objectField("recorded");
-    try s.write(snapshot.assertions.len);
-    try s.objectField("current");
-    try s.beginObject();
-    for (std.enums.values(model.ResolutionCategory)) |category| {
-        try s.objectField(@tagName(category));
-        try s.write(snapshot.countAssertions(.{ .resolution = category }));
-    }
-    try s.endObject();
-    try s.objectField("stale");
-    try s.write(snapshot.countAssertions(.{ .freshness = .stale }));
-    try s.endObject();
-    try s.endObject();
 
     try s.objectField("languages");
     try s.beginArray();
@@ -1270,8 +1361,6 @@ pub fn health(ctx: *Context, s: *Stringify, arguments: ?ObjectMap, status: Statu
         try s.beginObject();
         try s.objectField("language");
         try s.write(@tagName(language.language));
-        try s.objectField("extensions");
-        try s.write(language.extensions);
         try s.objectField("parser");
         try s.beginObject();
         try s.objectField("available");
@@ -1281,26 +1370,48 @@ pub fn health(ctx: *Context, s: *Stringify, arguments: ?ObjectMap, status: Statu
             try protocol.writeString(s, message);
         }
         try s.endObject();
-        try s.objectField("producer");
-        try writeProducer(s, capabilities.producer, .full);
-        try s.objectField("entity_roles");
-        try s.write(capabilities.entity_roles);
-        try s.objectField("relationship_kinds");
-        try s.beginArray();
-        for (capabilities.relationship_kinds) |kind| try s.write(@tagName(kind));
-        try s.endArray();
-        try s.objectField("coverage_note");
-        try s.write(capabilities.coverage_note);
+        if (detail == .full) {
+            try s.objectField("extensions");
+            try s.write(language.extensions);
+            try s.objectField("producer");
+            try writeProducer(s, capabilities.producer, .full);
+            try s.objectField("entity_roles");
+            try s.write(capabilities.entity_roles);
+            try s.objectField("relationship_kinds");
+            try s.beginArray();
+            for (capabilities.relationship_kinds) |kind| try s.write(@tagName(kind));
+            try s.endArray();
+            try s.objectField("coverage_note");
+            try s.write(capabilities.coverage_note);
+        }
         try s.endObject();
     }
     try s.endArray();
 
     try s.objectField("diagnostics");
     try writeDiagnosticCounts(ctx, s, null);
-    try s.objectField("last_scan");
-    try s.write(status.last_scan);
+    if (detail == .full) {
+        try s.objectField("last_scan");
+        try s.write(status.last_scan);
+    }
     try s.objectField("recovery");
     try s.write(status.recovery);
+    if (status.outbound_projection) |projection| {
+        try s.objectField("outbound_projection");
+        try s.beginObject();
+        try s.objectField("destination_origin");
+        try protocol.writeString(s, projection.destination_origin);
+        try s.objectField("model");
+        try protocol.writeString(s, projection.model);
+        try s.objectField("categories");
+        try s.write(projection.categories);
+        try s.endObject();
+    }
+    try s.objectField("budget");
+    try s.beginObject();
+    try s.objectField("detail");
+    try s.write(@tagName(detail));
+    try s.endObject();
     try s.endObject();
 }
 
@@ -1649,7 +1760,7 @@ fn selectTargets(ctx: *Context, args: anytype, freshness: ?model.Freshness, allo
             return ctx.fail("give either entity_id or name/path/language, not both", .{});
         }
         const entity = ctx.snapshot.entityById(entity_id) orelse
-            return ctx.fail("no entity with id {d} in snapshot revision {d}", .{ @intFromEnum(entity_id), ctx.snapshot.revision });
+            return ctx.fail("no entity with id {d} in snapshot revision {d}", .{ @backingInt(entity_id), ctx.snapshot.revision });
         try targets.append(ctx.arena, entity);
         return targets.items;
     }
@@ -1924,7 +2035,7 @@ pub fn context(ctx: *Context, s: *Stringify, arguments: ?ObjectMap) Error!void {
             try s.objectField("kind");
             try s.write(@tagName(event.kind));
             try s.objectField("replacement_entity_id");
-            if (event.replacement) |replacement| try s.write(@intFromEnum(replacement)) else try s.write(null);
+            if (event.replacement) |replacement| try s.write(@backingInt(replacement)) else try s.write(null);
             try s.objectField("reason");
             try protocol.writeString(s, event.reason);
             try s.objectField("revision");
@@ -2067,6 +2178,275 @@ fn reach(
     };
     if ((try visited.getOrPut(ctx.arena, far)).found_existing) return;
     try frontier.append(ctx.arena, far);
+}
+
+// -- semidx_rank_context (Plan 015 Stage 2) ----------------------------------
+
+/// What `rankContext` needs from the server beyond arguments: the provider to
+/// rank with (null falls back exactly like a provider that failed) and the
+/// consent's destination and categories, always present because `byName`
+/// never dispatches this tool without complete consent.
+pub const RankConfig = struct {
+    provider: ?ranking.Provider,
+    destination_origin: []const u8,
+    categories: [2][]const u8,
+};
+
+const ReachedBy = struct { kind: model.RelationshipKind, incoming: bool };
+const CandidateEntry = struct { entity: model.Entity, reached_by: ?ReachedBy };
+
+/// Records `entity` as a candidate the first time it is reached, in arrival
+/// order, and counts every distinct entity reached even past `limit` so the
+/// result can report how many were cut. This is the only place a "candidate"
+/// is decided, and it decides nothing about relevance: order here is
+/// arrival order, not usefulness.
+fn addCandidate(
+    ctx: *Context,
+    candidates: *std.ArrayList(CandidateEntry),
+    seen: *std.AutoHashMapUnmanaged(model.EntityId, void),
+    total: *usize,
+    limit: usize,
+    entity: model.Entity,
+    reached_by: ?ReachedBy,
+) Allocator.Error!void {
+    if ((try seen.getOrPut(ctx.arena, entity.id)).found_existing) return;
+    total.* += 1;
+    if (candidates.items.len >= limit) return;
+    try candidates.append(ctx.arena, .{ .entity = entity, .reached_by = reached_by });
+}
+
+/// The far entity of `assertion`'s relationship as seen from `incoming`, or
+/// null when it is an unresolved designator: a name is never a candidate.
+fn farEntity(snapshot: *const Snapshot, assertion: model.Assertion, incoming: bool) ?model.Entity {
+    const relationship = assertion.relationship().?;
+    const id: model.EntityId = if (incoming) relationship.source else switch (relationship.target) {
+        .entity => |target_id| target_id,
+        .designator => return null,
+    };
+    return snapshot.entityById(id);
+}
+
+fn buildCard(ctx: *Context, ordinal: []const u8, entry: CandidateEntry) Allocator.Error!ranking.Card {
+    const entity = entry.entity;
+    const language: ?[]const u8 = if (entity.identity.language) |l| @tagName(l) else null;
+    const unit_id: ?model.SourceUnitId = switch (entity.identity.scope) {
+        .unit => |id| id,
+        .repository => null,
+    };
+    const source_unit_path: ?[]const u8 = if (unit_id) |id| (if (ctx.snapshot.unit(id)) |view| view.path else null) else null;
+
+    var resolution: ?[]const u8 = null;
+    var freshness: ?[]const u8 = null;
+    var producer: ?[]const u8 = null;
+    if (try ctx.existenceOf(entity.id)) |assertion| {
+        resolution = @tagName(assertion.resolution.category());
+        freshness = @tagName(ctx.snapshot.assertionFreshness(assertion));
+        producer = assertion.producer.name;
+    }
+
+    var diagnostics: std.ArrayList([]const u8) = .empty;
+    if (unit_id) |id| {
+        var diagnostic_seen: std.AutoHashMapUnmanaged(model.DiagnosticKind, void) = .empty;
+        for (ctx.snapshot.diagnostics) |diagnostic| {
+            if (diagnostic.unit != id) continue;
+            if ((try diagnostic_seen.getOrPut(ctx.arena, diagnostic.kind)).found_existing) continue;
+            try diagnostics.append(ctx.arena, @tagName(diagnostic.kind));
+        }
+    }
+
+    return .{
+        .ordinal = ordinal,
+        .language = language,
+        .role = entity.identity.role,
+        .name = entity.identity.name,
+        .container_path = entity.identity.container_path,
+        .source_unit_path = source_unit_path,
+        .relationship_kind = if (entry.reached_by) |r| @tagName(r.kind) else null,
+        .relationship_direction = if (entry.reached_by) |r| (if (r.incoming) "incoming" else "outgoing") else null,
+        .resolution = resolution,
+        .freshness = freshness,
+        .producer = producer,
+        .diagnostics = diagnostics.items,
+    };
+}
+
+/// Selects a bounded candidate set for `query` and, when `config.provider` is
+/// present, asks it to order them. The graph alone determines focus and
+/// candidates through `selectTargets`, `relationshipPasses`, and `reach` —
+/// exactly the primitives `semidx_context` uses, so the same traversal
+/// semantics apply and no second resolver exists. The provider only ever
+/// changes `candidates`' order and the `ranking` block; every selected
+/// candidate is always present, and every failure mode collapses to the same
+/// visible `unavailable` status with the graph's own order restored.
+pub fn rankContext(ctx: *Context, s: *Stringify, arguments: ?ObjectMap, config: RankConfig) Error!void {
+    const args = try Args(.semidx_rank_context).init(ctx, arguments);
+    const query = try args.string("query") orelse return ctx.fail("give a query", .{});
+    if (query.len == 0) return ctx.fail("query must not be empty", .{});
+    const freshness = freshnessFilter(try args.choice(FreshnessArg, "freshness"));
+    const direction = try args.choice(DirectionArg, "direction");
+    const depth = try args.count("depth");
+    const relationship_limit = try args.count("relationship_limit");
+    const candidate_limit = try args.count("candidate_limit");
+    const max_bytes = try args.count("max_response_bytes");
+    ctx.max_response_bytes = max_bytes;
+
+    const targets = try selectTargets(ctx, args, freshness, true);
+    const snapshot = ctx.snapshot;
+    const shown_focus = targets[0..@min(targets.len, max_focus)];
+
+    var seen: std.AutoHashMapUnmanaged(model.EntityId, void) = .empty;
+    var visited: std.AutoHashMapUnmanaged(model.EntityId, void) = .empty;
+    var listed: std.AutoHashMapUnmanaged(model.AssertionId, void) = .empty;
+    var frontier: std.ArrayList(model.EntityId) = .empty;
+    var candidates: std.ArrayList(CandidateEntry) = .empty;
+    var candidates_total: usize = 0;
+
+    for (targets) |entity| {
+        try visited.put(ctx.arena, entity.id, {});
+        try addCandidate(ctx, &candidates, &seen, &candidates_total, candidate_limit, entity, null);
+    }
+    for (targets) |entity| {
+        for (relationshipPasses(entity.id, direction, freshness)) |pass| {
+            if (!pass.enabled) continue;
+            var n: usize = 0;
+            var found = snapshot.relationships(pass.filter);
+            while (found.next()) |assertion| {
+                n += 1;
+                if (n <= relationship_limit) {
+                    if (farEntity(snapshot, assertion, pass.incoming)) |far| {
+                        try addCandidate(ctx, &candidates, &seen, &candidates_total, candidate_limit, far, .{ .kind = assertion.relationship().?.kind, .incoming = pass.incoming });
+                    }
+                }
+                if (depth > 1) try reach(ctx, &visited, &listed, &frontier, assertion, pass.incoming);
+            }
+        }
+    }
+    var distance: u32 = 2;
+    while (distance <= depth and frontier.items.len != 0) : (distance += 1) {
+        const expanding = try frontier.toOwnedSlice(ctx.arena);
+        for (expanding) |node| {
+            for (relationshipPasses(node, direction, freshness)) |pass| {
+                if (!pass.enabled) continue;
+                var found = snapshot.relationships(pass.filter);
+                while (found.next()) |assertion| {
+                    if (listed.contains(assertion.id)) continue;
+                    if (farEntity(snapshot, assertion, pass.incoming)) |far| {
+                        try addCandidate(ctx, &candidates, &seen, &candidates_total, candidate_limit, far, .{ .kind = assertion.relationship().?.kind, .incoming = pass.incoming });
+                    }
+                    try reach(ctx, &visited, &listed, &frontier, assertion, pass.incoming);
+                }
+            }
+        }
+    }
+
+    const cards = try ctx.arena.alloc(ranking.Card, candidates.items.len);
+    for (candidates.items, 0..) |entry, i| {
+        const ordinal = try std.fmt.allocPrint(ctx.arena, "candidate_{d}", .{i});
+        cards[i] = try buildCard(ctx, ordinal, entry);
+    }
+
+    const state = ranking.serializeState(ctx.arena, query, cards, ranking.default_state_ceiling_bytes) catch |err| switch (err) {
+        error.QueryTooLarge => return ctx.fail("query and its graph metadata do not fit the outbound size limit; shorten the query or lower candidate_limit", .{}),
+        else => |e| return e,
+    };
+    const decision = try ranking.decide(ctx.arena, config.provider, query, cards[0..state.sent]);
+
+    const order = try ctx.arena.alloc(usize, cards.len);
+    if (decision.status == .ranked) {
+        for (decision.order, 0..) |original_index, position| order[position] = original_index;
+        var i: usize = state.sent;
+        while (i < cards.len) : (i += 1) order[i] = i;
+    } else {
+        for (order, 0..) |*o, i| o.* = i;
+    }
+
+    try beginStructured(ctx, s);
+    try s.objectField("focus");
+    try s.beginArray();
+    for (shown_focus) |entity| try writeEntity(ctx, s, entity, .focus);
+    try s.endArray();
+    try s.objectField("focus_total");
+    try s.write(targets.len);
+    try s.objectField("focus_truncated");
+    try s.write(targets.len > max_focus);
+
+    try s.objectField("candidates_total");
+    try s.write(candidates_total);
+    try s.objectField("candidates_sent");
+    try s.write(state.sent);
+    try s.objectField("candidates_truncated");
+    try s.write(candidates.items.len < candidates_total or state.truncated);
+    try s.objectField("request_state_bytes");
+    try s.write(state.json.len);
+
+    try s.objectField("candidates");
+    try s.beginArray();
+    for (order) |original_index| {
+        const entry = candidates.items[original_index];
+        const card = cards[original_index];
+        try s.beginObject();
+        try s.objectField("entity");
+        try writeEntity(ctx, s, entry.entity, .focus);
+        try s.objectField("source_unit_path");
+        if (card.source_unit_path) |path| try protocol.writeString(s, path) else try s.write(null);
+        try s.objectField("relationship");
+        if (card.relationship_kind) |kind| {
+            try s.beginObject();
+            try s.objectField("kind");
+            try s.write(kind);
+            try s.objectField("direction");
+            try s.write(card.relationship_direction.?);
+            try s.endObject();
+        } else try s.write(null);
+        try s.objectField("diagnostics");
+        try s.write(card.diagnostics);
+        try s.objectField("ranking");
+        try s.beginObject();
+        try s.objectField("original_position");
+        try s.write(original_index);
+        try s.objectField("probability");
+        if (decision.status == .ranked and original_index < state.sent) {
+            try s.write(decision.probabilities[original_index]);
+        } else try s.write(null);
+        try s.endObject();
+        try s.endObject();
+    }
+    try s.endArray();
+
+    try s.objectField("ranking");
+    try s.beginObject();
+    try s.objectField("kind");
+    try s.write("approximate_projection");
+    try s.objectField("status");
+    try s.write(@tagName(decision.status));
+    try s.objectField("provider");
+    if (decision.provider) |value| try s.write(value) else try s.write(null);
+    try s.objectField("requested_model");
+    if (decision.requested_model) |value| try s.write(value) else try s.write(null);
+    try s.objectField("response_model");
+    if (decision.response_model) |value| try s.write(value) else try s.write(null);
+    try s.objectField("destination_origin");
+    try s.write(config.destination_origin);
+    try s.objectField("categories");
+    try s.write(config.categories);
+    try s.objectField("input_tokens");
+    if (decision.input_tokens) |value| try s.write(value) else try s.write(null);
+    try s.objectField("output_tokens");
+    if (decision.output_tokens) |value| try s.write(value) else try s.write(null);
+    try s.objectField("reason");
+    if (decision.reason) |value| try protocol.writeString(s, value) else try s.write(null);
+    try s.endObject();
+
+    try s.objectField("budget");
+    try s.write(.{
+        .direction = direction,
+        .depth = depth,
+        .relationship_limit = relationship_limit,
+        .candidate_limit = candidate_limit,
+        .focus_limit = max_focus,
+        .max_response_bytes = max_bytes,
+    });
+    try s.endObject();
 }
 
 test "every tool schema is one line of valid JSON naming exactly the declared arguments" {

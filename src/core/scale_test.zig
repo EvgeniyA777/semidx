@@ -466,7 +466,7 @@ test "indexed identity lookups answer exactly what a scan answered" {
     // absent rather than searched for.
     const unit_ids = synthetic.spec.units + 8;
     for (0..unit_ids) |index| {
-        const id: SourceUnitId = @enumFromInt(@as(u32, @intCast(index)));
+        const id: SourceUnitId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const expected = referenceUnit(&snapshot, id);
         const actual = snapshot.unit(id);
         if (expected) |view| {
@@ -480,9 +480,9 @@ test "indexed identity lookups answer exactly what a scan answered" {
     }
 
     var highest_entity: u32 = 0;
-    for (snapshot.entities) |item| highest_entity = @max(highest_entity, @intFromEnum(item.id));
+    for (snapshot.entities) |item| highest_entity = @max(highest_entity, @backingInt(item.id));
     for (0..highest_entity + 8) |index| {
-        const id: EntityId = @enumFromInt(@as(u32, @intCast(index)));
+        const id: EntityId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const expected = referenceEntity(&snapshot, id);
         const actual = snapshot.entityById(id);
         if (expected) |item| {
@@ -498,7 +498,7 @@ test "indexed identity lookups answer exactly what a scan answered" {
     // parity is asserted over the whole id range rather than over live ids.
     var removed_seen = false;
     for (0..highest_entity) |index| {
-        const id: EntityId = @enumFromInt(@as(u32, @intCast(index)));
+        const id: EntityId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         if (snapshot.entityById(id) == null) removed_seen = true;
     }
     try testing.expect(removed_seen);
@@ -515,7 +515,7 @@ test "identity lookup cost does not grow with the graph" {
         // table this was half the live units on average, and it was paid once
         // per assertion visited.
         graph_mod.work.reset();
-        _ = snapshot.unit(@enumFromInt(0));
+        _ = snapshot.unit(@fromBackingInt(@intCast(0)));
         try testing.expectEqual(@as(usize, 1), graph_mod.work.identity_records);
 
         graph_mod.work.reset();
@@ -525,7 +525,7 @@ test "identity lookup cost does not grow with the graph" {
         // An id the snapshot does not hold costs the same. A fallback scan here
         // would be the defect this stage removes, wearing a different name.
         graph_mod.work.reset();
-        _ = snapshot.unit(@enumFromInt(units + 1000));
+        _ = snapshot.unit(@fromBackingInt(@intCast(units + 1000)));
         try testing.expectEqual(@as(usize, 1), graph_mod.work.identity_records);
 
         // A freshness-filtered walk therefore costs one lookup per assertion,
@@ -639,13 +639,13 @@ fn expectParityOverFilters(snapshot: *const Snapshot, anchors: []const Snapshot.
 /// issued.
 fn absentIds(snapshot: *const Snapshot) struct { removed: EntityId, beyond: EntityId } {
     var highest: u32 = 0;
-    for (snapshot.entities) |item| highest = @max(highest, @intFromEnum(item.id));
-    var removed: EntityId = @enumFromInt(0);
+    for (snapshot.entities) |item| highest = @max(highest, @backingInt(item.id));
+    var removed: EntityId = @fromBackingInt(@intCast(0));
     for (0..highest) |index| {
-        const id: EntityId = @enumFromInt(@as(u32, @intCast(index)));
+        const id: EntityId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         if (snapshot.entityById(id) == null) removed = id;
     }
-    return .{ .removed = removed, .beyond = @enumFromInt(highest + 100) };
+    return .{ .removed = removed, .beyond = @fromBackingInt(@intCast(highest + 100)) };
 }
 
 test "indexed relationship queries answer exactly what a full scan answered" {
@@ -787,11 +787,11 @@ fn expectedIndexBytes(snapshot: *const Snapshot) usize {
     for (snapshot.assertions) |assertion| {
         const relationship = assertion.relationship() orelse continue;
         relationships += 1;
-        keys = @max(keys, @as(usize, @intFromEnum(relationship.source)) + 1);
+        keys = @max(keys, @as(usize, @backingInt(relationship.source)) + 1);
         switch (relationship.target) {
             .entity => |id| {
                 entity_targets += 1;
-                keys = @max(keys, @as(usize, @intFromEnum(id)) + 1);
+                keys = @max(keys, @as(usize, @backingInt(id)) + 1);
             },
             .designator => |value| {
                 designator_targets += 1;
@@ -912,9 +912,9 @@ const external_scale: Spec = .{ .units = 12_500 };
 /// Debug is what makes this size impractical, not the size itself, and the
 /// default lane has to stay quick enough that agents keep running it. The
 /// command is named in the progress log: `zig build test-core
-/// -Doptimize=ReleaseFast`. The acceptance claim is not lowered to fit the
+/// -Doptimize=fast`. The acceptance claim is not lowered to fit the
 /// default lane; it is moved to the lane that can carry it.
-const run_external_scale = builtin.mode != .Debug;
+const run_external_scale = builtin.mode != .debug;
 
 test "the work bound holds past the scale that motivated it" {
     if (!run_external_scale) return error.SkipZigTest;

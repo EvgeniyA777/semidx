@@ -18,9 +18,9 @@ const Value = std.json.Value;
 pub const ObjectMap = std.json.ObjectMap;
 
 /// A step of the habit loop, in the order a profile must make them.
-pub const Step = enum { health, outline, repo_map, find_definitions, references, context, edit, refresh, after_refresh };
+pub const Step = enum { sync, health, outline, repo_map, find_definitions, references, context, edit, refresh, after_refresh };
 
-const required_sequence = [_]Step{ .health, .outline, .repo_map, .find_definitions, .references, .context, .edit, .refresh, .after_refresh };
+const required_sequence = [_]Step{ .sync, .health, .outline, .repo_map, .find_definitions, .references, .context, .edit, .refresh, .after_refresh };
 
 /// Tools whose results are lists and must report the budget they applied.
 const list_tools = [_][]const u8{ "semidx_outline", "semidx_repo_map", "semidx_find_definitions", "semidx_references", "semidx_context" };
@@ -95,9 +95,11 @@ pub const Gate = struct {
             try self.require(budget != null and budget.? == .object, "bounded_lists", "{s} (request {d}) reports no budget object", .{ name, id });
         }
 
-        const step: ?Step = if (std.mem.eql(u8, name, "semidx_health"))
+        const step: ?Step = if (std.mem.eql(u8, name, "semidx_sync") and self.steps.items.len == 0)
+            .sync
+        else if (std.mem.eql(u8, name, "semidx_health"))
             .health
-        else if (std.mem.eql(u8, name, "semidx_refresh"))
+        else if (std.mem.eql(u8, name, "semidx_refresh") or std.mem.eql(u8, name, "semidx_sync"))
             .refresh
         else if (self.refreshed_revision != null)
             .after_refresh
@@ -195,15 +197,15 @@ pub const Gate = struct {
 
         const diagnostics = health.get("diagnostics");
         try self.require(diagnostics != null and diagnostics.? == .object, "diagnostics_visible", "health reports no diagnostic counts", .{});
+        const working_copy = health.get("working_copy");
+        try self.require(working_copy != null and working_copy.? == .object and working_copy.?.object.get("status") != null, "diagnostics_visible", "health reports no working_copy status", .{});
+        try self.pass("diagnostics_visible", "working_copy.status {s}", .{working_copy.?.object.get("status").?.string});
         const units = health.get("units").?.object;
-        const current = health.get("graph").?.object.get("assertions").?.object.get("current").?.object;
-        try self.observe("health: units total {d}, current {d}, pending {d}, stale {d}; current facts {d}, unresolved {d}", .{
+        try self.observe("health: units total {d}, current {d}, pending {d}, stale {d}", .{
             units.get("total").?.integer,
             units.get("current").?.integer,
             units.get("pending").?.integer,
             units.get("stale").?.integer,
-            current.get("fact").?.integer,
-            current.get("unresolved").?.integer,
         });
         try self.observe("health: diagnostics analysis_unavailable {d}, analysis_failed {d}, unsupported_construct {d}, confirmed_absence {d}", .{
             diagnostics.?.object.get("analysis_unavailable").?.integer,

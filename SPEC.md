@@ -4,7 +4,7 @@ doc_type: "specification"
 lifecycle: "active"
 status: "draft"
 agent_action: "reference_for_context"
-updated: "2026-09-17"
+updated: "2026-12-01"
 ---
 
 # semidx Requirements
@@ -112,66 +112,37 @@ in the [preview capability matrix](docs/spec/capability_matrix.md). That matrix
 is unversioned implementation guidance for the local preview, not the published
 coverage matrix this section requires of a semantic contract.
 
-A first in-memory implementation slice exists
-([plan](docs/plans/001_zig_vertical_slice.md),
-[evidence](docs/reports/001_zig_vertical_slice_progress.md)), with fixture
-coverage for two languages. There is still no published coverage matrix, no
-executable conformance suite, and no published coverage. The requirements above remain
-requirements for later verification, not claims of passing results.
+There is still no published coverage matrix, no executable conformance suite,
+and no published coverage. The requirements above remain requirements for later
+verification, not claims of passing results.
 
-The repository-scale ingestion slice is also complete
-([plan](docs/plans/002_repository_scale_ingestion.md),
-[evidence](docs/reports/002_consolidated_progress.md#005-repository-scale-ingestion-progress)). It
-settles the first source-identity layer for implementation guidance: discovered
-source units have allocated identity, path is a property, exact moves preserve
-unit and contained entity identities, ambiguous or unsupported moves are
-reported, and move-plus-edit remains identity loss until stronger evidence
-exists. It also added the dependency propagation mechanism cross-unit facts
-need, before any producer declared dependencies.
+### Implemented Slices
 
-The first cross-unit producer is implemented
-([ADR 004](docs/adr/004_allow_java_same_package_type_resolution.md),
-[plan](docs/plans/003_java_package_type_resolution.md),
-[evidence](docs/reports/003_java_package_type_resolution_progress.md)). A Java
-simple type name in a unit with an explicit package can be a `REFERENCES` fact
-targeting the one current top-level class another unit declares in that package,
-once the Java frontend has ruled out every scope Java gives precedence over the
-package. The dependent declares a dependency on the provider unit, and a change
-to a package's exported classes reanalyzes that package's other units. This is
-implementation guidance for one Java rule, not a Java coverage claim: it admits
-no `module` or `IMPORTS`, publishes no contract or capability matrix, and treats
-the indexed repository as a single Java classpath.
+The table says where the decision and evidence for each implemented slice live.
+It does not restate what a slice covers: that is stated once, per producer and
+per outcome, in the [preview capability matrix](docs/spec/capability_matrix.md).
+Every slice is implementation guidance, not a language coverage claim. None
+publishes a contract, and none admits a shared-core `module` or `IMPORTS`.
 
-A second Java cross-unit producer is implemented
-([ADR 009](docs/adr/009_java_static_calls.md),
-[plan](docs/plans/012_java_semantic_quality_without_query_regression.md),
-[evidence](docs/reports/012_java_semantic_quality_without_query_regression_progress.md)).
-An invocation whose receiver is a simple name can be a `CALLS` fact naming the
-one `static` method the receiver's class declares, when nothing in scope binds
-the name, neither the enclosing nor the target class declares supertypes, the
-call is outside a class body declared in a method, and the target's access is
-public or the target class is the one enclosing the call. The evidence a reader
-cannot get from its own source travels as Java extension labels on the
-definitions themselves — `java.supertypes`, `java.access`, `java.static` — and
-the dependent declares a dependency on the unit it read. Dispatch, hiding,
-overload selection by argument type, static imports used as bare names, and
-scoped receivers stay unresolved, and no shared-core kind is admitted for any of
-it.
+| Slice | Decisions | Plans | Evidence |
+| --- | --- | --- | --- |
+| First in-memory graph | — | [001](docs/plans/001_zig_vertical_slice.md) | [001](docs/reports/001_zig_vertical_slice_progress.md) |
+| Source-unit identity, exact moves, dependency propagation | — | [002](docs/plans/002_repository_scale_ingestion.md) | [002](docs/reports/002_consolidated_progress.md#005-repository-scale-ingestion-progress) |
+| Java same-package types within a derived source root | [004](docs/adr/004_allow_java_same_package_type_resolution.md), [008](docs/adr/008_java_visibility_boundaries.md) | [003](docs/plans/003_java_package_type_resolution.md), [010](docs/plans/010_java_resolution_boundaries.md) | [003](docs/reports/003_java_package_type_resolution_progress.md), [010](docs/reports/010_java_resolution_boundaries_progress.md) |
+| Java static calls through a class-name receiver | [009](docs/adr/009_java_static_calls.md) | [012](docs/plans/012_java_semantic_quality_without_query_regression.md) | [012](docs/reports/012_java_semantic_quality_without_query_regression_progress.md) |
+| Java hierarchy and value-receiver calls | [011](docs/adr/011_java_hierarchy_from_indexed_source.md), [012](docs/adr/012_java_value_receiver_calls.md) | [014](docs/plans/014_java_receiver_coverage.md) | [014](docs/reports/014_java_receiver_coverage_progress.md) |
+| Zig frontend and local MCP preview | [005](docs/adr/005_add_zig_frontend_and_local_mcp_preview.md), [006](docs/adr/006_allow_narrow_zig_member_definitions_and_local_import_calls.md) | [004](docs/plans/004_zig_frontend_and_mcp_preview.md), [006](docs/plans/006_zig_dogfood_semantic_coverage.md) | [004](docs/reports/004_zig_frontend_and_mcp_preview_progress.md), [006](docs/reports/006_zig_dogfood_semantic_coverage_progress.md) |
+| Minimal Python frontend | [015](docs/adr/015_add_minimal_python_frontend.md) | [018](docs/plans/018_minimal_python_frontend.md) | [018](docs/reports/018_minimal_python_frontend_progress.md) |
+| Minimal Elixir frontend | [016](docs/adr/016_add_minimal_elixir_frontend.md) | [019](docs/plans/019_minimal_elixir_frontend.md) | [019](docs/reports/019_minimal_elixir_frontend_progress.md) |
+| Elixir cross-unit calls and module narrowings | [019](docs/adr/019_elixir_cross_unit_calls_and_module_narrowings.md) | [022](docs/plans/022_elixir_cross_unit_calls_and_module_narrowings.md) | [022](docs/reports/022_elixir_cross_unit_calls_and_module_narrowings_progress.md) |
+| Elixir ExUnit entities, closed open-imports, captures, structs, guards, and protocols | [020](docs/adr/020_elixir_exunit_open_imports_captures_and_protocols.md) | [023](docs/plans/023_elixir_exunit_open_imports_captures_and_protocols.md) | [023](docs/reports/023_elixir_exunit_open_imports_captures_and_protocols_progress.md) |
+| Elixir `@behaviour` references, `import Kernel, except:`, and multi-target `defimpl` | [021](docs/adr/021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md) | [024](docs/plans/024_elixir_behaviours_kernel_except_and_multi_target_defimpl.md) | [024](docs/reports/024_elixir_behaviours_kernel_except_and_multi_target_defimpl_progress.md) |
+| Minimal Kotlin frontend | [017](docs/adr/017_add_minimal_kotlin_frontend.md) | [020](docs/plans/020_minimal_kotlin_frontend.md) | [020](docs/reports/020_minimal_kotlin_frontend_progress.md) |
+| Minimal Swift frontend | [018](docs/adr/018_add_minimal_swift_frontend.md) | [021](docs/plans/021_minimal_swift_frontend.md) | [021](docs/reports/021_minimal_swift_frontend_progress.md) |
 
-A Zig frontend and a local MCP preview exist
-([ADR 005](docs/adr/005_add_zig_frontend_and_local_mcp_preview.md),
-[plan](docs/plans/004_zig_frontend_and_mcp_preview.md),
-[evidence](docs/reports/004_zig_frontend_and_mcp_preview_progress.md)). The Zig
-frontend covers top-level functions and containers, functions declared directly
-inside those containers, same-unit bare calls, and calls qualified by a local
-relative `@import` alias to the one function the imported unit exports, with a
-dependency on that unit
-([ADR 006](docs/adr/006_allow_narrow_zig_member_definitions_and_local_import_calls.md),
-[plan](docs/plans/006_zig_dogfood_semantic_coverage.md),
-[evidence](docs/reports/006_zig_dogfood_semantic_coverage_progress.md)). It
-reports everything else as unsupported or unresolved and admits no `module` or
-`IMPORTS`; this is dogfood coverage, not a Zig coverage claim. `semidx-mcp` is an experimental local stdio
-consumer over published snapshots
+A new slice adds one row here and states its coverage in the capability matrix.
+
+`semidx-mcp` is an experimental local stdio consumer over published snapshots
 ([reference](docs/mcp/local_preview.md)). Its tool schemas are not a public
 contract, its results report `semantic_contract_version: null`, and source text
 is excluded unless the server is started with an explicit evidence-text opt-in.
@@ -187,9 +158,10 @@ is excluded unless the server is started with an explicit evidence-text opt-in.
 | Source identity | Discovered roots, source-unit identity, path-as-property, tombstones, and exact move correspondence are implemented for the in-memory slice. Still to specify: generated or virtual source origins, multi-root identity, and stronger evidence for move-plus-edit refactors |
 | Storage and snapshots | Representation, atomic publication, persistence, and contract-version encoding |
 | Public contracts | Schemas, resolution encoding, errors, ordering, pagination, and transport parity. The MCP preview's tool shapes are experimental consumer choices, not answers to these |
-| Invalidation | Unit-to-unit dependency propagation and Java package-export invalidation exist, with Java same-package type resolution as the first producer. Java class shape is the second, and the first aspect-grained one: a change to a class's method set, a method's access or `static` modifier, or its declared supertypes reaches the units hinted as readers of that `Class.method` pair, and nothing else in the package ([ADR 009](docs/adr/009_java_static_calls.md), [Plan 012](docs/plans/012_java_semantic_quality_without_query_regression.md)). A unit that moves to another directory is reanalyzed with the batch and marks everything it exposes as changed, because since [ADR 008](docs/adr/008_java_visibility_boundaries.md) its place decides which units may resolve names to it and no before/after comparison of its contents can see that ([Follow-up 015](docs/followups/015_unit_path_change_does_not_reanalyze.md)). Still to specify: further language-correct producers, whether a hint should narrow to a resolved provider rather than a simple name, and build-module or classpath boundaries for package scope |
+| Invalidation | A source change reanalyzes the units it may affect: units that declared a dependency on it, and, through producer-specific channels, units whose earlier answer was unresolved and so declared none. A unit that moves to another directory or changes extension is reanalyzed with everything it exposes marked changed, because where a unit lives can decide what may resolve to it. Implemented for the Java frontend — package exports ([ADR 004](docs/adr/004_allow_java_same_package_type_resolution.md)), aspect-grained class shape ([ADR 009](docs/adr/009_java_static_calls.md), [Plan 012](docs/plans/012_java_semantic_quality_without_query_regression.md)), and moved units ([ADR 008](docs/adr/008_java_visibility_boundaries.md), [Follow-up 015](docs/followups/015_unit_path_change_does_not_reanalyze.md)) — and for the Elixir frontend via `(module, callable)` and module-level `(module, "")` reader hints, module/protocol/struct/callable aspects, and Mix visibility moves ([ADR 019](docs/adr/019_elixir_cross_unit_calls_and_module_narrowings.md), [Plan 022](docs/plans/022_elixir_cross_unit_calls_and_module_narrowings.md), [ADR 020](docs/adr/020_elixir_exunit_open_imports_captures_and_protocols.md), [Plan 023](docs/plans/023_elixir_exunit_open_imports_captures_and_protocols.md), [ADR 021](docs/adr/021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md), [Plan 024](docs/plans/024_elixir_behaviours_kernel_except_and_multi_target_defimpl.md)). Still to specify: further language-correct producers, whether a hint should narrow to a resolved provider rather than a simple name, and build-module or classpath boundaries for package/umbrella scope |
 | Local budgets | Discovery has initial file-size, unit-count, and depth budgets with diagnostics; repository-scale tests guard affected-region work. Still to specify: benchmark repositories, memory/startup budgets, and publish/query cost budgets |
-| Optional outbound data | Destination/data consent settings and verification for projections and diagnostics |
+| Optional outbound data | An optional consumer projection may transmit source-derived data only when the operator supplies complete startup consent naming an explicit HTTPS destination (or an IP-literal loopback destination, which transmits nothing off the machine and additionally requires an operator-attested weight digest), a versioned (non-aliased) model or service identifier, and an exact, closed set of data categories; any missing, partial, or invalid element fails startup before indexing or serving, and no such transmission is on by default. The projection remains consumer-only: it cannot create, resolve, promote, or invalidate a graph entity, relationship, or assertion, and its output is recorded under separate projection provenance, never as graph `resolution` or `producer` fields. Provider failure falls back visibly to the graph's own order or answer with no silent substitution. [ADR 013](docs/adr/013_optional_jev_ranking_projection.md) and [Plan 015](docs/plans/015_optional_jev_ranking_projection.md) apply this rule to one ranking projection over the MCP preview; still to specify: any outbound data category or destination beyond that one integration |
+| Working-copy synchronization | Snapshot-relative analysis state and working-copy synchronization state are separate axes: a unit analyzed against a snapshot does not imply the working copy still has those bytes. A consumer reading the graph for the working copy must be able to tell which source state an answer describes, through a deterministic identity of what source discovery observed, kept beside the process-local snapshot revision and never replacing it. A read that cannot confirm the working copy matches the snapshot fails closed instead of answering, and synchronizing an unchanged working copy publishes nothing. [ADR 014](docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md) and [Plan 016](docs/plans/016_trustworthy_working_copy_sync.md) apply this to the local MCP preview and own its mechanism. Still to specify: any comparable identity for a future persistence or multi-process design, and any optimization of the exact preflight scan that keeps the same content-identity authority |
 
 ## Proposed Delivery Direction
 

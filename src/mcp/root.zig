@@ -21,6 +21,9 @@ const semidx = @import("semidx");
 pub const protocol = @import("protocol.zig");
 pub const stdio = @import("stdio.zig");
 pub const tools = @import("tools.zig");
+pub const jev_consent = @import("jev_consent.zig");
+pub const jev = @import("jev.zig");
+pub const sync = @import("sync.zig");
 
 const model = semidx.model;
 
@@ -30,13 +33,23 @@ pub const Options = struct {
     /// Opt-in: tool results may carry the source text producers recorded as
     /// evidence for each claim, bounded per claim.
     evidence_text: bool = false,
+    /// Opt-in: explicit root-relative directories that each declare an
+    /// independent Kotlin/JVM compilation (ADR 023).
+    kotlin_closed_roots: []const []const u8 = &.{},
+    /// Validated Jev ranking outbound consent (ADR 013 D2), or null when
+    /// `--enable-jev-ranking` was absent or consent was incomplete. Never
+    /// carries the API key: its value is read and checked for presence in
+    /// `main.zig` and then discarded, never stored here or anywhere else.
+    jev: ?jev_consent.Consent = null,
 };
 
 const instructions = "semidx answers from an in-memory semantic graph of the configured root. " ++
     "Every relationship carries its resolution (fact, unresolved, approximate), freshness, and producer; " ++
     "an unresolved designator is a name the graph could not resolve, not a relationship to a definition of that name. " ++
-    "Results carry paths and ranges, not source text. Start orientation with semidx_outline, then semidx_repo_map for one path_prefix; " ++
-    "when a result is cut, follow its narrowing_hints. Call semidx_refresh after editing files.";
+    "Results carry paths and ranges, not source text. Call semidx_sync first, every session and after every edit: every " ++
+    "other graph-reading tool fails closed instead of answering when the working copy does not match the published " ++
+    "snapshot. Then start orientation with semidx_outline, then semidx_repo_map for one path_prefix; " ++
+    "when a result is cut, follow its narrowing_hints. semidx_refresh remains a compatible alias for semidx_sync.";
 
 /// How long a client may cache the tool list and discovery result. The tool
 /// set is fixed for the lifetime of the binary.
@@ -46,6 +59,9 @@ pub const Server = struct {
     gpa: Allocator,
     io: Io,
     options: Options,
+    /// Normalized Kotlin closed-root paths owned by the server across sync
+    /// rebuilds (ADR 023).
+    owned_kotlin_closed_roots: [][]const u8,
     /// Diagnostics for the operator. Never stdout.
     log: *Writer,
     index: semidx.Index,
@@ -59,6 +75,11 @@ pub const Server = struct {
     /// How many times the index was rebuilt after a failed refresh.
     rebuilds: u32,
     last_scan: semidx.Index.ScanOutcome,
+    /// The source-state identity paired with `snapshot`
+    /// ([ADR 014](../../docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
+    /// D2-D3): the identity of the scan that last actually reconciled into the
+    /// index, kept unchanged by an idempotent sync.
+    source_state_id: sync.SourceStateId,
     /// Set by a legacy `initialize`. Modern requests never read it.
     legacy_initialized: bool,
     /// Secret per process, authenticating the cursors it issues: a cursor
@@ -66,17 +87,60 @@ pub const Server = struct {
     /// client changed, does not verify under it.
     cursor_key: tools.CursorKey,
     message_arena: std.heap.ArenaAllocator,
+    /// The Jev ranking provider, or null when no adapter is wired in (ranking
+    /// disabled, or the operator's own tests inject a provider directly).
+    /// `semidx_rank_context` treats a null provider exactly like a provider
+    /// that reported itself unavailable: a visible fallback, never a crash or
+    /// a silent success.
+    rank_provider: ?tools.ranking.Provider = null,
+    /// Owns the real HTTP client when Jev ranking is enabled; null otherwise.
+    /// `init` constructs it but does not point `rank_provider` at it yet,
+    /// because `self` is not at its final address until the caller's `var
+    /// server = try Server.init(...)` returns it there; the caller finishes
+    /// wiring with `wireJevProvider`.
+    jev_adapter: ?jev.JevProvider = null,
 
-    /// Scans `options.root` and publishes the first snapshot.
-    pub fn init(gpa: Allocator, io: Io, options: Options, log: *Writer) !Server {
-        var index = try semidx.Index.init(gpa, options.root);
+    /// Scans `options.root` and publishes the first snapshot. `jev_api_key`
+    /// is the already-validated secret read from the environment, or null;
+    /// it is never stored anywhere but the adapter this constructs, and never
+    /// appears in `options`, logs, or any result.
+    pub fn init(gpa: Allocator, io: Io, options: Options, log: *Writer, jev_api_key: ?[]const u8) !Server {
+        var index = semidx.Index.initWithOptions(gpa, options.root, .{
+            .kotlin_closed_roots = options.kotlin_closed_roots,
+        }) catch |err| {
+            try log.print("semidx-mcp: invalid --kotlin-closed-root configuration: {t}\n", .{err});
+            try log.flush();
+            return err;
+        };
         errdefer index.deinit();
+
+        const normalized_roots = index.kotlinClosedRoots();
+        for (normalized_roots) |rel| {
+            const dir_status = semidx.source.discovery.checkRelativeDirectory(io, options.root, rel);
+            if (dir_status != .ok) {
+                try log.print("semidx-mcp: invalid --kotlin-closed-root {s}: {t}\n", .{ rel, dir_status });
+                try log.flush();
+                return error.InvalidKotlinClosedRoot;
+            }
+        }
+
+        const owned_kotlin_closed_roots = try gpa.alloc([]const u8, normalized_roots.len);
+        var owned_count: usize = 0;
+        errdefer {
+            for (owned_kotlin_closed_roots[0..owned_count]) |item| gpa.free(item);
+            gpa.free(owned_kotlin_closed_roots);
+        }
+        for (normalized_roots) |rel| {
+            owned_kotlin_closed_roots[owned_count] = try gpa.dupe(u8, rel);
+            owned_count += 1;
+        }
 
         var found = try semidx.source.discovery.scan(gpa, io, options.root, .{});
         defer found.deinit();
         const outcome = try index.applyScan(found);
         var snapshot = try index.publish();
         errdefer snapshot.deinit();
+        const source_state_id = try semidx.source.identity.calculate(gpa, found);
 
         try log.print("semidx-mcp: indexed {d} source units under {s}; snapshot revision {d}; {d} scan diagnostics\n", .{
             snapshot.units.len,
@@ -89,10 +153,16 @@ pub const Server = struct {
         var cursor_key: tools.CursorKey = undefined;
         try io.randomSecure(&cursor_key);
 
+        const jev_adapter: ?jev.JevProvider = if (options.jev) |consent|
+            (if (jev_api_key) |key| jev.JevProvider.init(gpa, io, consent.endpoint, consent.model, key) else null)
+        else
+            null;
+
         return .{
             .gpa = gpa,
             .io = io,
             .options = options,
+            .owned_kotlin_closed_roots = owned_kotlin_closed_roots,
             .log = log,
             .index = index,
             .snapshot = snapshot,
@@ -100,17 +170,30 @@ pub const Server = struct {
             .poisoned = false,
             .rebuilds = 0,
             .last_scan = outcome,
+            .source_state_id = source_state_id,
             .legacy_initialized = false,
             .cursor_key = cursor_key,
             .message_arena = std.heap.ArenaAllocator.init(gpa),
+            .jev_adapter = jev_adapter,
         };
     }
 
+    /// Points `rank_provider` at `jev_adapter`, when present. Must be called
+    /// once, after `Server.init` returns and `self` is at its final address:
+    /// the provider's `ptr` captures `&self.jev_adapter.?`, which would dangle
+    /// if taken before this value stops moving.
+    pub fn wireJevProvider(self: *Server) void {
+        if (self.jev_adapter) |*adapter| self.rank_provider = adapter.provider();
+    }
+
     pub fn deinit(self: *Server) void {
+        if (self.jev_adapter) |*adapter| adapter.deinit();
         self.message_arena.deinit();
         self.snapshot.deinit();
         if (self.retired) |*retired| retired.deinit();
         self.index.deinit();
+        for (self.owned_kotlin_closed_roots) |rel| self.gpa.free(rel);
+        if (self.owned_kotlin_closed_roots.len > 0) self.gpa.free(self.owned_kotlin_closed_roots);
         self.* = undefined;
     }
 
@@ -247,7 +330,6 @@ pub const Server = struct {
     }
 
     fn listTools(self: *Server, s: *Stringify, request: protocol.Request, era: protocol.Era) !void {
-        _ = self;
         if (request.params) |params| {
             // No list here is paginated, so no cursor was ever issued.
             if (params.get("cursor") != null) {
@@ -256,7 +338,7 @@ pub const Server = struct {
         }
         try protocol.beginResult(s, request.id, era);
         try s.objectField("tools");
-        try tools.writeToolList(s);
+        try tools.writeToolList(s, self.options.jev != null);
         if (era == .modern) try writeCacheFields(s);
         try protocol.endResult(s);
     }
@@ -272,7 +354,7 @@ pub const Server = struct {
             .object => |object| object,
             else => return protocol.writeError(s, request.id, .invalid_params, "tools/call arguments must be an object", null),
         } else null;
-        const tool = tools.byName(name) orelse {
+        const tool = tools.byName(name, self.options.jev != null) orelse {
             const message = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name});
             return protocol.writeError(s, request.id, .invalid_params, message, null);
         };
@@ -285,14 +367,57 @@ pub const Server = struct {
             .evidence_text = self.options.evidence_text,
             .cursor_key = self.cursor_key,
         };
-        const outcome = switch (tool) {
+
+        // ADR 014 D4-D5: every graph-reading tool and semidx_health run a
+        // read-only source-state comparison immediately before answering.
+        // D4's tools fail closed on a mismatch or scan failure; health always
+        // reports what the comparison found instead.
+        var rendered_retained: [semidx.source.identity.hex_len]u8 = undefined;
+        var rendered_observed: [semidx.source.identity.hex_len]u8 = undefined;
+        const fails_closed = switch (tool) {
+            .semidx_outline, .semidx_repo_map, .semidx_find_definitions, .semidx_references, .semidx_context, .semidx_rank_context => true,
+            else => false,
+        };
+        var preflight_failure: ?tools.Error = null;
+        if (fails_closed or tool == .semidx_health) {
+            const observed_state = try self.preflight();
+            rendered_retained = semidx.source.identity.toHex(self.source_state_id);
+            ctx.source_state_id = &rendered_retained;
+            ctx.working_copy_status = switch (observed_state.status) {
+                .in_sync => .in_sync,
+                .out_of_date => .out_of_date,
+                .scan_failed => .scan_failed,
+            };
+            if (observed_state.observed) |observed| {
+                rendered_observed = semidx.source.identity.toHex(observed);
+                ctx.observed_source_state_id = &rendered_observed;
+            } else {
+                ctx.observed_source_state_id = null;
+            }
+            if (fails_closed and observed_state.status != .in_sync) {
+                const previous = self.snapshot.revision;
+                preflight_failure = switch (observed_state.status) {
+                    .out_of_date => ctx.fail("semidx_preflight_out_of_date: working copy differs from the published snapshot; call semidx_sync and retry (retained snapshot revision {d}, source_state_id {s})", .{ previous, rendered_retained }),
+                    .scan_failed => ctx.fail("semidx_preflight_scan_failed: working-copy scan failed; fix root access, then call semidx_sync and retry (retained snapshot revision {d}, source_state_id {s})", .{ previous, rendered_retained }),
+                    .in_sync => unreachable,
+                };
+            }
+        }
+
+        const outcome: tools.Error!void = if (preflight_failure) |failure| failure else switch (tool) {
             .semidx_health => tools.health(&ctx, &body_stringify, arguments, try self.status(arena)),
             .semidx_outline => tools.outline(&ctx, &body_stringify, arguments),
             .semidx_repo_map => tools.repoMap(&ctx, &body_stringify, arguments),
             .semidx_find_definitions => tools.findDefinitions(&ctx, &body_stringify, arguments),
             .semidx_references => tools.references(&ctx, &body_stringify, arguments),
             .semidx_context => tools.context(&ctx, &body_stringify, arguments),
-            .semidx_refresh => self.refresh(&ctx, &body_stringify, arguments),
+            .semidx_refresh => self.performSync(&ctx, &body_stringify, arguments),
+            .semidx_sync => self.performSync(&ctx, &body_stringify, arguments),
+            .semidx_rank_context => tools.rankContext(&ctx, &body_stringify, arguments, .{
+                .provider = self.rank_provider,
+                .destination_origin = if (self.options.jev) |consent| consent.origin else "",
+                .categories = .{ "query-text", "graph-metadata" },
+            }),
         };
 
         try protocol.beginResult(s, request.id, era);
@@ -351,10 +476,16 @@ pub const Server = struct {
                 .rebuilt_index_unpublished = self.retired != null,
                 .needs_rebuild = self.poisoned,
             },
+            .outbound_projection = if (self.options.jev) |consent| .{
+                .destination_origin = consent.origin,
+                .model = consent.model,
+            } else null,
         };
     }
 
-    /// Rescans the root and publishes the next snapshot.
+    /// Answers `semidx_sync` and its `semidx_refresh` compatibility alias:
+    /// runs one scan/compare/apply/publish cycle through `sync.run` and
+    /// renders its outcome.
     ///
     /// On any failure the published snapshot stays the one every earlier call
     /// observed. A failure after reconciliation started can leave the index
@@ -362,40 +493,64 @@ pub const Server = struct {
     /// replaced by an index rebuilt from the same scan. The rebuilt index
     /// issues none of the old index's ids, so an id from an earlier snapshot
     /// names nothing in it rather than a different entity.
-    fn refresh(self: *Server, ctx: *tools.Context, s: *Stringify, arguments: ?std.json.ObjectMap) tools.Error!void {
+    fn performSync(self: *Server, ctx: *tools.Context, s: *Stringify, arguments: ?std.json.ObjectMap) tools.Error!void {
         try tools.expectNoArguments(ctx, arguments);
         const previous = self.snapshot.revision;
 
-        var found = semidx.source.discovery.scan(self.gpa, self.io, self.options.root, .{}) catch |err| {
-            try self.logf("refresh: scanning {s} failed: {t}", .{ self.options.root, err });
-            return ctx.fail("refresh could not scan the root: {t}; the index was not changed and snapshot revision {d} is still published", .{ err, previous });
-        };
-        defer found.deinit();
-
-        if (self.poisoned and !try self.rebuild(found)) {
-            return ctx.fail("an earlier refresh failed and rebuilding the index failed again; snapshot revision {d} is still published, and the next refresh retries the rebuild", .{previous});
+        const outcome = try sync.run(.{
+            .gpa = self.gpa,
+            .io = self.io,
+            .root = self.options.root,
+            .log = self.log,
+            .index = &self.index,
+            .snapshot = &self.snapshot,
+            .retired = &self.retired,
+            .poisoned = &self.poisoned,
+            .rebuilds = &self.rebuilds,
+            .last_scan = &self.last_scan,
+            .source_state_id = &self.source_state_id,
+            .kotlin_closed_roots = self.owned_kotlin_closed_roots,
+        });
+        switch (outcome) {
+            .scan_failed => |err| return ctx.fail("refresh could not scan the root: {t}; the index was not changed and snapshot revision {d} is still published", .{ err, previous }),
+            .rebuild_retry_failed => return ctx.fail("an earlier refresh failed and rebuilding the index failed again; snapshot revision {d} is still published, and the next refresh retries the rebuild", .{previous}),
+            .reconcile_failed => |failure| {
+                if (failure.rebuilt) {
+                    return ctx.fail("refresh failed while {s}: {t}. The index was rebuilt from a fresh scan; snapshot revision {d} " ++
+                        "is still published, and the next refresh publishes the rebuilt index, in which entity ids from " ++
+                        "earlier snapshots name nothing", .{ failure.stage, failure.err, previous });
+                }
+                return ctx.fail("refresh failed while {s}: {t}, and rebuilding the index failed too; snapshot revision {d} " ++
+                    "is still published, and the next refresh retries the rebuild", .{ failure.stage, failure.err, previous });
+            },
+            .unchanged, .changed => {},
         }
-        const outcome = self.index.applyScan(found) catch |err| return self.recoverFrom(ctx, found, "applying the scan", err, previous);
-        const next = self.index.publish() catch |err| return self.recoverFrom(ctx, found, "publishing", err, previous);
 
-        const rebuilt = self.retired != null;
-        self.snapshot.deinit();
-        self.snapshot = next;
-        if (self.retired) |*retired| {
-            retired.deinit();
-            self.retired = null;
-        }
-        self.last_scan = outcome;
         ctx.snapshot = &self.snapshot;
         ctx.existence = null;
+        try self.writeSyncResult(ctx, s, previous, outcome);
+    }
+
+    /// Renders a sync/refresh outcome: the shared envelope
+    /// (`snapshot.source_state_id`, `working_copy`, always `in_sync` here
+    /// since this is the post-operation state a completed sync itself just
+    /// established) plus `semidx_refresh`'s original fields, which
+    /// `semidx_sync` shares rather than duplicating under another shape.
+    fn writeSyncResult(self: *Server, ctx: *tools.Context, s: *Stringify, previous: u64, outcome: sync.Outcome) tools.Error!void {
+        const rendered = semidx.source.identity.toHex(self.source_state_id);
+        ctx.source_state_id = &rendered;
+        ctx.working_copy_status = .in_sync;
+        ctx.observed_source_state_id = &rendered;
 
         try tools.beginStructured(ctx, s);
         try s.objectField("previous_revision");
         try s.write(previous);
+        try s.objectField("changed");
+        try s.write(outcome == .changed);
         try s.objectField("entity_ids_preserved");
-        try s.write(!rebuilt);
+        try s.write(if (outcome == .changed) outcome.changed.entity_ids_preserved else true);
         try s.objectField("scan");
-        try s.write(outcome);
+        try s.write(if (outcome == .changed) outcome.changed.outcome else self.last_scan);
         try s.objectField("units");
         try tools.writeUnitCounts(ctx, s);
         try s.objectField("diagnostics");
@@ -403,53 +558,12 @@ pub const Server = struct {
         try s.endObject();
     }
 
-    /// Replaces a failed refresh's index with one rebuilt from the same scan,
-    /// and reports the failure with whether that recovery completed.
-    fn recoverFrom(
-        self: *Server,
-        ctx: *tools.Context,
-        found: semidx.source.SourceScan,
-        stage: []const u8,
-        err: anyerror,
-        previous: u64,
-    ) tools.Error {
-        try self.logf("refresh: {s} failed: {t}; rebuilding the index", .{ stage, err });
-        self.poisoned = true;
-        if (try self.rebuild(found)) {
-            return ctx.fail("refresh failed while {s}: {t}. The index was rebuilt from a fresh scan; snapshot revision {d} " ++
-                "is still published, and the next refresh publishes the rebuilt index, in which entity ids from " ++
-                "earlier snapshots name nothing", .{ stage, err, previous });
-        }
-        return ctx.fail("refresh failed while {s}: {t}, and rebuilding the index failed too; snapshot revision {d} " ++
-            "is still published, and the next refresh retries the rebuild", .{ stage, err, previous });
-    }
-
-    /// Builds a fresh index from `found` above the current index's ids. On
-    /// success it becomes the index; the index the published snapshot borrows
-    /// from stays alive until a snapshot of the new one replaces it.
-    fn rebuild(self: *Server, found: semidx.source.SourceScan) Writer.Error!bool {
-        const floor = self.index.graph.idFloor();
-        var fresh = semidx.Index.initAfter(self.gpa, self.options.root, floor) catch |err| {
-            try self.logf("recovery: creating a fresh index failed: {t}", .{err});
-            self.poisoned = true;
-            return false;
-        };
-        _ = fresh.applyScan(found) catch |err| {
-            try self.logf("recovery: indexing the scan into a fresh index failed: {t}", .{err});
-            fresh.deinit();
-            self.poisoned = true;
-            return false;
-        };
-        if (self.retired == null) {
-            self.retired = self.index;
-        } else {
-            self.index.deinit();
-        }
-        self.index = fresh;
-        self.poisoned = false;
-        self.rebuilds += 1;
-        try self.logf("recovery: rebuilt the index ({d} rebuilds so far)", .{self.rebuilds});
-        return true;
+    /// Runs the read-only source-state comparison every graph-reading tool and
+    /// `semidx_health` perform immediately before answering
+    /// ([ADR 014](../../docs/adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
+    /// D4-D5). Never mutates the index, snapshot, or `source_state_id`.
+    fn preflight(self: *Server) Allocator.Error!sync.Preflight {
+        return sync.preflight(self.gpa, self.io, self.options.root, self.source_state_id);
     }
 };
 
@@ -521,7 +635,7 @@ const Harness = struct {
         errdefer testing.allocator.free(self.root);
         self.log = .init(testing.allocator);
         errdefer self.log.deinit();
-        self.server = try Server.init(testing.allocator, test_io, .{ .root = self.root, .evidence_text = evidence_text }, &self.log.writer);
+        self.server = try Server.init(testing.allocator, test_io, .{ .root = self.root, .evidence_text = evidence_text }, &self.log.writer, null);
         self.out = .init(testing.allocator);
     }
 
@@ -572,9 +686,13 @@ test "one dispatcher serves modern requests statelessly and legacy requests afte
     try testing.expect(discovered.get("ttlMs") != null and discovered.get("cacheScope") != null);
     try testing.expectEqualStrings("semidx", discovered.get("_meta").?.object.get("io.modelcontextprotocol/serverInfo").?.object.get("name").?.string);
 
+    // This harness never enables Jev ranking, so its one gated tool is never
+    // advertised; every other declared tool always is.
+    const advertised_tools = tools.definitions.len - 1;
+
     // A modern tools/list needs no handshake, and says nothing legacy-shaped.
     const modern_list = (try h.send(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{" ++ modern_meta ++ "}}")).?;
-    try testing.expectEqual(tools.definitions.len, modern_list.object.get("result").?.object.get("tools").?.array.items.len);
+    try testing.expectEqual(advertised_tools, modern_list.object.get("result").?.object.get("tools").?.array.items.len);
     try testing.expect(!h.server.legacy_initialized);
 
     // Without _meta and before initialize, a legacy request is refused.
@@ -590,7 +708,7 @@ test "one dispatcher serves modern requests statelessly and legacy requests afte
     const legacy_list = (try h.send(arena, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}")).?;
     const legacy_result = legacy_list.object.get("result").?.object;
     try testing.expect(legacy_result.get("resultType") == null and legacy_result.get("ttlMs") == null);
-    try testing.expectEqual(tools.definitions.len, legacy_result.get("tools").?.array.items.len);
+    try testing.expectEqual(advertised_tools, legacy_result.get("tools").?.array.items.len);
 
     const ping = (try h.send(arena, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}")).?;
     try testing.expectEqual(@as(usize, 0), ping.object.get("result").?.object.count());
@@ -624,6 +742,14 @@ test "every declared argument is validated as its advertised schema says, and an
     var h: Harness = undefined;
     try h.init(false, "");
     defer h.deinit();
+    // Enabled so this generic sweep also covers semidx_rank_context's schema;
+    // no provider is set, so every accepted call still just falls back.
+    h.server.options.jev = .{
+        .endpoint = "https://api.typesafe.ai/v1/systemone",
+        .origin = "https://api.typesafe.ai",
+        .model = "jev-1.13.0",
+        .categories = .{ .query_text = true, .graph_metadata = true },
+    };
 
     const Check = struct {
         fn call(harness: *Harness, a: Allocator, tool: tools.Tool, base: []const u8, argument: []const u8, value: []const u8) !std.json.Value {
@@ -641,14 +767,22 @@ test "every declared argument is validated as its advertised schema says, and an
     };
 
     for (tools.definitions) |definition| {
-        // References and context need a target; the others need nothing.
+        // References and context need a target; rank_context needs a target
+        // and a query; the others need nothing.
         const base: []const u8 = switch (definition.tool) {
             .semidx_references, .semidx_context => "\"name\":\"greet\",",
+            .semidx_rank_context => "\"query\":\"q\",\"name\":\"greet\",",
             else => "",
         };
         try Check.refused(try Check.call(&h, arena, definition.tool, base, "bogus_argument", "1"), "unknown argument \"bogus_argument\"");
         for (definition.params) |param| {
-            const own_base = if (std.mem.eql(u8, param.name, "name") or std.mem.eql(u8, param.name, "entity_id")) "" else base;
+            const is_rank = definition.tool == .semidx_rank_context;
+            const own_base = if (is_rank and std.mem.eql(u8, param.name, "query"))
+                "\"name\":\"greet\","
+            else if (std.mem.eql(u8, param.name, "name") or std.mem.eql(u8, param.name, "entity_id"))
+                (if (is_rank) "\"query\":\"q\"," else "")
+            else
+                base;
             switch (param.type) {
                 .string => try Check.refused(try Check.call(&h, arena, definition.tool, own_base, param.name, "1"), "must be a string"),
                 .entity_id => {
@@ -678,11 +812,12 @@ test "every declared argument is validated as its advertised schema says, and an
     const list = (try h.send(arena, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{" ++ modern_meta ++ "}}")).?;
     for (list.object.get("result").?.object.get("tools").?.array.items) |tool| {
         const annotations = tool.object.get("annotations").?.object;
-        const is_refresh = std.mem.eql(u8, "semidx_refresh", tool.object.get("name").?.string);
-        try testing.expectEqual(!is_refresh, annotations.get("readOnlyHint").?.bool);
+        const name = tool.object.get("name").?.string;
+        const publishes = std.mem.eql(u8, "semidx_refresh", name) or std.mem.eql(u8, "semidx_sync", name);
+        try testing.expectEqual(!publishes, annotations.get("readOnlyHint").?.bool);
         try testing.expect(!annotations.get("openWorldHint").?.bool);
-        // Refresh rebuilds the server's own index and touches no file.
-        if (is_refresh) try testing.expect(!annotations.get("destructiveHint").?.bool);
+        // Sync and refresh rebuild the server's own index and touch no file.
+        if (publishes) try testing.expect(!annotations.get("destructiveHint").?.bool);
     }
 }
 
@@ -1633,7 +1768,7 @@ test "narrowing hints name declared arguments of a cut list and are absent from 
             try testing.expect(!result.object.get("isError").?.bool);
             const object = result.object.get("structuredContent").?.object;
             // Every argument a hint names is one the tool declares.
-            const definition = tools.definitions[@intFromEnum(tools.byName(tool).?)];
+            const definition = tools.definitions[@backingInt(tools.byName(tool, true).?)];
             if (object.get("narrowing_hints")) |hints| {
                 try testing.expect(hints.array.items.len > 0);
                 for (hints.array.items) |hint| {
@@ -1696,7 +1831,7 @@ test "no tool result carries source text unless evidence text was opted into, an
     const body = "a greeting body that must not leak";
     // Evidence text longer than the bound: the frontend records a
     // definition's name as its evidence.
-    const long_name = "n" ** 600;
+    const long_name: [600]u8 = @splat('n');
     const extra = "pub fn " ++ long_name ++ "() void {}\n";
     const calls = [_][2][]const u8{
         .{ "semidx_health", "{}" },
@@ -2006,9 +2141,14 @@ test "refresh publishes a new snapshot that observes edited and added units" {
     try h.tmp.dir.writeFile(test_io, .{ .sub_path = "greeter.zig", .data = greeter_source ++ "pub fn farewell() void {}\n" });
     try h.tmp.dir.writeFile(test_io, .{ .sub_path = "added.zig", .data = "pub fn added() void {}\n" });
 
-    // Until the refresh, calls still observe the published snapshot.
-    const stale_view = try h.callTool(arena, "semidx_find_definitions", "{\"name\":\"added\"}");
-    try testing.expectEqual(@as(i64, 0), stale_view.object.get("structuredContent").?.object.get("total").?.integer);
+    // Before the sync, the working copy differs from the published snapshot:
+    // the read fails closed (ADR 014 D4) instead of answering from the old
+    // snapshot's now-stale idea of what added.zig holds.
+    const out_of_date = try h.callTool(arena, "semidx_find_definitions", "{\"name\":\"added\"}");
+    try testing.expect(out_of_date.object.get("isError").?.bool);
+    try testing.expect(std.mem.startsWith(u8, out_of_date.object.get("content").?.array.items[0].object.get("text").?.string, "semidx_preflight_out_of_date:"));
+    try testing.expect(out_of_date.object.get("structuredContent") == null);
+    try testing.expectEqual(before, h.server.snapshot.revision);
 
     const refreshed = try h.callTool(arena, "semidx_refresh", "{}");
     const result = refreshed.object.get("structuredContent").?.object;
@@ -2026,13 +2166,156 @@ test "refresh publishes a new snapshot that observes edited and added units" {
         try testing.expectEqual(@as(i64, 1), structured.get("total").?.integer);
     }
 
-    // A refresh that cannot scan the root keeps the published snapshot.
+    // A refresh that cannot scan the root keeps the published snapshot, and a
+    // later read fails closed on the scan failure rather than answering from
+    // that retained snapshot (ADR 014 D4).
     try h.tmp.parent_dir.deleteTree(test_io, &h.tmp.sub_path);
     const failed = try h.callTool(arena, "semidx_refresh", "{}");
     try testing.expect(failed.object.get("isError").?.bool);
     try testing.expectEqual(@as(u64, @intCast(after)), h.server.snapshot.revision);
     const still = try h.callTool(arena, "semidx_find_definitions", "{\"name\":\"added\"}");
-    try testing.expectEqual(@as(i64, 1), still.object.get("structuredContent").?.object.get("total").?.integer);
+    try testing.expect(still.object.get("isError").?.bool);
+    try testing.expect(std.mem.startsWith(u8, still.object.get("content").?.array.items[0].object.get("text").?.string, "semidx_preflight_scan_failed:"));
+    try testing.expectEqual(@as(u64, @intCast(after)), h.server.snapshot.revision);
+}
+
+test "semidx_sync is idempotent on an unchanged working copy and semidx_refresh shares its result shape" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    try h.init(false, "");
+    defer h.deinit();
+
+    const before_revision = h.server.snapshot.revision;
+    const before_id = h.server.source_state_id;
+    const before_entity = h.server.snapshot.entities[0].id;
+
+    // Nothing on disk changed: sync must not touch the published snapshot,
+    // its revision, or entity ids (ADR 014 D3).
+    const unchanged = (try h.callTool(arena, "semidx_sync", "{}")).object.get("structuredContent").?.object;
+    try testing.expectEqual(false, unchanged.get("changed").?.bool);
+    try testing.expectEqual(true, unchanged.get("entity_ids_preserved").?.bool);
+    try testing.expectEqual(@as(i64, @intCast(before_revision)), unchanged.get("snapshot").?.object.get("revision").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(before_revision)), unchanged.get("previous_revision").?.integer);
+    try testing.expectEqualStrings("in_sync", unchanged.get("working_copy").?.object.get("status").?.string);
+    const rendered_before = semidx.source.identity.toHex(before_id);
+    try testing.expectEqualStrings(&rendered_before, unchanged.get("snapshot").?.object.get("source_state_id").?.string);
+    try testing.expectEqualStrings(&rendered_before, unchanged.get("working_copy").?.object.get("observed_source_state_id").?.string);
+    try testing.expectEqual(before_revision, h.server.snapshot.revision);
+    try testing.expectEqual(before_entity, h.server.snapshot.entities[0].id);
+
+    // A real change: both sync and the identity must reflect it.
+    try h.tmp.dir.writeFile(test_io, .{ .sub_path = "added.zig", .data = "pub fn added() void {}\n" });
+    const changed = (try h.callTool(arena, "semidx_sync", "{}")).object.get("structuredContent").?.object;
+    try testing.expectEqual(true, changed.get("changed").?.bool);
+    try testing.expect(changed.get("snapshot").?.object.get("revision").?.integer > @as(i64, @intCast(before_revision)));
+    try testing.expectEqualStrings("in_sync", changed.get("working_copy").?.object.get("status").?.string);
+    try testing.expect(!std.mem.eql(u8, &rendered_before, changed.get("snapshot").?.object.get("source_state_id").?.string));
+    const after_revision = h.server.snapshot.revision;
+
+    // Nothing changed again: a second sync stays idempotent at the new state.
+    const still_unchanged = (try h.callTool(arena, "semidx_sync", "{}")).object.get("structuredContent").?.object;
+    try testing.expectEqual(false, still_unchanged.get("changed").?.bool);
+    try testing.expectEqual(after_revision, h.server.snapshot.revision);
+
+    // semidx_refresh shares the same coordinator and result shape.
+    try h.tmp.dir.writeFile(test_io, .{ .sub_path = "added.zig", .data = "pub fn added() void {\n    return;\n}\n" });
+    const via_refresh = (try h.callTool(arena, "semidx_refresh", "{}")).object.get("structuredContent").?.object;
+    try testing.expectEqual(true, via_refresh.get("changed").?.bool);
+    try testing.expect(via_refresh.get("snapshot").?.object.get("source_state_id") != null);
+    try testing.expect(via_refresh.get("working_copy") != null);
+    try testing.expectEqual(@as(i64, @intCast(after_revision)), via_refresh.get("previous_revision").?.integer);
+}
+
+test "a graph read fails closed on an external edit and returns corrected ranges only after sync" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    try h.init(false, "");
+    defer h.deinit();
+
+    const before_revision = h.server.snapshot.revision;
+    const before_graph = h.server.snapshot.entities.len;
+    const original = try h.callTool(arena, "semidx_context", "{\"name\":\"greet\",\"path\":\"greeter.zig\"}");
+    const original_focus = original.object.get("structuredContent").?.object.get("focus").?.array.items[0].object.get("entity").?.object;
+    const original_start_line = original_focus.get("evidence").?.object.get("range").?.object.get("start_line").?.integer;
+
+    // An edit from outside the server moves greet's range three lines down.
+    try h.tmp.dir.writeFile(test_io, .{ .sub_path = "greeter.zig", .data = "\n\n\n" ++ greeter_source });
+
+    const blocked = try h.callTool(arena, "semidx_context", "{\"name\":\"greet\",\"path\":\"greeter.zig\"}");
+    try testing.expect(blocked.object.get("isError").?.bool);
+    try testing.expect(blocked.object.get("structuredContent") == null);
+    const blocked_text = blocked.object.get("content").?.array.items[0].object.get("text").?.string;
+    try testing.expect(std.mem.startsWith(u8, blocked_text, "semidx_preflight_out_of_date:"));
+    try testing.expect(std.mem.indexOf(u8, blocked_text, "call semidx_sync and retry") != null);
+
+    // The failed preflight touched nothing: same revision, same graph size,
+    // and (structurally, since the tool body that would call it never ran)
+    // no ranking provider call would follow either.
+    try testing.expectEqual(before_revision, h.server.snapshot.revision);
+    try testing.expectEqual(before_graph, h.server.snapshot.entities.len);
+
+    _ = try h.callTool(arena, "semidx_sync", "{}");
+    try testing.expect(h.server.snapshot.revision > before_revision);
+
+    const after = try h.callTool(arena, "semidx_context", "{\"name\":\"greet\",\"path\":\"greeter.zig\"}");
+    try testing.expect(!after.object.get("isError").?.bool);
+    const structured = after.object.get("structuredContent").?.object;
+    try testing.expectEqualStrings("in_sync", structured.get("working_copy").?.object.get("status").?.string);
+    const focus = structured.get("focus").?.array.items[0].object.get("entity").?.object;
+    try testing.expectEqual(original_start_line + 3, focus.get("evidence").?.object.get("range").?.object.get("start_line").?.integer);
+}
+
+test "semidx_rank_context calls no provider when the working copy is out of date or unscannable" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    try h.init(false, "");
+    defer h.deinit();
+    h.server.options.jev = .{
+        .endpoint = "https://api.typesafe.ai/v1/systemone",
+        .origin = "https://api.typesafe.ai",
+        .model = "jev-1.13.0",
+        .categories = .{ .query_text = true, .graph_metadata = true },
+    };
+    const CountingProvider = struct {
+        calls: usize = 0,
+
+        fn rankImpl(ptr: *anyopaque, _: Allocator, _: []const u8, _: []const tools.ranking.Card) anyerror!tools.ranking.RankOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return .{ .unavailable = .{ .reason = "test provider should never be reached" } };
+        }
+
+        fn provider(self: *@This()) tools.ranking.Provider {
+            return .{ .name = "counting", .requested_model = "counting-1.0.0", .ptr = self, .rankFn = rankImpl };
+        }
+    };
+    var counting: CountingProvider = .{};
+    h.server.rank_provider = counting.provider();
+
+    try h.tmp.dir.writeFile(test_io, .{ .sub_path = "added.zig", .data = "pub fn added() void {}\n" });
+    const blocked = try h.callTool(arena, "semidx_rank_context", "{\"query\":\"q\",\"name\":\"greet\"}");
+    try testing.expect(blocked.object.get("isError").?.bool);
+    try testing.expectEqual(@as(usize, 0), counting.calls);
+
+    _ = try h.callTool(arena, "semidx_sync", "{}");
+    const ranked = try h.callTool(arena, "semidx_rank_context", "{\"query\":\"q\",\"name\":\"greet\"}");
+    try testing.expect(!ranked.object.get("isError").?.bool);
+    try testing.expectEqual(@as(usize, 1), counting.calls);
+
+    // scan_failed is the other non-in_sync preflight status (ADR 014 D4); it
+    // must block the provider exactly like out_of_date does.
+    try h.tmp.parent_dir.deleteTree(test_io, &h.tmp.sub_path);
+    const scan_failed = try h.callTool(arena, "semidx_rank_context", "{\"query\":\"q\",\"name\":\"greet\"}");
+    try testing.expect(scan_failed.object.get("isError").?.bool);
+    const scan_failed_text = scan_failed.object.get("content").?.array.items[0].object.get("text").?.string;
+    try testing.expect(std.mem.startsWith(u8, scan_failed_text, "semidx_preflight_scan_failed:"));
+    try testing.expectEqual(@as(usize, 1), counting.calls);
 }
 
 /// Fails exactly one allocation, or every allocation from one onwards, so a
@@ -2181,13 +2464,119 @@ const SmallTree = struct {
     }
 };
 
+/// Two disjoint Kotlin closed roots and units outside them, changed by every
+/// kind of mutation a refresh performs inside the roots: a provider edit, a
+/// reader moved to the other root, a removal, a broken addition, and a Java
+/// input. Before the change, `Reader.kt` has a cross-file rule 1 type fact and
+/// `Caller.kt` a cross-file rule 2 call fact on `work`; the change withdraws
+/// both.
+///
+/// The Java package `demo` exists before the change, in `outside/`. A refresh
+/// that introduces a new Java package crashes the rebuild after an allocation
+/// failure with or without closed roots, which is a defect of its own and not
+/// of this tree's subject (see the Plan 026 progress log).
+const KotlinRootsTree = struct {
+    // The generic recovery helpers discover these two declarations with @hasDecl.
+    pub const kotlin_closed_roots: []const []const u8 = &.{ "comp_a/src", "comp_b/src" };
+    /// Units the change moves, as `{ from, to }`: their entities keep their
+    /// ids and change only their path.
+    pub const moved = [_][2][]const u8{.{ "comp_a/src/Reader.kt", "comp_b/src/Reader.kt" }};
+
+    const before = [_][2][]const u8{
+        .{ "comp_a/src/Provider.kt", "package demo\nclass Token {\n    fun value(): String = \"a\"\n}\nfun work() {}\n" },
+        .{ "comp_a/src/Reader.kt", "package demo\nfun read(t: Token): String = t.value()\n" },
+        .{ "comp_a/src/Gone.kt", "package demo\nfun gone() {}\n" },
+        .{ "comp_a/src/Caller.kt", "package demo\nfun call() = work()\n" },
+        .{ "comp_b/src/Other.kt", "package demo\nclass Token\nfun work() {}\n" },
+        .{ "outside/Plain.kt", "fun plain() {}\n" },
+        .{ "outside/Legacy.java", "package demo;\nclass Legacy {}\n" },
+    };
+    const after = [_][2][]const u8{
+        .{ "comp_a/src/Provider.kt", "package demo\nclass Token {\n    fun value(): String = \"a\"\n    fun extra() {}\n}\nfun work(x: Int) {}\n" },
+        .{ "comp_b/src/Reader.kt", before[1][1] },
+        .{ "comp_a/src/Caller.kt", before[3][1] },
+        .{ "comp_b/src/Other.kt", before[4][1] },
+        .{ "comp_b/src/Broken.kt", "package demo\nclass Broken {\n" },
+        .{ "comp_a/src/Interop.java", "package demo;\nclass Interop {}\n" },
+        .{ "outside/Plain.kt", before[5][1] },
+        .{ "outside/Legacy.java", before[6][1] },
+    };
+
+    fn write(_: KotlinRootsTree, dir: std.Io.Dir, version: TreeVersion) !void {
+        for ([_][]const [2][]const u8{ &before, &after }) |files| {
+            for (files) |file| {
+                dir.deleteFile(test_io, file[0]) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
+            }
+        }
+        // Configured roots must exist when a server starts.
+        for (kotlin_closed_roots) |rel| try dir.createDirPath(test_io, rel);
+        try dir.createDirPath(test_io, "outside");
+        const files: []const [2][]const u8 = switch (version) {
+            .before => &before,
+            .after => &after,
+        };
+        for (files) |file| try dir.writeFile(test_io, .{ .sub_path = file[0], .data = file[1] });
+    }
+};
+
+/// Where a unit at `path` before `tree` changes is afterwards.
+fn pathAfter(tree: anytype, path: []const u8) []const u8 {
+    const T = @TypeOf(tree);
+    if (@hasDecl(T, "moved")) {
+        for (T.moved) |move| {
+            if (std.mem.eql(u8, move[0], path)) return move[1];
+        }
+    }
+    return path;
+}
+
+/// The options a server indexes `tree` with: its root, and the Kotlin closed
+/// roots the tree declares, if any.
+fn treeOptions(tree: anytype, root: []const u8) Options {
+    const T = @TypeOf(tree);
+    return .{
+        .root = root,
+        .kotlin_closed_roots = if (@hasDecl(T, "kotlin_closed_roots")) T.kotlin_closed_roots else &.{},
+    };
+}
+
+/// `projectSnapshot`, plus the Kotlin closed-root state of the index the
+/// snapshot was published from: each root's closure verdict and the root each
+/// tracked unit belongs to. Equal to `projectSnapshot` without closed roots.
+fn projectServer(gpa: Allocator, server: *Server) ![]const u8 {
+    const graph_part = try projectSnapshot(gpa, &server.snapshot);
+    const roots = server.index.kotlinClosedRoots();
+    if (roots.len == 0) return graph_part;
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (roots, 0..) |rel, sid| {
+        try lines.append(gpa, try std.fmt.allocPrint(gpa, "kotlin_root {s} {t}", .{
+            rel,
+            server.index.kotlinClosureStatus(@intCast(sid)),
+        }));
+    }
+    for (server.snapshot.units) |view| {
+        const sid = server.index.analyzer.kotlin_scope.scopeOfUnit(view.id) orelse continue;
+        try lines.append(gpa, try std.fmt.allocPrint(gpa, "kotlin_member {s} {s}", .{ view.path, roots[sid] }));
+    }
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    try lines.insert(gpa, 0, graph_part);
+    return std.mem.join(gpa, "\n", lines.items);
+}
+
 /// The projection of a server started fresh on `version` of `tree`.
 fn oracleProjection(arena: Allocator, dir: std.Io.Dir, root: []const u8, tree: anytype, version: TreeVersion) ![]const u8 {
     try tree.write(dir, version);
     var log: Writer.Allocating = .init(arena);
-    var server = try Server.init(std.heap.c_allocator, test_io, .{ .root = root }, &log.writer);
+    var server = try Server.init(std.heap.c_allocator, test_io, treeOptions(tree, root), &log.writer, null);
     defer server.deinit();
-    return projectSnapshot(arena, &server.snapshot);
+    return projectServer(arena, &server);
 }
 
 const refresh_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{" ++ modern_meta ++
@@ -2269,7 +2658,7 @@ fn refreshAllocations(arena: Allocator, dir: std.Io.Dir, root: []const u8, tree:
     var failures: InjectedFailures = .{ .child = std.heap.c_allocator };
     try tree.write(dir, .before);
     var log: Writer.Allocating = .init(arena);
-    var server = try Server.init(failures.allocator(), test_io, .{ .root = root }, &log.writer);
+    var server = try Server.init(failures.allocator(), test_io, treeOptions(tree, root), &log.writer, null);
     defer server.deinit();
     try tree.write(dir, .after);
     const start = failures.count;
@@ -2277,7 +2666,7 @@ fn refreshAllocations(arena: Allocator, dir: std.Io.Dir, root: []const u8, tree:
     const total = failures.count - start;
     try testing.expect(reply.completed);
     try testing.expect(reply.ids_preserved.?);
-    try testing.expectEqualStrings(expected_after, try projectSnapshot(arena, &server.snapshot));
+    try testing.expectEqualStrings(expected_after, try projectServer(arena, &server));
     return total;
 }
 
@@ -2296,7 +2685,7 @@ fn expectRecoveryAt(
     var failures: InjectedFailures = .{ .child = std.heap.c_allocator };
     try tree.write(dir, .before);
     var log: Writer.Allocating = .init(arena);
-    var server = try Server.init(failures.allocator(), test_io, .{ .root = root }, &log.writer);
+    var server = try Server.init(failures.allocator(), test_io, treeOptions(tree, root), &log.writer, null);
     defer server.deinit();
     const before = server.snapshot;
     const before_projection = try projectSnapshot(arena, &before);
@@ -2322,18 +2711,18 @@ fn expectRecoveryAt(
     if (!failures.fired) {
         try testing.expect(first.completed);
         try testing.expect(first.ids_preserved.?);
-        try testing.expectEqualStrings(expected_after, try projectSnapshot(arena, &server.snapshot));
+        try testing.expectEqualStrings(expected_after, try projectServer(arena, &server));
         return false;
     }
     counts.points += 1;
 
     // 1. The published snapshot is the one every earlier call observed,
-    // unless the refresh finished and only its response was lost.
-    const published = try projectSnapshot(arena, &server.snapshot);
+    // unless the refresh finished and only its response was lost. Only a
+    // finished refresh says anything about the index's own state.
     if (server.snapshot.revision == before_revision) {
-        try testing.expectEqualStrings(before_projection, published);
+        try testing.expectEqualStrings(before_projection, try projectSnapshot(arena, &server.snapshot));
     } else {
-        try testing.expectEqualStrings(expected_after, published);
+        try testing.expectEqualStrings(expected_after, try projectServer(arena, &server));
     }
     if (server.retired != null or server.poisoned) counts.rebuilt += 1;
 
@@ -2346,7 +2735,7 @@ fn expectRecoveryAt(
         try refreshOnce(&server, arena);
     try testing.expect(second.completed);
     try testing.expect(!server.poisoned and server.retired == null);
-    try testing.expectEqualStrings(expected_after, try projectSnapshot(arena, &server.snapshot));
+    try testing.expectEqualStrings(expected_after, try projectServer(arena, &server));
 
     // 3. An id from the earlier snapshot never names a different entity:
     // after a rebuild it names nothing, and otherwise it names the same
@@ -2357,7 +2746,7 @@ fn expectRecoveryAt(
         try testing.expectEqual(old.kind, now.kind);
         try testing.expectEqualStrings(old.role, now.identity.role);
         try testing.expectEqualStrings(old.name, now.identity.name orelse "");
-        try testing.expectEqualStrings(old.path, entityPath(&server.snapshot, now));
+        try testing.expectEqualStrings(pathAfter(tree, old.path), entityPath(&server.snapshot, now));
     }
     return true;
 }
@@ -2368,6 +2757,41 @@ test "a refresh that fails at any allocation publishes nothing half-applied and 
 
 test "when rebuilding after a failed refresh also fails, the next refresh rebuilds and converges" {
     _ = try expectRecovery(SmallTree{}, .every, true);
+}
+
+test "with Kotlin closed roots, a refresh that fails at any allocation publishes nothing half-applied and the next refresh converges" {
+    _ = try expectRecovery(KotlinRootsTree{}, .every, false);
+}
+
+test "with Kotlin closed roots, when rebuilding after a failed refresh also fails, the next refresh rebuilds and converges" {
+    _ = try expectRecovery(KotlinRootsTree{}, .every, true);
+}
+
+test "the Kotlin closed-root recovery tree starts with a cross-file rule 1 type fact and rule 2 call fact" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(test_io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try (KotlinRootsTree{}).write(tmp.dir, .before);
+    var log: Writer.Allocating = .init(testing.allocator);
+    defer log.deinit();
+    var server = try Server.init(testing.allocator, test_io, treeOptions(KotlinRootsTree{}, root), &log.writer, null);
+    defer server.deinit();
+    const snapshot = &server.snapshot;
+
+    const expectations = [_]struct { path: []const u8, from: []const u8, kind: model.RelationshipKind, target: []const u8 }{
+        .{ .path = "comp_a/src/Reader.kt", .from = "read", .kind = .references, .target = "Token" },
+        .{ .path = "comp_a/src/Caller.kt", .from = "call", .kind = .calls, .target = "work" },
+    };
+    for (expectations) |expected| {
+        const from = snapshot.findDefinition(expected.path, expected.from).?;
+        var claims = snapshot.relationships(.{ .kind = expected.kind, .source = from.id, .resolution = .fact });
+        const claim = claims.next().?;
+        const target = snapshot.entityById(claim.relationship().?.target.entity).?;
+        try testing.expectEqualStrings(expected.target, target.identity.name.?);
+        try testing.expectEqualStrings("comp_a/src/Provider.kt", snapshot.unit(target.identity.scope.unit).?.path);
+        try testing.expect(claims.next() == null);
+    }
 }
 
 /// A copy of the source units a scan of this repository finds, byte for byte,
@@ -2482,7 +2906,7 @@ test "the java class-shape and modifier labels reach a tool result" {
 
     var log: Writer.Allocating = .init(testing.allocator);
     defer log.deinit();
-    var server = try Server.init(testing.allocator, test_io, .{ .root = root }, &log.writer);
+    var server = try Server.init(testing.allocator, test_io, .{ .root = root }, &log.writer, null);
     defer server.deinit();
 
     var out: Writer.Allocating = .init(testing.allocator);
@@ -2524,4 +2948,94 @@ test "the java class-shape and modifier labels reach a tool result" {
         }
     }
     try testing.expectEqual(@as(usize, 4), checked);
+}
+
+test "Server validates kotlin_closed_roots, preserves source_state_id, tracks availability, and keeps options across rebuild" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(test_io, "comp_a/src/pkg");
+    try tmp.dir.createDirPath(test_io, "comp_b/src/pkg");
+    try tmp.dir.createDirPath(test_io, "build/gen");
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "comp_a/src/pkg/Lib.kt", .data = "package pkg\nclass Token {\n    fun value() = 1\n}\n" });
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "comp_b/src/pkg/Lib.kt", .data = "package pkg\nclass Token {\n    fun value() = 2\n}\n" });
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "plain.kt", .data = "fun loose() {}\n" });
+
+    const root = try tmp.dir.realPathFileAlloc(test_io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+
+    var log_plain: Writer.Allocating = .init(testing.allocator);
+    defer log_plain.deinit();
+    var srv_plain = try Server.init(testing.allocator, test_io, .{ .root = root }, &log_plain.writer, null);
+    defer srv_plain.deinit();
+
+    var log_scoped: Writer.Allocating = .init(testing.allocator);
+    defer log_scoped.deinit();
+    var srv_scoped = try Server.init(
+        testing.allocator,
+        test_io,
+        .{ .root = root, .kotlin_closed_roots = &.{ "comp_a/src", "comp_b/src" } },
+        &log_scoped.writer,
+        null,
+    );
+    defer srv_scoped.deinit();
+
+    // Option never changes source_state_id over the same tree.
+    try testing.expect(semidx.source.identity.same(srv_plain.source_state_id, srv_scoped.source_state_id));
+    try testing.expectEqual(@as(usize, 2), srv_scoped.owned_kotlin_closed_roots.len);
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(0));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(1));
+
+    // Reject overlap, duplicate, excluded, missing, file-not-dir, and symlink.
+    var log_err: Writer.Allocating = .init(testing.allocator);
+    defer log_err.deinit();
+    try testing.expectError(error.OverlappingRoots, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{ "comp_a", "comp_a/src" } }, &log_err.writer, null));
+    try testing.expectError(error.DuplicateRoot, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{ "comp_a/src", "./comp_a/src/" } }, &log_err.writer, null));
+    try testing.expectError(error.ExcludedDirectory, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{"build/gen"} }, &log_err.writer, null));
+    try testing.expectError(error.InvalidKotlinClosedRoot, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{"missing_dir"} }, &log_err.writer, null));
+    try testing.expectError(error.InvalidKotlinClosedRoot, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{"plain.kt"} }, &log_err.writer, null));
+
+    tmp.dir.symLink(test_io, "comp_a", "sym_comp", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.Unexpected => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expectError(error.InvalidKotlinClosedRoot, Server.init(testing.allocator, test_io, .{ .root = root, .kotlin_closed_roots = &.{"sym_comp/src"} }, &log_err.writer, null));
+    tmp.dir.deleteFile(test_io, "sym_comp") catch {};
+
+    // Root removed after startup: sync marks scope root_unavailable; restoring closes it.
+    try tmp.dir.rename("comp_b/src", tmp.dir, "comp_b_moved_src", test_io);
+    var out1: Writer.Allocating = .init(testing.allocator);
+    defer out1.deinit();
+    try srv_scoped.handleLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{" ++ modern_meta ++ ",\"name\":\"semidx_sync\",\"arguments\":{}}}",
+        &out1.writer,
+    );
+    try testing.expect(!srv_scoped.index.kotlinRootAvailable(1));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.root_unavailable, srv_scoped.index.kotlinClosureStatus(1));
+    try testing.expect(srv_scoped.index.kotlinRootAvailable(0));
+
+    try tmp.dir.rename("comp_b_moved_src", tmp.dir, "comp_b/src", test_io);
+    var out2: Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    try srv_scoped.handleLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{" ++ modern_meta ++ ",\"name\":\"semidx_sync\",\"arguments\":{}}}",
+        &out2.writer,
+    );
+    try testing.expect(srv_scoped.index.kotlinRootAvailable(1));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(1));
+
+    // Poisoned rebuild preserves kotlin_closed_roots on the replacement Index.
+    srv_scoped.poisoned = true;
+    var out3: Writer.Allocating = .init(testing.allocator);
+    defer out3.deinit();
+    try srv_scoped.handleLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{" ++ modern_meta ++ ",\"name\":\"semidx_sync\",\"arguments\":{}}}",
+        &out3.writer,
+    );
+    try testing.expect(!srv_scoped.poisoned);
+    try testing.expectEqual(@as(u32, 1), srv_scoped.rebuilds);
+    try testing.expectEqual(@as(usize, 2), srv_scoped.index.kotlinClosedRoots().len);
+    try testing.expectEqualStrings("comp_a/src", srv_scoped.index.kotlinClosedRoots()[0]);
+    try testing.expectEqualStrings("comp_b/src", srv_scoped.index.kotlinClosedRoots()[1]);
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(0));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, srv_scoped.index.kotlinClosureStatus(1));
 }

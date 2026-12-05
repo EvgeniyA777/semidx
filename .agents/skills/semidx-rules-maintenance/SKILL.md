@@ -26,7 +26,23 @@ Use this skill when adding or reorganizing durable agent instructions.
 - Prefer amending an existing canonical owner over creating a new duplicate.
 - Keep all committed instructions in English.
 
-## Restructuring Checks
+## Learning From A Task
+
+When turning experience into a standing instruction, start from a concrete
+task where the procedure affected the outcome. Identify the trigger, the
+action a maintainer can take, and how they can tell it worked. A one-off
+workaround belongs with the issue unless there is evidence it applies more
+widely. If an existing rule already covers the case, check why it was missed
+before adding text.
+
+To evaluate a proposed workflow change, replay the same task against the
+same starting revision and inputs with the old and proposed instructions.
+Choose an observable success criterion beforehand and include a nearby case
+where the instruction should stay inactive. For example, a rule triggered by
+a frontend edit should leave a prose correction alone. Record which attempts
+succeeded, including retries, when claiming an improvement in reliability.
+
+## Pre-Commit Review
 
 Before committing a rule or skill change:
 

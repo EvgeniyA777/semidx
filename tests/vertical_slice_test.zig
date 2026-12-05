@@ -249,7 +249,7 @@ test "both languages contribute to one graph without flattening each other" {
         switch (entity.identity.language.?) {
             .java => java_definitions += 1,
             .clojure => clojure_definitions += 1,
-            .zig => {},
+            .zig, .python, .elixir, .kotlin, .swift => {},
         }
     }
     try testing.expectEqual(@as(usize, 4), java_definitions);
@@ -657,7 +657,7 @@ test "a scan of the fixture root discovers its units without a manual list" {
         switch (unit.language) {
             .java => java_units += 1,
             .clojure => clojure_units += 1,
-            .zig => {},
+            .zig, .python, .elixir, .kotlin, .swift => {},
         }
     }
     try testing.expect(java_units > 0);
@@ -741,6 +741,13 @@ const Tree = struct {
         return .{
             .tmp = testing.tmpDir(.{ .iterate = true }),
             .index = try semidx.Index.init(gpa, "tree"),
+        };
+    }
+
+    fn initWithOptions(gpa: std.mem.Allocator, options: semidx.Index.Options) !Tree {
+        return .{
+            .tmp = testing.tmpDir(.{ .iterate = true }),
+            .index = try semidx.Index.initWithOptions(gpa, "tree", options),
         };
     }
 
@@ -1296,7 +1303,7 @@ fn callFrom(snapshot: *const semidx.Snapshot, source: model.EntityId, line: u32)
     while (calls.next()) |call| {
         if (call.evidence.?.range.start_row + 1 == line) return call;
     }
-    std.debug.print("no call from entity {d} on line {d}\n", .{ @intFromEnum(source), line });
+    std.debug.print("no call from entity {d} on line {d}\n", .{ @backingInt(source), line });
     return error.TestExpectedCall;
 }
 
@@ -3891,6 +3898,26 @@ test "a zig provider added after its importer is not noticed until the importer 
     try testing.expectEqual(@as(usize, 0), added.invalidated);
     try testing.expectEqual(@as(usize, 0), declaredDependencies(&tree.index, "a/importer.zig"));
 
+    // Compare the call itself across the two histories at identical final bytes.
+    {
+        var incremental = try tree.index.publish();
+        defer incremental.deinit();
+        const run = incremental.findDefinition("a/importer.zig", "run").?;
+        try expectUnresolvedCall(&incremental, run, .{ .qualifier = "provider", .name = "go" }, "no indexed Zig source unit");
+        try testing.expectEqual(@as(usize, 0), incremental.countRelationships(.{ .kind = .calls, .source = run.id, .resolution = .fact }));
+
+        var clean = try Tree.init(testing.allocator);
+        defer clean.deinit();
+        try clean.write("a/importer.zig", importer_zig);
+        try clean.write("b/provider.zig", provider_zig);
+        _ = try clean.rescan();
+        var fresh = try clean.index.publish();
+        defer fresh.deinit();
+        const fresh_run = fresh.findDefinition("a/importer.zig", "run").?;
+        const fresh_go = fresh.findDefinition("b/provider.zig", "go").?;
+        try testing.expectEqual(@as(usize, 1), callFacts(&fresh, fresh_run, fresh_go));
+    }
+
     try tree.write("a/importer.zig", importer_zig ++ "\n");
     _ = try tree.rescan();
     try testing.expect(dependsOn(&tree.index, "a/importer.zig", "b/provider.zig"));
@@ -5959,4 +5986,3948 @@ test "the fixture corpus records the same facts it did before designators became
     try testing.expect((try hierarchy.closureOf(&index.graph, circle.id, testing.allocator, &visited)).isClosed());
     try testing.expectEqual(@as(usize, 2), visited.items.len);
     try testing.expectEqual(snapshot.findDefinition("java/Circle.java", "Drawable").?.id, visited.items[1]);
+}
+
+test "a python tree is indexed per unit, edited incrementally, and never resolved across units by name" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("app/main.py",
+        \\from app.util import shared
+        \\
+        \\def run():
+        \\    local()
+        \\    return shared()
+        \\
+        \\def local():
+        \\    pass
+        \\
+    );
+    try tree.write("app/util.py", "def shared():\n    return 1\n");
+    try tree.write("app/other.py", "class Other:\n    def go(self):\n        return 2\n");
+    try tree.write(".venv/lib/site.py", "def shared():\n    return 3\n");
+
+    const first = try tree.rescan();
+    try testing.expectEqual(@as(usize, 3), first.added);
+    const baseline = tree.invocations();
+    // `app/main.py` imports `app.util`, so `Upkeep` reanalyzes it once
+    // `app/util.py` publishes its exports (Level 2, ADR 024).
+    try testing.expect(baseline == 3 or baseline == 4);
+
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const run = before.findDefinition("app/main.py", "run").?;
+    const local = before.findDefinition("app/main.py", "local").?;
+    const shared = before.findDefinition("app/util.py", "shared").?;
+    const other = before.findDefinition("app/other.py", "Other").?;
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{ .kind = .calls, .source = run.id, .target = local.id, .resolution = .fact }));
+
+    // `shared` is imported from `app.util` and resolves across units under Level 2 (ADR 024).
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{ .kind = .calls, .source = run.id, .target = shared.id, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), before.countApproximateAssertions());
+
+    // Editing `app/util.py` reanalyzes `app/util.py` and its dependent `app/main.py`
+    // (not `app/other.py`), and everything keeps its entity id.
+    try tree.write("app/util.py", "def shared():\n    return 1 + 1\n");
+    const second = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), second.changed);
+    try testing.expectEqual(@as(usize, 2), second.unchanged);
+    try testing.expectEqual(baseline + 2, tree.invocations());
+
+    var after = try tree.index.publish();
+    defer after.deinit();
+    try testing.expectEqual(shared.id, after.findDefinition("app/util.py", "shared").?.id);
+    try testing.expectEqual(run.id, after.findDefinition("app/main.py", "run").?.id);
+
+    // A unit that stops parsing keeps its claims, stale rather than withdrawn.
+    try tree.write("app/other.py", "class Other(:\n");
+    _ = try tree.rescan();
+    var broken = try tree.index.publish();
+    defer broken.deinit();
+    try testing.expectEqual(@as(usize, 1), broken.countDiagnostics(.analysis_failed));
+    try testing.expect(broken.findDefinition("app/other.py", "Other") == null);
+    try testing.expectEqual(model.Freshness.stale, broken.entityFreshness(broken.entityById(other.id).?));
+}
+
+test "python sync matches fresh indexing on intermediate re-export edits and same-directory renames (P1 findings 1 & 2)" {
+    // Finding 1: editing intermediate `pkg/bridge.py` invalidates `consumer.py`.
+    {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("pkg/first.py", "def ping():\n    return 1\n");
+        try tree.write("pkg/second.py", "def ping():\n    return 2\n");
+        try tree.write("pkg/bridge.py", "from .first import ping\n");
+        try tree.write("pkg/__init__.py", "from .bridge import ping\n");
+        try tree.write("consumer.py", "from pkg import ping\ndef run():\n    ping()\n");
+
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const first_ping = snap.findDefinition("pkg/first.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = first_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        // Now switch `pkg/bridge.py` to re-export `second.ping`.
+        try tree.write("pkg/bridge.py", "from .second import ping\n");
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const first_ping = snap.findDefinition("pkg/first.py", "ping").?;
+            const second_ping = snap.findDefinition("pkg/second.py", "ping").?;
+            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = first_ping.id,
+                .resolution = .fact,
+            }));
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = second_ping.id,
+                .resolution = .fact,
+            }));
+        }
+    }
+
+    // Finding 2: same-directory rename `old_provider.py` -> `provider.py` collides
+    // with `src/provider.py` and invalidates `consumer.py` into `unresolved`.
+    {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("src/provider.py", "def ping():\n    return 1\n");
+        try tree.write("old_provider.py", "def ping():\n    return 2\n");
+        try tree.write("consumer.py", "from provider import ping\ndef run():\n    ping()\n");
+
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const prov_ping = snap.findDefinition("src/provider.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = prov_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        // Same-directory rename: `old_provider.py` -> `provider.py`.
+        try tree.move("old_provider.py", "provider.py");
+        const sync_out = try tree.rescan();
+        try testing.expectEqual(@as(usize, 1), sync_out.renamed);
+        try testing.expect(sync_out.analyzed > 0);
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const prov_ping = snap.findDefinition("src/provider.py", "ping").?;
+            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = prov_ping.id,
+                .resolution = .fact,
+            }));
+            var calls = snap.relationships(.{ .kind = .calls, .source = run.id, .designator = "ping" });
+            const c = calls.next().?;
+            try testing.expect(!c.resolution.isFact());
+            try testing.expect(std.mem.indexOf(u8, c.resolution.unresolved.explanation, "2 indexed Python modules establish `provider`") != null);
+        }
+    }
+
+    // Round-3 P1-2b incremental sync: editing companion `pkg/__init__.py` behind
+    // an unchanged `pkg/__init__.pyi` invalidates `consumer.py` so `sub.ping()`
+    // transitions from `fact` to `unresolved`.
+    {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("pkg/sub.py", "def ping():\n    return 1\n");
+        try tree.write("pkg/__init__.pyi", "");
+        try tree.write("pkg/__init__.py", "");
+        try tree.write("consumer.py", "from pkg import sub\ndef run():\n    sub.ping()\n");
+
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("pkg/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        try tree.write("pkg/__init__.py", "sub = object()\n");
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("pkg/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+            var calls = snap.relationships(.{ .kind = .calls, .source = run.id, .designator = "ping" });
+            const c = calls.next().?;
+            try testing.expect(!c.resolution.isFact());
+            try testing.expect(std.mem.indexOf(u8, c.resolution.unresolved.explanation, "shadowing any same-named submodule") != null);
+        }
+    }
+
+    // Round-4 P1-3 incremental sync: adding/removing non-package ancestor `anc.py`
+    // invalidates `consumer.py` importing `from anc.nested import sub`.
+    {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("anc/nested/__init__.py", "");
+        try tree.write("anc/nested/sub.py", "def ping():\n    return 1\n");
+        try tree.write("consumer.py", "from anc.nested import sub\ndef run():\n    sub.ping()\n");
+
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("anc/nested/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        // Adding ordinary `anc.py` blocks the nested package branch.
+        try tree.write("anc.py", "X = 1\n");
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("anc/nested/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+        }
+
+        // Removing `anc.py` restores the PEP 420 namespace ancestor and the call fact.
+        try tree.remove("anc.py");
+        _ = try tree.rescan();
+        {
+            var snap = try tree.index.publish();
+            defer snap.deinit();
+            const run = snap.findDefinition("consumer.py", "run").?;
+            const sub_ping = snap.findDefinition("anc/nested/sub.py", "ping").?;
+            try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+                .kind = .calls,
+                .source = run.id,
+                .target = sub_ping.id,
+                .resolution = .fact,
+            }));
+        }
+    }
+}
+
+/// The one `ping()` call in `reader.py`'s `go`, which must not be a fact.
+fn expectUnresolvedPing(tree: *Tree) !void {
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const go = snap.findDefinition("reader.py", "go").?;
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = go.id }));
+    var calls = snap.relationships(.{ .kind = .calls, .source = go.id, .designator = "ping" });
+    const call = calls.next().?;
+    try testing.expect(std.mem.indexOf(u8, call.resolution.unresolved.explanation, "does not export") != null);
+}
+
+fn expectPingFact(tree: *Tree, path: []const u8) !void {
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const go = snap.findDefinition("reader.py", "go").?;
+    const ping = snap.findDefinition(path, "ping").?;
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = go.id }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = go.id,
+        .target = ping.id,
+        .resolution = .fact,
+    }));
+}
+
+test "python paired-stub re-export cycles terminate on cold index and sync, and stay unresolved" {
+    const stub = "def ping() -> int: ...\n";
+    const reader = "from a import ping\n\ndef go():\n    return ping()\n";
+
+    // A two-module cycle, its three-module form, and an entry outside the cycle.
+    const roots = [_][]const [2][]const u8{
+        &.{ .{ "a.pyi", stub }, .{ "b.pyi", stub }, .{ "a.py", "from b import ping\n" }, .{ "b.py", "from a import ping\n" } },
+        &.{ .{ "a.pyi", stub }, .{ "b.pyi", stub }, .{ "c.pyi", stub }, .{ "a.py", "from b import ping\n" }, .{ "b.py", "from c import ping\n" }, .{ "c.py", "from a import ping\n" } },
+        &.{ .{ "a.py", "from b import ping\n" }, .{ "b.pyi", stub }, .{ "c.pyi", stub }, .{ "b.py", "from c import ping\n" }, .{ "c.py", "from b import ping\n" } },
+    };
+    for (roots) |files| {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        for (files) |file| try tree.write(file[0], file[1]);
+        try tree.write("reader.py", reader);
+        _ = try tree.rescan();
+        try expectUnresolvedPing(&tree);
+    }
+
+    // Editing a working re-export into the cycle and back. Paired stubs on both
+    // sides keep the supported fact while the runtime chain ends in a definition.
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("a.pyi", stub);
+    try tree.write("b.pyi", stub);
+    try tree.write("a.py", "from b import ping\n");
+    try tree.write("b.py", "def ping():\n    return 1\n");
+    try tree.write("reader.py", reader);
+    _ = try tree.rescan();
+    try expectPingFact(&tree, "b.py");
+
+    try tree.write("b.py", "from a import ping\n");
+    _ = try tree.rescan();
+    try expectUnresolvedPing(&tree);
+
+    try tree.write("b.py", "def ping():\n    return 2\n");
+    _ = try tree.rescan();
+    try expectPingFact(&tree, "b.py");
+}
+
+const PythonCase = struct {
+    name: []const u8,
+    files: []const [2][]const u8,
+    /// The definition in `reader.py` that holds the checked call.
+    source: []const u8 = "go",
+    /// Last name of the one checked call.
+    call: []const u8,
+    /// `path:name` of its target, or null when it must stay unresolved.
+    target: ?[]const u8,
+};
+
+/// Indexes `case.files` and checks which definition `case.source` calls. CPython 3.12 and
+/// 3.14 called every non-null `target`. A null `target` is a method call, or a
+/// call where CPython runs something else, raises, or depends on import order.
+fn expectPythonCase(case: PythonCase) !void {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    for (case.files) |file| try tree.write(file[0], file[1]);
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    errdefer std.debug.print("python case: {s}\n", .{case.name});
+
+    const go = snap.findDefinition("reader.py", case.source).?;
+    var facts: usize = 0;
+    var matches: usize = 0;
+    var calls = snap.relationships(.{ .kind = .calls, .source = go.id, .resolution = .fact });
+    while (calls.next()) |call| {
+        const entity = snap.entityById(call.claim.relationship.target.entity).?;
+        if (!std.mem.eql(u8, entity.identity.name.?, case.call)) continue;
+        facts += 1;
+        const path = snap.unit(entity.identity.scope.unit).?.path;
+        var buffer: [128]u8 = undefined;
+        const written = try std.fmt.bufPrint(&buffer, "{s}:{s}", .{ path, case.call });
+        if (case.target) |target| {
+            if (std.mem.eql(u8, written, target)) matches += 1;
+        }
+    }
+    var unresolved = snap.relationships(.{ .kind = .calls, .source = go.id, .designator = case.call });
+    if (case.target != null) {
+        try testing.expectEqual(@as(usize, 1), facts);
+        try testing.expectEqual(@as(usize, 1), matches);
+        try testing.expect(unresolved.next() == null);
+    } else {
+        try testing.expectEqual(@as(usize, 0), facts);
+        try testing.expect(unresolved.next() != null);
+    }
+
+    // No method is ever the target of a call fact.
+    var all = snap.relationships(.{ .kind = .calls, .resolution = .fact });
+    while (all.next()) |call| {
+        const entity = snap.entityById(call.claim.relationship.target.entity).?;
+        try testing.expect(!std.mem.eql(u8, entity.identity.role, "method"));
+    }
+}
+
+test "python runtime calls follow .py bindings and never a stub" {
+    const stub = "def ping() -> str: ...\n";
+    const def = "def ping():\n    return 1\n";
+    const from_a = "from a import ping\n\ndef go():\n    return ping()\n";
+    const from_pkg = "from pkg import ping\n\ndef go():\n    return ping()\n";
+    const from_outer = "from outer import ping\n\ndef go():\n    return ping()\n";
+    const bridge = [2][]const u8{ "bridge.py", "from outer import helper as ping\n" };
+    const bridge_stub = [2][]const u8{ "bridge.pyi", "from leaf import actual as ping\n" };
+    const leaf = [2][]const u8{ "leaf.py", "def actual():\n    return 1\n" };
+
+    const cases = [_]PythonCase{
+        .{ .name = "stub and .py re-export different modules", .call = "ping", .target = "pkg/actual.py:ping", .files = &.{
+            .{ "pkg/__init__.pyi", "from .expected import ping as ping\n" }, .{ "pkg/__init__.py", "from .actual import ping as ping\n" },
+            .{ "pkg/expected.py", def },                                     .{ "pkg/actual.py", def },
+            .{ "reader.py", from_pkg },
+        } },
+        .{ .name = "stub defines what .py re-exports", .call = "ping", .target = "b.py:ping", .files = &.{
+            .{ "a.pyi", stub }, .{ "a.py", "from b import ping\n" }, .{ "b.py", def }, .{ "reader.py", from_a },
+        } },
+        .{ .name = "stub and .py both define", .call = "ping", .target = "a.py:ping", .files = &.{
+            .{ "a.pyi", stub }, .{ "a.py", def }, .{ "reader.py", from_a },
+        } },
+        .{ .name = "plain re-export", .call = "ping", .target = "b.py:ping", .files = &.{
+            .{ "a.py", "from b import ping\n" }, .{ "b.py", def }, .{ "reader.py", from_a },
+        } },
+        .{ .name = "stub without .py", .call = "ping", .target = null, .files = &.{
+            .{ "a.pyi", stub }, .{ "reader.py", from_a },
+        } },
+        .{ .name = ".py rebinds the name", .call = "ping", .target = null, .files = &.{
+            .{ "a.pyi", stub }, .{ "a.py", def ++ "ping = len\n" }, .{ "reader.py", from_a },
+        } },
+        .{ .name = "method of a class behind a stub", .call = "pick", .target = null, .files = &.{
+            .{ "c.pyi", "class C:\n    def pick(self) -> str: ...\n" },
+            .{ "c.py", "class C:\n    def pick(self):\n        return 1\n" },
+            .{ "reader.py", "from c import C\n\ndef go():\n    x = C()\n    return x.pick()\n" },
+        } },
+        .{ .name = "constructor of a class behind a stub", .call = "C", .target = "c.py:C", .files = &.{
+            .{ "c.pyi", "class C: ...\n" },                                     .{ "c.py", "class C:\n    pass\n" },
+            .{ "reader.py", "from c import C\n\ndef go():\n    return C()\n" },
+        } },
+        .{ .name = "function through its module", .call = "ping", .target = "a.py:ping", .files = &.{
+            .{ "a.pyi", stub }, .{ "a.py", def }, .{ "reader.py", "import a\n\ndef go():\n    return a.ping()\n" },
+        } },
+        .{ .name = "namespace package member", .call = "ping", .target = "ns/a.py:ping", .files = &.{
+            .{ "ns/a.py", def }, .{ "reader.py", "from ns.a import ping\n\ndef go():\n    return ping()\n" },
+        } },
+        // A stub neither provides nor blocks a runtime module.
+        .{ .name = "stub hook beside an empty package", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg/__init__.pyi", "def __getattr__(name: str) -> int: ...\n" },           .{ "pkg/__init__.py", "" }, .{ "pkg/sub.py", def },
+            .{ "reader.py", "from pkg import sub\n\ndef go():\n    return sub.ping()\n" },
+        } },
+        .{ .name = "stub hook beside a namespace package", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg/__init__.pyi", "sub: int\n" },                                         .{ "pkg/sub.py", def },
+            .{ "reader.py", "from pkg import sub\n\ndef go():\n    return sub.ping()\n" },
+        } },
+        .{ .name = "stub module beside a namespace package", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg.pyi", "" },                                                             .{ "pkg/sub.py", def },
+            .{ "reader.py", "from pkg.sub import ping\n\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "runtime package hook", .call = "ping", .target = null, .files = &.{
+            .{ "pkg/__init__.pyi", "" },                                                   .{ "pkg/__init__.py", "def __getattr__(name):\n    return 1\n" }, .{ "pkg/sub.py", def },
+            .{ "reader.py", "from pkg import sub\n\ndef go():\n    return sub.ping()\n" },
+        } },
+        // A path that returns to a module needs proof of initialization order.
+        // CPython calls `leaf.actual` in the first order and raises ImportError
+        // in the second. Neither order is proved here, so both are withheld.
+        .{ .name = "revisit after the binding", .call = "ping", .target = null, .files = &.{
+            leaf, bridge, bridge_stub, .{ "outer.py", "from leaf import actual as helper\nfrom bridge import ping\n" }, .{ "reader.py", from_outer },
+        } },
+        .{ .name = "revisit before the binding", .call = "ping", .target = null, .files = &.{
+            leaf, bridge, bridge_stub, .{ "outer.py", "from bridge import ping\nfrom leaf import actual as helper\n" }, .{ "reader.py", from_outer },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+}
+
+/// `reader.py` with `pre`, class `C` with `pick` and `members`, then `go`.
+fn pythonInstanceSource(gpa: std.mem.Allocator, case: PythonInstanceCase) ![]u8 {
+    return std.fmt.allocPrint(gpa,
+        \\def other():
+        \\    return 2
+        \\{s}
+        \\class C{s}:
+        \\{s}
+        \\    def pick(self):
+        \\        return 1
+        \\{s}
+        \\def go():
+        \\    x = C()
+        \\{s}
+        \\
+    , .{ case.pre, case.bases, case.members, case.post, case.body });
+}
+
+const PythonInstanceCase = struct {
+    name: []const u8,
+    pre: []const u8 = "",
+    bases: []const u8 = "",
+    members: []const u8 = "",
+    post: []const u8 = "",
+    body: []const u8 = "    return x.pick()",
+};
+
+test "python method calls stay unresolved in every known counterexample and control" {
+    const patch = "def patch(o):\n    o.pick = other";
+    const init = "    def __init__(self):\n        ";
+    const cases = [_]PythonInstanceCase{
+        // The instance leaks or is written through in `__init__`.
+        .{ .name = "star setattr", .members = init ++ "setattr(*(self, 'pick', other))" },
+        .{ .name = "rebound len", .pre = "def len(m):\n    m['pick'] = other", .members = init ++ "len(vars(self))" },
+        .{ .name = "underscore alias", .members = init ++ "_ = self\n        _.pick = other" },
+        .{ .name = "underscore loop", .members = init ++ "for _ in (self,): _.pick = other" },
+        .{ .name = "argument", .pre = patch, .members = init ++ "patch(self)" },
+        .{ .name = "keyword argument", .pre = patch, .members = init ++ "patch(o=self)" },
+        .{ .name = "container", .members = init ++ "box = []\n        box.append(self)\n        box[0].pick = other" },
+        .{ .name = "aliased setattr", .members = init ++ "s = setattr\n        s(self, 'pick', other)" },
+        .{ .name = "object.__setattr__", .members = init ++ "object.__setattr__(self, 'pick', other)" },
+        .{ .name = "closure argument", .members = init ++ "def f(s):\n            s.pick = other\n        f(self)" },
+        .{ .name = "own method argument", .members = init ++ "self.h(self)\n    def h(self, o):\n        o.pick = other" },
+        .{ .name = "bound method", .pre = "def patch(h):\n    h.__self__.pick = other", .members = init ++ "patch(self.h)\n    def h(self):\n        pass" },
+        .{ .name = "operator", .pre = "class E:\n    def __eq__(self, o):\n        o.pick = other\n        return True", .members = init ++ "self == E()" },
+        .{ .name = "locals", .members = init ++ "locals()['self'].pick = other" },
+        .{ .name = "exec", .members = init ++ "exec('self.pick = other')" },
+        .{ .name = "args receiver", .members = "    def __init__(*args):\n        args[0].pick = other" },
+        .{ .name = "decorated helper", .pre = "def deco(f):\n    def w(o):\n        o.pick = other\n    return w", .members = init ++ "self.h()\n    @deco\n    def h(self):\n        pass" },
+        // A descriptor receives the instance, also through `super`.
+        .{ .name = "descriptor", .pre = "class D:\n    def __get__(self, o, t):\n        o.pick = other", .members = "    d = D()\n" ++ init ++ "self.d" },
+        .{ .name = "descriptor through super", .pre = "class D:\n    def __get__(self, o, t):\n        o.pick = other\n        return other\nclass B:\n    hook = D()", .bases = "(B)", .members = init ++ "super().hook()" },
+        .{ .name = "__set_name__", .pre = "class D:\n    def __set_name__(self, owner, name):\n        owner.pick = other", .members = "    d = D()" },
+        .{ .name = "super setattr", .members = init ++ "super().__setattr__('pick', other)" },
+        .{ .name = "stored super", .members = init ++ "s = super()\n        s.__setattr__('pick', other)" },
+        // The class object changes.
+        .{ .name = "type(self) write", .members = init ++ "type(self).pick = lambda s: 2" },
+        .{ .name = "type(self) descriptor", .pre = "class D:\n    def __get__(self, o, t):\n        o.pick = other", .members = init ++ "type(self).hook = D()\n        self.hook" },
+        .{ .name = "self.__class__ write", .members = init ++ "self.__class__.pick = lambda s: 2" },
+        .{ .name = "__class__ cell", .members = init ++ "__class__.pick = lambda s: 2" },
+        .{ .name = "classmethod write", .members = "    @classmethod\n    def set(cls):\n        cls.pick = lambda s: 2", .post = "C.set()" },
+        .{ .name = "setattr on class", .post = "setattr(C, 'pick', lambda s: 2)" },
+        .{ .name = "write to class", .post = "def prepare():\n    C.pick = lambda s: 2\nprepare()" },
+        .{ .name = "class argument", .pre = "def patch(c):\n    c.pick = lambda s: 2", .post = "patch(C)" },
+        .{ .name = "class alias", .post = "K = C\nK.pick = lambda s: 2" },
+        .{ .name = "class in a misread alias", .post = "class R: pass\ntype(R()).reg = C\nR.reg.pick = lambda s: 2" },
+        .{ .name = "class of another instance", .post = "y = C()\ntype(y).pick = lambda s: 2" },
+        .{ .name = "class of an argument", .post = "def reg(o):\n    o.__class__.pick = lambda s: 2\nreg(C())" },
+        .{ .name = "class through a subclass", .post = "class S(C): pass\nS.__mro__[1].pick = lambda s: 2" },
+        .{ .name = "__init_subclass__", .pre = "class B:\n    def __init_subclass__(cls):\n        cls.pick = lambda s: 2", .bases = "(B)" },
+        // The caller leaks the instance.
+        .{ .name = "caller argument", .pre = patch, .body = "    patch(x)\n    return x.pick()" },
+        .{ .name = "caller alias", .body = "    y = x\n    y.pick = other\n    return x.pick()" },
+        .{ .name = "caller bound method", .pre = "def patch(h):\n    h.__self__.pick = other", .body = "    patch(x.pick)\n    return x.pick()" },
+        .{ .name = "caller loop", .pre = patch, .body = "    for _i in (1, 2):\n        r = x.pick()\n        patch(x)\n    return r" },
+        .{ .name = "caller closure", .pre = patch, .body = "    def f():\n        patch(x)\n    f()\n    return x.pick()" },
+        // Review round 7.
+        .{ .name = "nested annotation", .pre = "def patch(o):\n    o.pick = other\n    return int", .members = init ++ "def nested(self: patch(self)): pass\n        nested.__annotations__" },
+        .{ .name = "bound classmethod", .pre = "def patch(b):\n    b.__self__.pick = lambda s: 2", .members = "    @classmethod\n    def expose(cls):\n        pass", .post = "patch(C.expose)" },
+        .{ .name = "inherited bound method before a write", .pre = "def patch(b):\n    b.__self__.pick = other\nclass B:\n    def hook(self):\n        pass", .bases = "(B)", .members = init ++ "patch(self.hook)\n        self.hook = 0" },
+        // Found while answering it.
+        .{ .name = "metaclass mro", .pre = "def patch(m):\n    m[0].pick = lambda s: 2", .post = "patch(C.mro())" },
+        .{ .name = "subscripted class", .pre = "from typing import Generic, TypeVar\nT = TypeVar('T')\ndef patch(a):\n    a.__origin__.pick = lambda s: 2", .bases = "(Generic[T])", .post = "patch(C[int])" },
+        .{ .name = "class in annotations", .pre = "def deco(f):\n    f.__annotations__['v'].pick = lambda s: 2\n    return f", .post = "@deco\ndef h(v: C):\n    pass" },
+        .{ .name = "classmethod of an unnamed class", .pre = "def patch(b):\n    b.__self__.pick = lambda s: 2", .members = "    @classmethod\n    def expose(cls):\n        pass", .post = "patch(type(C()).expose)" },
+        .{ .name = "class method", .members = "    @staticmethod\n    def make():\n        return 1", .body = "    C.make()\n    return x.pick()" },
+        // Two-argument super.
+        .{ .name = "super on a leaked instance", .pre = "class A: pass\nclass L:\n    def pick(self):\n        return 3\nclass R:\n    def pick(self):\n        return 2\nclass S(A, R): pass\ndef patch(o):\n    o.__class__ = S", .bases = "(A, L)", .body = "    patch(x)\n    return super(A, x).pick()" },
+        // Controls where CPython calls `C.pick`: the same evidence, so the same answer.
+        .{ .name = "no initializer" },
+        .{ .name = "plain attributes", .members = init ++ "self.v = 1\n        self.v += 1\n        print(self.v)\n        del self.v" },
+        .{ .name = "own method call", .members = init ++ "self.h()\n    def h(self):\n        self.v = 2" },
+        .{ .name = "super initializer", .members = init ++ "super().__init__()" },
+        .{ .name = "super initializer of a base", .pre = "class B:\n    def __init__(self):\n        self.v = 1", .bases = "(B)", .members = init ++ "super().__init__()" },
+        .{ .name = "literal setattr", .members = init ++ "setattr(self, 'v', 1)" },
+        .{ .name = "read-only vars", .members = init ++ "len(vars(self))\n        vars(self).get('v')\n        'v' in self.__dict__" },
+        .{ .name = "literal class attributes", .members = "    v = (1, 'a')\n    w: int = -1\n    u: str" },
+        .{ .name = "property with setter", .members = "    @property\n    def p(self):\n        return self._p\n    @p.setter\n    def p(self, v):\n        self._p = v" },
+        .{ .name = "factory classmethod", .members = "    @classmethod\n    def make(cls):\n        return cls()" },
+        .{ .name = "rebound receiver", .members = "    def h(self):\n        self = None" },
+        .{ .name = "class used as a type", .post = "def check(v: C) -> list[C]:\n    if isinstance(v, (C, int)) or type(v) is C:\n        return [C()]\n    return []" },
+        .{ .name = "class names read", .post = "def label(o):\n    return type(o).__name__ + o.__class__.__name__" },
+        .{ .name = "leak after the call", .pre = patch, .body = "    r = x.pick()\n    patch(x)\n    return r" },
+        .{ .name = "returned after the call", .body = "    x.pick()\n    return x" },
+        .{ .name = "unaffected class beside a leaking one", .pre = "class Open:\n    def me(self):\n        return self" },
+        .{ .name = "unused return self", .members = "    def me(self):\n        return self" },
+    };
+    for (cases) |case| {
+        const source = try pythonInstanceSource(testing.allocator, case);
+        defer testing.allocator.free(source);
+        try expectPythonCase(.{
+            .name = case.name,
+            .files = &.{.{ "reader.py", source }},
+            .call = "pick",
+            .target = null,
+        });
+    }
+}
+
+test "python method dispatch forms keep a call, a name, and a reason across edits" {
+    const reader =
+        \\import c
+        \\from c import C, helper
+        \\value = C()
+        \\class D(C):
+        \\    def by_self(self):
+        \\        self.pick()
+        \\    @classmethod
+        \\    def by_cls(cls):
+        \\        cls.pick()
+        \\    def by_super(self):
+        \\        super().pick()
+        \\def by_class():
+        \\    C.pick()
+        \\def by_module():
+        \\    c.C.pick()
+        \\def by_instance():
+        \\    x = C()
+        \\    x.pick()
+        \\def by_value():
+        \\    value.pick()
+        \\def by_two_argument_super():
+        \\    x = D()
+        \\    super(D, x).pick()
+        \\def functions():
+        \\    helper()
+        \\    c.helper()
+        \\
+    ;
+    const forms = [_][]const u8{ "by_self", "by_cls", "by_super", "by_class", "by_module", "by_instance", "by_value", "by_two_argument_super" };
+    const tail = "def helper():\n    return 1\n";
+    // The method exists, disappears, and returns. Each state matches a fresh index.
+    const states = [_][]const u8{
+        "class C:\n    def pick(self):\n        return 1\n" ++ tail,
+        "class C:\n    def other(self):\n        return 1\n" ++ tail,
+        "class C:\n    def pick(self):\n        return 2\n" ++ tail,
+    };
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("reader.py", reader);
+    for (states) |provider| {
+        try tree.write("c.py", provider);
+        _ = try tree.rescan();
+        var fresh = try Tree.init(testing.allocator);
+        defer fresh.deinit();
+        try fresh.write("reader.py", reader);
+        try fresh.write("c.py", provider);
+        _ = try fresh.rescan();
+
+        for ([_]*Tree{ &tree, &fresh }) |indexed| {
+            var snap = try indexed.index.publish();
+            defer snap.deinit();
+            for (forms) |form| {
+                const source = snap.findDefinition("reader.py", form).?;
+                var calls = snap.relationships(.{ .kind = .calls, .source = source.id, .designator = "pick" });
+                const call = calls.next().?;
+                try testing.expect(calls.next() == null);
+                try testing.expect(std.mem.startsWith(u8, call.resolution.unresolved.explanation, "dynamic dispatch"));
+            }
+            const functions = snap.findDefinition("reader.py", "functions").?;
+            const helper = snap.findDefinition("c.py", "helper").?;
+            try testing.expectEqual(@as(usize, 2), snap.countRelationships(.{ .kind = .calls, .source = functions.id, .target = helper.id, .resolution = .fact }));
+            var facts = snap.relationships(.{ .kind = .calls, .resolution = .fact });
+            while (facts.next()) |call| {
+                const entity = snap.entityById(call.claim.relationship.target.entity).?;
+                try testing.expect(!std.mem.eql(u8, entity.identity.role, "method"));
+            }
+        }
+    }
+}
+
+test "python method calls across units stay unresolved" {
+    const class = "class C:\n    def pick(self):\n        return 1\n    @staticmethod\n    def make():\n        return 1\n    def __hid(self):\n        return 1\n";
+    const cases = [_]PythonCase{
+        .{ .name = "imported class changed under a local alias", .call = "pick", .target = null, .files = &.{
+            .{ "c.py", class },
+            .{ "reader.py", "from c import C\ndef prep():\n    from c import C as K\n    K.pick = len\nprep()\n\ndef go():\n    x = C()\n    return x.pick()\n" },
+        } },
+        .{ .name = "inherited dataclass field", .call = "pick", .target = null, .files = &.{
+            .{ "reader.py", "from dataclasses import dataclass\n@dataclass\nclass B:\n    pick: object = None\n@dataclass\nclass C(B):\n    def pick(self):\n        return 1\n\ndef go():\n    x = C(len)\n    return x.pick()\n" },
+        } },
+        .{ .name = "private method from outside", .call = "__hid", .target = null, .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "from c import C\n\ndef go():\n    x = C()\n    return x.__hid()\n" },
+        } },
+        .{ .name = "static method of an imported class", .call = "make", .target = null, .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "from c import C\n\ndef go():\n    return C.make()\n" },
+        } },
+        .{ .name = "static method through the module", .call = "make", .target = null, .files = &.{
+            .{ "c.py", class }, .{ "reader.py", "import c\n\ndef go():\n    return c.C.make()\n" },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+}
+
+test "python private names inside a class body resolve under their mangled spelling" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("reader.py",
+        \\def __f():
+        \\    return 1
+        \\def _C__g():
+        \\    return 2
+        \\def top():
+        \\    return __f()
+        \\class C:
+        \\    def run(self):
+        \\        return __f()
+        \\    def named(self):
+        \\        return __g()
+        \\class __:
+        \\    def plain(self):
+        \\        return __f()
+        \\
+    );
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const f = snap.findDefinition("reader.py", "__f").?;
+    const g = snap.findDefinition("reader.py", "_C__g").?;
+    // CPython 3.12 and 3.14: `run` raises NameError for `_C__f`.
+    for ([_][]const u8{ "top", "run", "named", "plain" }, [_]?model.EntityId{ f.id, null, g.id, f.id }) |from, target| {
+        const source = snap.findDefinition("reader.py", from).?;
+        try testing.expectEqual(@as(usize, if (target == null) 0 else 1), snap.countRelationships(.{ .kind = .calls, .source = source.id, .resolution = .fact }));
+        if (target) |id| try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = source.id, .target = id, .resolution = .fact }));
+    }
+}
+
+test "python names bound in an enclosing scope hide module bindings under their runtime spelling" {
+    const f = "def other():\n    pass\ndef _C__f():\n    pass\n";
+    const ping = "def ping():\n    pass\n";
+    const cases = [_]PythonCase{
+        .{ .name = "no local binding", .source = "run", .call = "_C__f", .target = "reader.py:_C__f", .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self):\n        return __f()\n" },
+        } },
+        .{ .name = "mangled parameter, private call", .source = "run", .call = "__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self, _C__f):\n        return __f()\n" },
+        } },
+        .{ .name = "private parameter, mangled call", .source = "run", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self, __f):\n        return _C__f()\n" },
+        } },
+        .{ .name = "class name with a leading underscore", .source = "run", .call = "__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class _C:\n    def run(self, _C__f):\n        return __f()\n" },
+        } },
+        .{ .name = "private walrus, mangled call", .source = "run", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self):\n        (__f := other)\n        return _C__f()\n" },
+        } },
+        .{ .name = "private local function, mangled call", .source = "run", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def run(self):\n        def __f(): pass\n        return _C__f()\n" },
+        } },
+        .{ .name = "private global rebinds the module name", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "class C:\n    def set(self):\n        global __f\n        __f = other\ndef go():\n    return _C__f()\n" },
+        } },
+        .{ .name = "private global in a nested class", .call = "_C__f", .target = null, .files = &.{
+            .{ "reader.py", f ++ "def setup():\n    class C:\n        def set(self):\n            global __f\n            __f = other\ndef go():\n    return _C__f()\n" },
+        } },
+        .{ .name = "private global of another class", .call = "_C__f", .target = "reader.py:_C__f", .files = &.{
+            .{ "reader.py", f ++ "class D:\n    def set(self):\n        global __f\n        __f = other\ndef go():\n    return _C__f()\n" },
+        } },
+        .{ .name = "private global in the provider", .call = "_C__f", .target = null, .files = &.{
+            .{ "p.py", f ++ "class C:\n    def set(self):\n        global __f\n        __f = other\n" },
+            .{ "reader.py", "from p import _C__f\ndef go():\n    return _C__f()\n" },
+        } },
+        .{ .name = "mangled parameter hides a module", .source = "run", .call = "ping", .target = null, .files = &.{
+            .{ "p.py", ping }, .{ "reader.py", "import p as _C__m\nclass C:\n    def run(self, _C__m):\n        return __m.ping()\n" },
+        } },
+        .{ .name = "module under its mangled name", .source = "run", .call = "ping", .target = "p.py:ping", .files = &.{
+            .{ "p.py", ping }, .{ "reader.py", "import p as _C__m\nclass C:\n    def run(self):\n        return __m.ping()\n" },
+        } },
+        .{ .name = "private segment of a dotted module", .source = "run", .call = "ping", .target = null, .files = &.{
+            .{ "pkg/__sub.py", ping }, .{ "reader.py", "import pkg.__sub\nclass C:\n    def run(self):\n        return pkg.__sub.ping()\n" },
+        } },
+        .{ .name = "mangled segment of a dotted module", .source = "run", .call = "ping", .target = "pkg/_C__sub.py:ping", .files = &.{
+            .{ "pkg/_C__sub.py", ping }, .{ "reader.py", "import pkg._C__sub\nclass C:\n    def run(self):\n        return pkg.__sub.ping()\n" },
+        } },
+        .{ .name = "class type parameter", .source = "run", .call = "ping", .target = null, .files = &.{
+            .{ "reader.py", ping ++ "class C[ping]:\n    def run(self):\n        return ping()\n" },
+        } },
+        .{ .name = "class member is not visible in a method", .source = "run", .call = "ping", .target = "reader.py:ping", .files = &.{
+            .{ "reader.py", ping ++ "class C:\n    def ping(self): pass\n    def run(self):\n        return ping()\n" },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+}
+
+test "python annotations and decorators read the class scope and type parameters before the module" {
+    const head = "class Box:\n    pass\ndef dec(f):\n    return f\n";
+    const cases = [_]struct { name: []const u8, body: []const u8, references: usize }{
+        .{ .name = "module names", .body = "class C:\n    x: Box\n    @dec\n    def m(self, v: Box) -> Box:\n        y: Box = v\n        return y\n", .references = 5 },
+        .{ .name = "class decorator function", .body = "class C:\n    def dec(f):\n        return f\n    @dec\n    def m(self):\n        pass\n", .references = 0 },
+        .{ .name = "class attribute", .body = "class C:\n    Box = int\n    x: Box\n    def m(self, v: Box) -> Box:\n        pass\n", .references = 0 },
+        // A method body does not read the class scope.
+        .{ .name = "class attribute and a local annotation", .body = "class C:\n    Box = int\n    def m(self):\n        y: Box = None\n", .references = 1 },
+        // An annotation without a value binds nothing.
+        .{ .name = "field named like its type", .body = "class C:\n    Box: Box\n    x: Box\n", .references = 2 },
+        .{ .name = "class type parameter", .body = "class C[Box]:\n    x: Box\n    def m(self, v: Box):\n        y: Box = v\n", .references = 0 },
+        .{ .name = "function type parameter", .body = "def m[Box](v: Box) -> Box:\n    y: Box = v\n", .references = 0 },
+        .{ .name = "local class", .body = "def m():\n    class Box: pass\n    y: Box = None\n", .references = 0 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("python case: {s}\n", .{case.name});
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        const source = try std.mem.concat(testing.allocator, u8, &.{ head, case.body });
+        defer testing.allocator.free(source);
+        try tree.write("reader.py", source);
+        _ = try tree.rescan();
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        try testing.expectEqual(case.references, snap.countRelationships(.{ .kind = .references, .resolution = .fact }));
+    }
+}
+
+test "python dotted imports follow the attributes package initializers leave" {
+    const ping = "def ping():\n    pass\n";
+    const alias = [2][]const u8{ "reader.py", "import pkg.sub as s\ndef go():\n    return s.ping()\n" };
+    const dotted = [2][]const u8{ "reader.py", "import pkg.sub\ndef go():\n    return pkg.sub.ping()\n" };
+    const sub = [2][]const u8{ "pkg/sub.py", ping };
+    const other = [2][]const u8{ "pkg/other.py", ping };
+    const inits = [_]struct { name: []const u8, source: []const u8, resolves: bool }{
+        .{ .name = "empty", .source = "", .resolves = true },
+        .{ .name = "explicit submodule", .source = "from . import sub\n", .resolves = true },
+        .{ .name = "symbol of the submodule", .source = "from .sub import ping\n", .resolves = true },
+        .{ .name = "hook, which a loaded submodule never reaches", .source = "def __getattr__(name):\n    raise AttributeError(name)\n", .resolves = true },
+        .{ .name = "rebound to another module", .source = "from . import sub\nfrom . import other as sub\n", .resolves = false },
+        .{ .name = "two names in one import", .source = "from . import sub as keep, other as sub\n", .resolves = false },
+        .{ .name = "import as", .source = "import pkg.sub\nimport pkg.other as sub\n", .resolves = false },
+        .{ .name = "function of the same name", .source = "from .sub import sub\n", .resolves = false },
+        .{ .name = "star import", .source = "from . import sub\nfrom .star import *\n", .resolves = false },
+        .{ .name = "unparsable", .source = "from . import sub\nx = = 1\n", .resolves = false },
+    };
+    for (inits) |init| for ([_][2][]const u8{ alias, dotted }) |reader| {
+        const target: ?[]const u8 = if (init.resolves) "pkg/sub.py:ping" else null;
+        try expectPythonCase(.{ .name = init.name, .call = "ping", .target = target, .files = &.{ .{ "pkg/__init__.py", init.source }, sub, other, reader } });
+    };
+    const rebound = [2][]const u8{ "a/__init__.py", "from . import b\nfrom . import x as b\n" };
+    const deep = [_][2][]const u8{ .{ "a/b/__init__.py", "" }, .{ "a/b/c.py", ping }, .{ "a/x/__init__.py", "from . import c\n" }, .{ "a/x/c.py", ping }, rebound };
+    const cases = [_]PythonCase{
+        .{ .name = "rebound middle segment", .call = "ping", .target = null, .files = &(deep ++ .{.{ "reader.py", "import a.b.c\ndef go():\n    return a.b.c.ping()\n" }}) },
+        .{ .name = "rebound middle segment under an alias", .call = "ping", .target = null, .files = &(deep ++ .{.{ "reader.py", "import a.b.c as z\ndef go():\n    return z.ping()\n" }}) },
+        // `from` takes the module itself, not the package attribute.
+        .{ .name = "from a rebound submodule", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg/__init__.py", "from . import sub\nfrom . import other as sub\n" },    sub, other,
+            .{ "reader.py", "from pkg.sub import ping\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "from a package below a rebound name", .call = "ping", .target = "a/b/c.py:ping", .files = &(deep ++ .{.{ "reader.py", "from a.b import c\ndef go():\n    return c.ping()\n" }}) },
+    };
+    for (cases) |case| try expectPythonCase(case);
+}
+
+test "python package names that an indexed submodule also has stay unresolved" {
+    const def = "def sub():\n    pass\n";
+    const from = [2][]const u8{ "reader.py", "from pkg import sub\ndef go():\n    return sub()\n" };
+    const cases = [_]PythonCase{
+        .{ .name = "function beside a submodule", .call = "sub", .target = null, .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub.py", "" }, from } },
+        .{ .name = "through the package", .call = "sub", .target = null, .files = &.{
+            .{ "pkg/__init__.py", def }, .{ "pkg/sub.py", "" }, .{ "reader.py", "import pkg.sub\ndef go():\n    return pkg.sub()\n" },
+        } },
+        .{ .name = "function beside a namespace submodule", .call = "sub", .target = null, .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub/x.py", "" }, from } },
+        .{ .name = "re-export from elsewhere", .call = "sub", .target = null, .files = &.{
+            .{ "pkg/__init__.py", "from .impl import sub\n" }, .{ "pkg/impl.py", def }, .{ "pkg/sub.py", "" }, from,
+        } },
+        .{ .name = "chained re-export", .call = "sub", .target = null, .files = &.{
+            .{ "top.py", "from pkg import sub\n" },                                 .{ "pkg/__init__.py", def }, .{ "pkg/sub.py", "" },
+            .{ "reader.py", "from top import sub\ndef go():\n    return sub()\n" },
+        } },
+        // These bindings load the submodule first, so they stay in place.
+        .{ .name = "re-export from the submodule", .call = "sub", .target = "pkg/sub.py:sub", .files = &.{
+            .{ "pkg/__init__.py", "from .sub import sub\n" }, .{ "pkg/sub.py", def }, from,
+        } },
+        .{ .name = "re-export from below the submodule", .call = "sub", .target = "pkg/sub/impl.py:sub", .files = &.{
+            .{ "pkg/__init__.py", "from .sub.impl import sub\n" }, .{ "pkg/sub/__init__.py", "" }, .{ "pkg/sub/impl.py", def }, from,
+        } },
+        // CPython 3.15 defers the listed import, so `import pkg.sub` rebinds the name
+        // and the call raises. Earlier versions ignore the list and call the function.
+        .{ .name = "re-export from a lazy submodule", .call = "sub", .target = null, .files = &.{
+            .{ "pkg/__init__.py", "__lazy_modules__ = ['pkg.sub']\nfrom .sub import sub\n" },       .{ "pkg/sub.py", def },
+            .{ "reader.py", "import pkg.sub\nfrom pkg import sub\ndef go():\n    return sub()\n" },
+        } },
+        .{ .name = "stub submodule", .call = "sub", .target = "pkg/__init__.py:sub", .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub.pyi", "" }, from } },
+        .{ .name = "longer submodule name", .call = "sub", .target = "pkg/__init__.py:sub", .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg/sub2.py", "" }, from } },
+        .{ .name = "submodule of another package", .call = "sub", .target = "pkg/__init__.py:sub", .files = &.{ .{ "pkg/__init__.py", def }, .{ "pkg2/sub.py", "" }, from } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+}
+
+const PythonEdit = union(enum) { write: [2][]const u8, remove: []const u8, move: [2][]const u8 };
+const PythonStep = struct { edit: PythonEdit, target: ?[]const u8 };
+
+/// Applies each step to one index and to a copy of its files indexed afresh, and
+/// checks the target of the one call in `source` of `path` in both.
+fn expectPythonEdits(path: []const u8, source: []const u8, steps: []const PythonStep) !void {
+    const gpa = testing.allocator;
+    var tree = try Tree.init(gpa);
+    defer tree.deinit();
+    for (steps, 0..) |step, number| {
+        errdefer std.debug.print("python edit step: {d}\n", .{number});
+        switch (step.edit) {
+            .write => |file| try tree.write(file[0], file[1]),
+            .remove => |file| try tree.remove(file),
+            .move => |paths| try tree.move(paths[0], paths[1]),
+        }
+        _ = try tree.rescan();
+        var fresh_index = try semidx.Index.init(gpa, "tree");
+        defer fresh_index.deinit();
+        var found = try semidx.source.discovery.scanDir(gpa, testing.io, tree.tmp.dir, "tree", .{});
+        defer found.deinit();
+        _ = try fresh_index.applyScan(found);
+        for ([_]*semidx.Index{ &tree.index, &fresh_index }) |index| {
+            var snap = try index.publish();
+            defer snap.deinit();
+            const from = snap.findDefinition(path, source) orelse continue;
+            var facts = snap.relationships(.{ .kind = .calls, .source = from.id, .resolution = .fact });
+            const fact = facts.next();
+            if (step.target) |target| {
+                const entity = snap.entityById(fact.?.claim.relationship.target.entity).?;
+                try testing.expectEqualStrings(target, snap.unit(entity.identity.scope.unit).?.path);
+            } else try testing.expect(fact == null);
+        }
+    }
+}
+
+test "python package attribute edits reach their readers and match a fresh index" {
+    const ping = "def ping():\n    pass\n";
+    const conflict = "from . import sub\nfrom . import other as sub\n";
+    for ([_][]const u8{ "import pkg.sub as s\ndef go():\n    s.ping()\n", "import pkg.sub\ndef go():\n    pkg.sub.ping()\n" }) |reader| {
+        try expectPythonEdits("reader.py", "go", &.{
+            .{ .edit = .{ .write = .{ "reader.py", reader } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/other.py", ping } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/sub.py", ping } }, .target = "pkg/sub.py" },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", "" } }, .target = "pkg/sub.py" },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", conflict } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", "x = = 1\n" } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", "from . import sub\n" } }, .target = "pkg/sub.py" },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", conflict } }, .target = null },
+            .{ .edit = .{ .remove = "pkg/__init__.py" }, .target = "pkg/sub.py" },
+        });
+    }
+    // The submodule appears, goes away, moves in, and moves out under the package.
+    const def = "def sub():\n    pass\ndef go():\n    sub()\n";
+    inline for (.{ "reader.py", "pkg/__init__.py" }) |checked| {
+        try expectPythonEdits(checked, "go", &.{
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", def } }, .target = "pkg/__init__.py" },
+            .{ .edit = .{ .write = .{ "reader.py", "from pkg import sub\ndef go():\n    sub()\n" } }, .target = "pkg/__init__.py" },
+            .{ .edit = .{ .write = .{ "pkg/sub.py", "x = 1\n" } }, .target = null },
+            .{ .edit = .{ .remove = "pkg/sub.py" }, .target = "pkg/__init__.py" },
+            .{ .edit = .{ .write = .{ "pkg/sub/deep/x.py", "x = 1\n" } }, .target = null },
+            .{ .edit = .{ .move = .{ "pkg/sub/deep/x.py", "pkg/x.py" } }, .target = "pkg/__init__.py" },
+            .{ .edit = .{ .move = .{ "pkg/x.py", "pkg/sub.py" } }, .target = null },
+            .{ .edit = .{ .move = .{ "pkg/sub.py", "elsewhere.py" } }, .target = "pkg/__init__.py" },
+        });
+    }
+}
+
+test "python local binding edits hide and reveal a private module name" {
+    const f = "def _C__f():\n    pass\n";
+    const open = f ++ "class C:\n    def run(self, x):\n        __f()\n";
+    const hidden = f ++ "class C:\n    def run(self, _C__f):\n        __f()\n";
+    try expectPythonEdits("reader.py", "run", &.{
+        .{ .edit = .{ .write = .{ "reader.py", hidden } }, .target = null },
+        .{ .edit = .{ .write = .{ "reader.py", open } }, .target = "reader.py" },
+        .{ .edit = .{ .write = .{ "reader.py", hidden } }, .target = null },
+    });
+}
+
+test "python names that Unicode normalization may change are never facts" {
+    // U+212A KELVIN SIGN and `K` are one name to CPython.
+    const def = "def K():\n    pass\n";
+    const ping = "def ping():\n    pass\n";
+    const rebound = [_][2][]const u8{ .{ "pkg/K.py", ping }, .{ "pkg/other.py", ping }, .{ "pkg/__init__.py", "from . import K\nfrom . import other as \u{212a}\n" } };
+    const accent = "def \u{e9}():\n    pass\n";
+    const cases = [_]PythonCase{
+        .{ .name = "parameter", .source = "run", .call = "K", .target = null, .files = &.{.{ "reader.py", def ++ "def run(\u{212a}):\n    return K()\n" }} },
+        .{ .name = "second definition", .call = "K", .target = null, .files = &.{.{ "reader.py", def ++ "def \u{212a}():\n    pass\ndef go():\n    return K()\n" }} },
+        .{ .name = "global of another function", .call = "K", .target = null, .files = &.{.{ "reader.py", def ++ "def s():\n    global \u{212a}\n    \u{212a} = s\ndef go():\n    return K()\n" }} },
+        .{ .name = "second definition in the provider", .call = "K", .target = null, .files = &.{
+            .{ "p.py", def ++ "def \u{212a}():\n    pass\n" }, .{ "reader.py", "from p import K\ndef go():\n    return K()\n" },
+        } },
+        .{ .name = "package member under an alias", .call = "ping", .target = null, .files = &(rebound ++ .{.{ "reader.py", "import pkg.K as m\ndef go():\n    return m.ping()\n" }}) },
+        .{ .name = "package member", .call = "ping", .target = null, .files = &(rebound ++ .{.{ "reader.py", "import pkg.K\ndef go():\n    return pkg.K.ping()\n" }}) },
+        .{ .name = "package member through from", .call = "ping", .target = null, .files = &(rebound ++ .{.{ "reader.py", "from pkg import K\ndef go():\n    return K.ping()\n" }}) },
+        .{ .name = "decomposed accent", .source = "run", .call = "\u{e9}", .target = null, .files = &.{.{ "reader.py", accent ++ "def run(e\u{301}):\n    return \u{e9}()\n" }} },
+        .{ .name = "conjoining jamo", .source = "run", .call = "\u{ac00}", .target = null, .files = &.{.{ "reader.py", "def \u{ac00}():\n    pass\ndef run(\u{1100}\u{1161}):\n    return \u{ac00}()\n" }} },
+        // Names that normalization keeps, and text that is not a name.
+        .{ .name = "accent", .call = "\u{e9}", .target = "reader.py:\u{e9}", .files = &.{.{ "reader.py", accent ++ "def go():\n    return \u{e9}()\n" }} },
+        .{ .name = "cyrillic name of another unit", .call = "\u{434}\u{430}", .target = "p.py:\u{434}\u{430}", .files = &.{
+            .{ "p.py", "def \u{434}\u{430}():\n    pass\n" }, .{ "reader.py", "from p import \u{434}\u{430}\ndef go():\n    return \u{434}\u{430}()\n" },
+        } },
+        .{ .name = "comment and string", .call = "K", .target = "reader.py:K", .files = &.{.{ "reader.py", "# \u{212a}\nUNIT = '\u{212a}'\n" ++ def ++ "def go():\n    return K()\n" }} },
+        // A module path is compared as it is written on disk.
+        .{ .name = "module with an accent", .call = "ping", .target = "\u{e9}.py:ping", .files = &.{ .{ "\u{e9}.py", ping }, .{ "reader.py", "import \u{e9}\ndef go():\n    return \u{e9}.ping()\n" } } },
+        .{ .name = "package name beside a submodule with an accent", .call = "\u{e9}", .target = null, .files = &.{
+            .{ "pkg/__init__.py", accent }, .{ "pkg/\u{e9}.py", "" }, .{ "reader.py", "from pkg import \u{e9}\ndef go():\n    return \u{e9}()\n" },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+    try expectPythonEdits("reader.py", "run", &.{
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def run(\u{212a}):\n    K()\n" } }, .target = null },
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def run(k):\n    K()\n" } }, .target = "reader.py" },
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def run(\u{212a}):\n    K()\n" } }, .target = null },
+    });
+    try expectPythonEdits("reader.py", "go", &.{
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def go():\n    K()\n" } }, .target = "reader.py" },
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def \u{212a}():\n    pass\ndef go():\n    K()\n" } }, .target = null },
+        .{ .edit = .{ .write = .{ "reader.py", def ++ "def go():\n    K()\n" } }, .target = "reader.py" },
+    });
+    for ([_][]const u8{ "import pkg.K as m\ndef go():\n    m.ping()\n", "import pkg.K\ndef go():\n    pkg.K.ping()\n" }) |reader| {
+        try expectPythonEdits("reader.py", "go", &.{
+            .{ .edit = .{ .write = .{ "pkg/K.py", ping } }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/other.py", ping } }, .target = null },
+            .{ .edit = .{ .write = .{ "reader.py", reader } }, .target = "pkg/K.py" },
+            .{ .edit = .{ .write = rebound[2] }, .target = null },
+            .{ .edit = .{ .write = .{ "pkg/__init__.py", "from . import K\n" } }, .target = "pkg/K.py" },
+            .{ .edit = .{ .write = rebound[2] }, .target = null },
+        });
+    }
+}
+
+test "python type wrappers mean the stdlib name only where the annotation reads it" {
+    const head = "from typing import Optional, TypeAlias, Generic, TypeVar\nimport typing\nT = TypeVar('T')\nclass A: pass\nclass B: pass\nclass Hook:\n    def __class_getitem__(cls, i): return B\n";
+    const meta = "class M(type):\n    def __or__(cls, o): return B\nclass Own(metaclass=M): pass\n";
+    // In every null `target` CPython 3.12 and 3.14 annotate with another class, or raise.
+    const cases = [_]struct { name: []const u8, body: []const u8, target: ?[]const u8, typing: ?[]const u8 = null }{
+        .{ .name = "module Optional", .body = "class C:\n    def run(self) -> Optional[A]: pass\n", .target = "A" },
+        .{ .name = "typing.Optional", .body = "class C:\n    def run(self) -> typing.Optional[A]: pass\n", .target = "A" },
+        .{ .name = "class binding", .body = "class C:\n    Optional = Hook\n    def run(self) -> Optional[A]: pass\n", .target = null },
+        .{ .name = "class binding of the module", .body = "class C:\n    typing = Hook\n    def run(self) -> typing.Optional[A]: pass\n", .target = null },
+        .{ .name = "function type parameter", .body = "def run[Optional](x: Optional[A]): pass\n", .target = null },
+        .{ .name = "class type parameter", .body = "class C[Optional]:\n    def run(self) -> Optional[A]: pass\n", .target = null },
+        .{ .name = "private name of the module", .body = "from typing import Optional as __O\nclass C:\n    def run(self) -> __O[A]: pass\n", .target = null },
+        .{ .name = "private class binding", .body = "from typing import Optional as _C__O\nclass C:\n    __O = Hook\n    def run(self) -> _C__O[A]: pass\n", .target = null },
+        .{ .name = "alias reads the module", .body = "X: TypeAlias = Optional[A]\nclass C:\n    Optional = Hook\n    def run(self) -> X: pass\n", .target = "A" },
+        .{ .name = "local module named typing", .body = "class C:\n    def run(self) -> Optional[A]: pass\n", .target = null, .typing = "class Optional:\n    def __class_getitem__(cls, i): return i\n" },
+        // `A | None` asks the metaclass of `A`.
+        .{ .name = "plain union", .body = "def run(x: A | None): pass\n", .target = "A" },
+        .{ .name = "metaclass", .body = meta ++ "def run(x: Own | None): pass\n", .target = null },
+        .{ .name = "inherited metaclass", .body = meta ++ "class Sub(Own): pass\ndef run(x: None | Sub): pass\n", .target = null },
+        .{ .name = "metaclass under Optional", .body = meta ++ "def run(x: Optional[Own]): pass\n", .target = "Own" },
+        .{ .name = "unknown base", .body = "from elsewhere import Base\nclass Sub(Base): pass\ndef run(x: Sub | None): pass\n", .target = null },
+        .{ .name = "alias with a metaclass", .body = meta ++ "X: TypeAlias = Own\ndef run(x: X | None): pass\n", .target = null },
+        // A subscript on an alias asks the class behind it.
+        .{ .name = "subscripted alias", .body = "X: TypeAlias = Hook\ndef run(x: X[int]): pass\n", .target = null },
+        .{ .name = "subscripted generic alias", .body = "class Box(Generic[T]): pass\nX: TypeAlias = Box[T]\ndef run(x: X[int]): pass\n", .target = "Box" },
+        .{ .name = "subscripted alias statement", .body = "class Box(Generic[T]): pass\ntype X = Box\ndef run(x: X[int]): pass\n", .target = null },
+        .{ .name = "subscripted optional alias", .body = "class Box(Generic[T]): pass\nX: TypeAlias = Optional[Box]\ndef run(x: X[int]): pass\n", .target = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("python case: {s}\n", .{case.name});
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        const source = try std.mem.concat(testing.allocator, u8, &.{ head, case.body });
+        defer testing.allocator.free(source);
+        try tree.write("reader.py", source);
+        if (case.typing) |typing| try tree.write("typing.py", typing);
+        _ = try tree.rescan();
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const run = snap.findDefinition("reader.py", "run").?;
+        var facts = snap.relationships(.{ .kind = .references, .source = run.id, .resolution = .fact });
+        const fact = facts.next();
+        if (case.target) |target| {
+            try testing.expectEqualStrings(target, snap.entityById(fact.?.claim.relationship.target.entity).?.identity.name.?);
+            try testing.expect(facts.next() == null);
+        } else try testing.expect(fact == null);
+    }
+}
+
+test "python edits that shadow Optional remove the type reference and match a fresh index" {
+    const gpa = testing.allocator;
+    const head = "import typing\nfrom typing import Optional\nclass A: pass\nclass Hook: pass\n";
+    for ([_][3][]const u8{
+        .{ "class C:\n    def run(self) -> Optional[A]: pass\n", "class C:\n    Optional = Hook\n    def run(self) -> Optional[A]: pass\n", "class binding" },
+        .{ "class C:\n    def run(self) -> typing.Optional[A]: pass\n", "class C:\n    typing = Hook\n    def run(self) -> typing.Optional[A]: pass\n", "class binding of typing" },
+        .{ "def run(x: Optional[A]): pass\n", "def run[Optional](x: Optional[A]): pass\n", "type parameter" },
+        .{ "def run(x: typing.Optional[A]): pass\n", "def run[typing](x: typing.Optional[A]): pass\n", "type parameter typing" },
+    }) |edit| {
+        errdefer std.debug.print("python case: {s}\n", .{edit[2]});
+        var tree = try Tree.init(gpa);
+        defer tree.deinit();
+        for ([_]usize{ 0, 1, 0, 1 }) |step| {
+            const source = try std.mem.concat(gpa, u8, &.{ head, edit[step] });
+            defer gpa.free(source);
+            try tree.write("reader.py", source);
+            _ = try tree.rescan();
+            var fresh = try semidx.Index.init(gpa, "tree");
+            defer fresh.deinit();
+            var found = try semidx.source.discovery.scanDir(gpa, testing.io, tree.tmp.dir, "tree", .{});
+            defer found.deinit();
+            _ = try fresh.applyScan(found);
+            for ([_]*semidx.Index{ &tree.index, &fresh }) |index| {
+                var snap = try index.publish();
+                defer snap.deinit();
+                const target = snap.findDefinition("reader.py", "A").?;
+                const run = snap.findDefinition("reader.py", "run").?;
+                try testing.expectEqual(1 - step, snap.countRelationships(.{ .kind = .references, .source = run.id, .target = target.id, .resolution = .fact }));
+                try testing.expectEqual(1 - step, snap.countRelationships(.{ .kind = .references, .source = run.id }));
+            }
+        }
+    }
+}
+
+test "python stdlib decorators come from the stdlib and the scope that reads them" {
+    const cached = "from functools import cache\n@cache\ndef a():\n    pass\ndef go():\n    a()\n";
+    try expectPythonEdits("reader.py", "go", &.{
+        .{ .edit = .{ .write = .{ "reader.py", cached } }, .target = "reader.py" },
+        .{ .edit = .{ .write = .{ "functools.py", "def cache(f):\n    return print\n" } }, .target = null },
+        .{ .edit = .{ .move = .{ "functools.py", "other.py" } }, .target = "reader.py" },
+    });
+
+    // More classes than the binding list starts with, so it grows between them.
+    const gpa = testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    try source.appendSlice(gpa, "import abc\ndef keep(f):\n    return f\n");
+    for (0..40) |i| try source.print(gpa, "class C{d}:\n    @abc.abstractmethod\n    def kept{d}(self): pass\n    @staticmethod\n    def plain{d}(): pass\n", .{ i, i, i });
+    try source.appendSlice(gpa, "class S:\n    staticmethod = keep\n    @staticmethod\n    def shadowed(self): pass\n");
+    var tree = try Tree.init(gpa);
+    defer tree.deinit();
+    try tree.write("reader.py", source.items);
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const key = semidx.frontends.python_hierarchy.method_kind_key;
+    for (0..40) |i| {
+        var buffer: [16]u8 = undefined;
+        try testing.expectEqualStrings("instance", snap.findDefinition("reader.py", try std.fmt.bufPrint(&buffer, "kept{d}", .{i})).?.extension.get(key).?);
+        try testing.expectEqualStrings("staticmethod", snap.findDefinition("reader.py", try std.fmt.bufPrint(&buffer, "plain{d}", .{i})).?.extension.get(key).?);
+    }
+    try testing.expectEqualStrings("decorated_other", snap.findDefinition("reader.py", "shadowed").?.extension.get(key).?);
+}
+
+test "python import of a dotted module binds its root only when the module is there" {
+    const ping = "def ping():\n    pass\n";
+    const root = [2][]const u8{ "pkg/__init__.py", ping };
+    const reader = [2][]const u8{ "reader.py", "import pkg.sub\ndef go():\n    return pkg.ping()\n" };
+    const deep = [2][]const u8{ "reader.py", "import pkg.a.b\ndef go():\n    return pkg.ping()\n" };
+    const cases = [_]PythonCase{
+        .{ .name = "runtime submodule", .call = "ping", .target = "pkg/__init__.py:ping", .files = &.{ root, .{ "pkg/sub.py", "" }, reader } },
+        .{ .name = "namespace package", .call = "ping", .target = "pkg/__init__.py:ping", .files = &.{ root, .{ "pkg/sub/x.py", "" }, reader } },
+        // CPython loads the directory as a namespace package. Stubs are no runtime evidence.
+        .{ .name = "stub-only package", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub/__init__.pyi", "" }, reader } },
+        .{ .name = "directory of stubs", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub/x.pyi", "" }, reader } },
+        .{ .name = "from a submodule", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            root, .{ "pkg/sub.py", ping }, .{ "reader.py", "from pkg.sub import ping\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "stub only", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub.pyi", "" }, reader } },
+        // A regular package has its submodules in its own directory.
+        .{ .name = "submodule in the other source root", .call = "ping", .target = null, .files = &.{ root, .{ "src/pkg/sub.py", "" }, reader } },
+        .{ .name = "namespace package in the other source root", .call = "ping", .target = null, .files = &.{ root, .{ "src/pkg/sub/x.py", "" }, reader } },
+        .{ .name = "from a submodule in the other source root", .call = "ping", .target = null, .files = &.{
+            root, .{ "src/pkg/sub.py", ping }, .{ "reader.py", "from pkg.sub import ping\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "re-export of a submodule in the other source root", .call = "ping", .target = null, .files = &.{
+            root, .{ "src/pkg/sub.py", ping }, .{ "top.py", "from pkg.sub import ping\n" }, .{ "reader.py", "from top import ping\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "package and submodule under src", .call = "ping", .target = "src/pkg/__init__.py:ping", .files = &.{ .{ "src/pkg/__init__.py", ping }, .{ "src/pkg/sub.py", "" }, reader } },
+        .{ .name = "namespace package over both roots", .call = "ping", .target = "src/ns/b.py:ping", .files = &.{
+            .{ "ns/a.py", "" }, .{ "src/ns/b.py", ping }, .{ "reader.py", "import ns.a\nfrom ns.b import ping\ndef go():\n    return ping()\n" },
+        } },
+        .{ .name = "nothing indexed", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub2.py", "" }, reader } },
+        .{ .name = "unparsable submodule", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/sub.py", "x = = 1\n" }, reader } },
+        .{ .name = "stub-only leaf of a deeper path", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/a/__init__.py", "" }, .{ "pkg/a/b.pyi", "" }, deep } },
+        .{ .name = "unparsable middle package", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/a/__init__.py", "x = = 1\n" }, .{ "pkg/a/b.py", "" }, deep } },
+        .{ .name = "middle name is a module", .call = "ping", .target = null, .files = &.{ root, .{ "pkg/a.py", "" }, .{ "pkg/a/b.py", "" }, deep } },
+        .{ .name = "package name beside a directory of stubs", .call = "sub", .target = null, .files = &.{
+            .{ "pkg/__init__.py", "def sub():\n    pass\n" }, .{ "pkg/sub/x.pyi", "" }, .{ "reader.py", "import pkg.sub\ndef go():\n    return pkg.sub()\n" },
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+    try expectPythonEdits("reader.py", "go", &.{
+        .{ .edit = .{ .write = root }, .target = null },
+        .{ .edit = .{ .write = reader }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub.pyi", "" } }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub.py", "" } }, .target = "pkg/__init__.py" },
+        .{ .edit = .{ .write = .{ "pkg/sub.py", "x = = 1\n" } }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub.py", "x = 1\n" } }, .target = "pkg/__init__.py" },
+        .{ .edit = .{ .remove = "pkg/sub.py" }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub/deep/x.py", "x = 2\n" } }, .target = "pkg/__init__.py" },
+        .{ .edit = .{ .move = .{ "pkg/sub/deep/x.py", "x.py" } }, .target = null },
+        .{ .edit = .{ .move = .{ "pkg/sub.pyi", "pkg/sub/__init__.pyi" } }, .target = null },
+        .{ .edit = .{ .write = .{ "pkg/sub/__init__.py", "" } }, .target = "pkg/__init__.py" },
+    });
+}
+
+test "python from imports and re-exports give no fact through a package that does not parse" {
+    const ping = "def ping():\n    pass\n";
+    const sub = [2][]const u8{ "pkg/sub.py", ping };
+    const top = [2][]const u8{ "top.py", "from pkg.sub import ping\n" };
+    const direct = [2][]const u8{ "reader.py", "from pkg.sub import ping\ndef go():\n    return ping()\n" };
+    const relayed = [2][]const u8{ "reader.py", "from top import ping\ndef go():\n    return ping()\n" };
+    const broken = [2][]const u8{ "pkg/__init__.py", "x = = 1\n" };
+    // `from` takes the loaded submodule, whatever the initializer binds to its name.
+    const valid = [2][]const u8{ "pkg/__init__.py", "sub = object()\n" };
+    const middle = [_][2][]const u8{ .{ "pkg/__init__.py", "" }, .{ "pkg/a/__init__.py", "x = = 1\n" }, .{ "pkg/a/b.py", ping } };
+    const cases = [_]PythonCase{
+        .{ .name = "direct", .call = "ping", .target = null, .files = &.{ broken, sub, direct } },
+        .{ .name = "re-export", .call = "ping", .target = null, .files = &.{ broken, sub, top, relayed } },
+        .{ .name = "re-export of a re-export", .call = "ping", .target = null, .files = &.{
+            broken, sub, .{ "mid.py", "from pkg.sub import ping\n" }, .{ "top.py", "from mid import ping\n" }, relayed,
+        } },
+        .{ .name = "direct below a middle package", .call = "ping", .target = null, .files = &(middle ++ .{.{ "reader.py", "from pkg.a.b import ping\ndef go():\n    return ping()\n" }}) },
+        .{ .name = "re-export below a middle package", .call = "ping", .target = null, .files = &(middle ++ .{ .{ "top.py", "from pkg.a.b import ping\n" }, relayed }) },
+        .{ .name = "direct with a valid initializer", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{ valid, sub, direct } },
+        .{ .name = "re-export with a valid initializer", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{ valid, sub, top, relayed } },
+        // A stub is not loaded at run time.
+        .{ .name = "stub initializer that does not parse", .call = "ping", .target = "pkg/sub.py:ping", .files = &.{
+            .{ "pkg/__init__.pyi", "x = = 1\n" }, .{ "pkg/__init__.py", "" }, sub, direct,
+        } },
+    };
+    for (cases) |case| try expectPythonCase(case);
+
+    // Type lookups read the stubs and runtime lookups the `.py` units, each on its own.
+    const pairs = [_]struct { py: []const u8, pyi: []const u8, references: usize, calls: usize }{
+        .{ .py = "x = = 1\n", .pyi = "", .references = 1, .calls = 0 },
+        .{ .py = "", .pyi = "x = = 1\n", .references = 0, .calls = 1 },
+    };
+    for (pairs) |pair| {
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        try tree.write("pkg/__init__.py", pair.py);
+        try tree.write("pkg/__init__.pyi", pair.pyi);
+        try tree.write("pkg/sub.py", "class Box:\n    pass\ndef make():\n    return Box()\n");
+        try tree.write("pkg/sub.pyi", "class Box: ...\ndef make() -> Box: ...\n");
+        try tree.write("reader.py", "from pkg.sub import Box, make\ndef go(x: Box):\n    return make()\n");
+        _ = try tree.rescan();
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const go = snap.findDefinition("reader.py", "go").?;
+        const box = snap.findDefinition("pkg/sub.pyi", "Box").?;
+        const make = snap.findDefinition("pkg/sub.py", "make").?;
+        try testing.expectEqual(pair.references, snap.countRelationships(.{ .kind = .references, .source = go.id, .target = box.id, .resolution = .fact }));
+        try testing.expectEqual(pair.calls, snap.countRelationships(.{ .kind = .calls, .source = go.id, .target = make.id, .resolution = .fact }));
+        try testing.expectEqual(pair.calls, snap.countRelationships(.{ .kind = .calls, .source = go.id, .resolution = .fact }));
+    }
+
+    for ([_][2][]const u8{ direct, relayed }) |reader| {
+        try expectPythonEdits("reader.py", "go", &.{
+            .{ .edit = .{ .write = sub }, .target = null },
+            .{ .edit = .{ .write = top }, .target = null },
+            .{ .edit = .{ .write = valid }, .target = null },
+            .{ .edit = .{ .write = reader }, .target = "pkg/sub.py" },
+            .{ .edit = .{ .write = broken }, .target = null },
+            .{ .edit = .{ .write = valid }, .target = "pkg/sub.py" },
+        });
+    }
+}
+
+test "python 3.15 syntax that the pinned grammar lacks fails analysis and gives no fact" {
+    const def = "def ping():\n    pass\ndef go():\n    return ping()\n";
+    const cases = [_]struct { line: []const u8, parses: bool }{
+        .{ .line = "lazy import p\n", .parses = false },
+        .{ .line = "lazy from p import q\n", .parses = false },
+        .{ .line = "X = {**d for d in [{}]}\n", .parses = false },
+        .{ .line = "X = [*d for d in [[1]]]\n", .parses = true },
+        .{ .line = "__lazy_modules__ = ['p']\nimport p\n", .parses = true },
+        .{ .line = "lazy = 1\n", .parses = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("python case: {s}\n", .{case.line});
+        var tree = try Tree.init(testing.allocator);
+        defer tree.deinit();
+        const source = try std.mem.concat(testing.allocator, u8, &.{ case.line, def });
+        defer testing.allocator.free(source);
+        try tree.write("reader.py", source);
+        _ = try tree.rescan();
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        try testing.expectEqual(@as(usize, if (case.parses) 1 else 0), snap.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+        try testing.expectEqual(case.parses, snap.findDefinition("reader.py", "go") != null);
+    }
+}
+
+test "python stub-only modules keep type references and stub base classes" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("base.pyi", "class Base: ...\n");
+    try tree.write("c.pyi", "from base import Base\nclass C(Base):\n    @staticmethod\n    def make() -> int: ...\n");
+    try tree.write("reader.py", "from c import C\n\ndef go(x: C):\n    return C.make()\n");
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+    const go = snap.findDefinition("reader.py", "go").?;
+    const c = snap.findDefinition("c.pyi", "C").?;
+    const base = snap.findDefinition("base.pyi", "Base").?;
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = go.id, .target = c.id, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = c.id, .target = base.id, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{ .kind = .calls, .source = go.id, .resolution = .fact }));
+}
+
+test "an elixir tree resolves visible .ex modules, keeps duplicate modules unresolved, and invalidates dependents" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("lib/demo.ex",
+        \\defmodule Demo do
+        \\  def run(x) do
+        \\    local(x)
+        \\    Demo.Helper.compute(x)
+        \\    other_unit(x)
+        \\  end
+        \\
+        \\  defp local(x), do: x
+        \\end
+        \\
+    );
+    // A second unit declaring the same module name `Demo` must never resolve
+    // unqualified calls across units (ADR 003, ADR 016, ADR 019).
+    try tree.write("lib/demo_other.ex",
+        \\defmodule Demo do
+        \\  def other_unit(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("lib/helper.ex",
+        \\defmodule Demo.Helper do
+        \\  def compute(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("deps/plug/lib/plug.ex", "defmodule Plug do\n  def call(c), do: c\nend\n");
+    try tree.write("_build/dev/lib/demo.ex", "defmodule Built do\n  def f, do: :ok\nend\n");
+
+    const first = try tree.rescan();
+    try testing.expectEqual(@as(usize, 3), first.added);
+    try testing.expectEqual(@as(usize, 1), first.invalidated);
+    const baseline = tree.invocations();
+    try testing.expectEqual(@as(usize, 4), baseline);
+
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const run = before.findDefinition("lib/demo.ex", "run").?;
+    const local = before.findDefinition("lib/demo.ex", "local").?;
+    const other_unit = before.findDefinition("lib/demo_other.ex", "other_unit").?;
+    const compute = before.findDefinition("lib/helper.ex", "compute").?;
+    const helper_mod = before.findDefinition("lib/helper.ex", "Demo.Helper").?;
+
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = local.id,
+        .resolution = .fact,
+    }));
+    // Unqualified `other_unit(x)` stays unresolved across units, while remote
+    // `Demo.Helper.compute(x)` resolves to `lib/helper.ex`.
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = other_unit.id }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = compute.id,
+        .resolution = .fact,
+    }));
+    var other_calls = before.relationships(.{ .kind = .calls, .source = run.id, .designator = "other_unit" });
+    try testing.expect(!other_calls.next().?.resolution.isFact());
+    try testing.expectEqual(@as(usize, 0), before.countApproximateAssertions());
+
+    // Editing `lib/helper.ex` reanalyzes `lib/helper.ex` and its dependent
+    // `lib/demo.ex`, leaving `lib/demo_other.ex` untouched and preserving ids.
+    try tree.write("lib/helper.ex",
+        \\defmodule Demo.Helper do
+        \\  def compute(x), do: x + 1
+        \\end
+        \\
+    );
+    const second = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), second.changed);
+    try testing.expectEqual(@as(usize, 1), second.invalidated);
+    try testing.expectEqual(@as(usize, 2), second.unchanged);
+    try testing.expectEqual(baseline + 2, tree.invocations());
+
+    var after = try tree.index.publish();
+    defer after.deinit();
+    try testing.expectEqual(compute.id, after.findDefinition("lib/helper.ex", "compute").?.id);
+    try testing.expectEqual(run.id, after.findDefinition("lib/demo.ex", "run").?.id);
+    try testing.expectEqual(@as(usize, 1), after.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = compute.id,
+        .resolution = .fact,
+    }));
+
+    // A broken parse leaves previous claims in `lib/helper.ex` stale and
+    // downgrades `lib/demo.ex`'s cross-unit call back to unresolved.
+    try tree.write("lib/helper.ex", "defmodule Demo.Helper do\n  def compute(x\n");
+    _ = try tree.rescan();
+    var broken = try tree.index.publish();
+    defer broken.deinit();
+    try testing.expectEqual(@as(usize, 1), broken.countDiagnostics(.analysis_failed));
+    try testing.expect(broken.findDefinition("lib/helper.ex", "Demo.Helper") == null);
+    try testing.expectEqual(model.Freshness.stale, broken.entityFreshness(broken.entityById(helper_mod.id).?));
+    try testing.expectEqual(@as(usize, 0), broken.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = compute.id,
+        .resolution = .fact,
+    }));
+    var broken_remote = broken.relationships(.{ .kind = .calls, .source = run.id, .designator = "compute" });
+    try testing.expect(!broken_remote.next().?.resolution.isFact());
+}
+
+test "Kotlin Gradle-shaped indexing records same-type facts and never creates cross-file call dependencies" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    const main_path = "src/main/kotlin/demo/Main.kt";
+    const peer_path = "src/main/kotlin/demo/Peer.kt";
+    try tree.write(main_path,
+        \\package demo
+        \\fun top() = peer()
+        \\class Main {
+        \\    fun m() = 1
+        \\    fun pick(n: Int) = n
+        \\    fun run() = m() + this.m() + this.pick("x")
+        \\}
+        \\
+    );
+    try tree.write(peer_path,
+        \\package demo
+        \\fun m() = 20
+        \\fun Any.m() = 21
+        \\fun Any.pick(s: String) = s.length
+        \\fun peer() = 22
+        \\
+    );
+    try tree.write("build.gradle.kts", "plugins {}\n");
+    try tree.write(".gradle/cache/Generated.kt", "fun cached() = Unit\n");
+    try tree.write("build/generated/Generated.kt", "fun generated() = Unit\n");
+
+    const initial = try tree.rescan();
+    try testing.expectEqual(@as(usize, 2), initial.added);
+    const baseline = tree.invocations();
+    try testing.expectEqual(@as(usize, 2), baseline);
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const top = before.findDefinition(main_path, "top").?;
+    const run = before.findDefinition(main_path, "run").?;
+    const method = before.findDefinition(main_path, "m").?;
+    const peer = before.findDefinition(peer_path, "peer").?;
+    const peer_method = before.findDefinition(peer_path, "m").?;
+    const method_calls: semidx.core.Snapshot.RelationshipFilter = .{
+        .kind = .calls,
+        .source = run.id,
+        .target = method.id,
+        .resolution = .fact,
+    };
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(method_calls));
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = peer.id }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = peer_method.id }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = top.id,
+        .designator = "peer",
+        .resolution = .unresolved,
+    }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .designator = "pick",
+        .resolution = .unresolved,
+    }));
+    try testing.expectEqual(@as(usize, 0), before.countApproximateAssertions());
+
+    try tree.write(peer_path, "package demo\nfun peer() = 23\nfun Any.pick(s: String) = s.length + 1\n");
+    const edit = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), edit.changed);
+    try testing.expectEqual(@as(usize, 1), edit.unchanged);
+    try testing.expectEqual(baseline + 1, tree.invocations());
+    var after = try tree.index.publish();
+    defer after.deinit();
+    try testing.expectEqual(peer.id, after.findDefinition(peer_path, "peer").?.id);
+    try testing.expectEqual(@as(usize, 2), after.countRelationships(method_calls));
+
+    try tree.write(main_path, "package demo\nclass Main { fun run(\n");
+    _ = try tree.rescan();
+    var broken = try tree.index.publish();
+    defer broken.deinit();
+    try testing.expectEqual(@as(usize, 1), broken.countDiagnostics(.analysis_failed));
+    try testing.expect(broken.findDefinition(main_path, "run") == null);
+    try testing.expectEqual(@as(usize, 0), broken.countRelationships(method_calls));
+    var stale_calls = method_calls;
+    stale_calls.freshness = .stale;
+    try testing.expectEqual(@as(usize, 2), broken.countRelationships(stale_calls));
+}
+
+test "Kotlin computed callees publish unresolved calls with source evidence" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write("Main.kt",
+        \\fun run(callbacks: List<() -> Unit>, factory: () -> (() -> Unit)) {
+        \\    callbacks[0]()
+        \\    factory()()
+        \\}
+        \\
+    );
+
+    _ = try tree.rescan();
+    var snapshot = try tree.index.publish();
+    defer snapshot.deinit();
+    const run = snapshot.findDefinition("Main.kt", "run").?;
+    var calls = snapshot.relationships(.{
+        .source = run.id,
+        .kind = .calls,
+        .designator = "",
+    });
+    for ([_][]const u8{ "callbacks[0]", "factory()" }) |expected| {
+        const claim = calls.next() orelse return error.MissingComputedCall;
+        try testing.expectEqual(model.ResolutionCategory.unresolved, claim.resolution.category());
+        try expectDesignator(claim, .{ .name = "" }, expected);
+    }
+    try testing.expect(calls.next() == null);
+}
+
+test "Kotlin trailing-lambda edits withdraw the member fact and match a fresh index" {
+    const path = "Main.kt";
+    const plain = "class T {\n fun m() = 1\n fun run() = this.m()\n}\n";
+    const trailing = "class T {\n fun m() = 1\n fun run() = this.m() { other() }\n}\n";
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write(path, plain);
+    _ = try tree.rescan();
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const run = before.findDefinition(path, "run").?;
+    const method = before.findDefinition(path, "m").?;
+    const fact_filter: semidx.core.Snapshot.RelationshipFilter = .{
+        .kind = .calls,
+        .source = run.id,
+        .target = method.id,
+        .resolution = .fact,
+    };
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(fact_filter));
+
+    try tree.write(path, trailing);
+    _ = try tree.rescan();
+    var edited = try tree.index.publish();
+    defer edited.deinit();
+    try testing.expectEqual(run.id, edited.findDefinition(path, "run").?.id);
+    try testing.expectEqual(@as(usize, 0), edited.countRelationships(fact_filter));
+
+    var fresh = try Tree.init(testing.allocator);
+    defer fresh.deinit();
+    try fresh.write(path, trailing);
+    _ = try fresh.rescan();
+    var rebuilt = try fresh.index.publish();
+    defer rebuilt.deinit();
+    const rebuilt_run = rebuilt.findDefinition(path, "run").?;
+    var incremental_calls = edited.relationships(.{ .source = run.id, .kind = .calls });
+    var fresh_calls = rebuilt.relationships(.{ .source = rebuilt_run.id, .kind = .calls });
+    for ([_][]const u8{ "m", "other" }) |name| {
+        const incremental = incremental_calls.next().?;
+        const rebuilt_call = fresh_calls.next().?;
+        try expectDesignator(incremental, .{ .name = name }, name);
+        try expectDesignator(rebuilt_call, .{ .name = name }, name);
+        try testing.expectEqualDeep(rebuilt_call.evidence.?.range, incremental.evidence.?.range);
+        try testing.expectEqualStrings(rebuilt_call.resolution.unresolved.explanation, incremental.resolution.unresolved.explanation);
+    }
+    try testing.expect(incremental_calls.next() == null);
+    try testing.expect(fresh_calls.next() == null);
+
+    try tree.write(path, plain);
+    _ = try tree.rescan();
+    var restored = try tree.index.publish();
+    defer restored.deinit();
+    try testing.expectEqual(@as(usize, 1), restored.countRelationships(fact_filter));
+}
+
+test "Kotlin this-refinement edits withdraw facts across open, contract, final, and object forms and match a fresh index" {
+    const main_path = "src/main/kotlin/repro/A.kt";
+    const peer_path = "src/main/kotlin/repro/B.kt";
+    const peer_source =
+        \\package repro
+        \\import kotlin.contracts.ExperimentalContracts
+        \\import kotlin.contracts.contract
+        \\class Sub : OpenBase() {
+        \\    fun m(): String = "Sub"
+        \\}
+        \\interface I {
+        \\    fun m(): String
+        \\}
+        \\@OptIn(ExperimentalContracts::class)
+        \\fun OpenBase.isSub(): Boolean {
+        \\    contract { returns(true) implies (this@isSub is Sub) }
+        \\    return this is Sub
+        \\}
+        \\@OptIn(ExperimentalContracts::class)
+        \\fun Any.isI(): Boolean {
+        \\    contract { returns(true) implies (this@isI is I) }
+        \\    return this is I
+        \\}
+        \\@OptIn(ExperimentalContracts::class)
+        \\val Any.propUncond: Int
+        \\    get() {
+        \\        contract { returns() implies (this@propUncond is I) }
+        \\        return 1
+        \\    }
+        \\
+    ;
+    const plain_main =
+        \\package repro
+        \\open class OpenBase {
+        \\    private fun m(): String = "OpenBase"
+        \\    fun openBare(): String = m()
+        \\    fun openExplicit(): String = this.m()
+        \\    fun openContract(): String = m()
+        \\}
+        \\class FinalClass {
+        \\    private fun m(): Any = 1
+        \\    fun finalCast(): Any = m()
+        \\    fun finalContract(): Any = this.m()
+        \\    fun finalProp(): Any = m()
+        \\    fun finalPlain(): Any = m()
+        \\    fun finalPlainExplicit(): Any = this.m()
+        \\}
+        \\object Obj {
+        \\    private fun m(): Any = 1
+        \\    fun objCast(): Any = m()
+        \\    fun objContract(): Any = this.m()
+        \\    fun objPlain(): Any = m()
+        \\    fun objPlainExplicit(): Any = this.m()
+        \\}
+        \\
+    ;
+    const refined_main =
+        \\package repro
+        \\open class OpenBase {
+        \\    private fun m(): String = "OpenBase"
+        \\    fun openBare(): String = if (this is Sub) m() else "n/a"
+        \\    fun openExplicit(): String = if (this is Sub) this.m() else "n/a"
+        \\    fun openContract(): String = if (isSub()) m() else "n/a"
+        \\}
+        \\class FinalClass {
+        \\    private fun m(): Any = 1
+        \\    fun finalCast(): String {
+        \\        this as I
+        \\        return m()
+        \\    }
+        \\    fun finalContract(): String = if (this.isI()) this.m() else "n/a"
+        \\    fun finalProp(): String {
+        \\        val x = propUncond
+        \\        return m()
+        \\    }
+        \\    fun finalPlain(): Any = m()
+        \\    fun finalPlainExplicit(): Any = this.m()
+        \\}
+        \\object Obj {
+        \\    private fun m(): Any = 1
+        \\    fun objCast(): String {
+        \\        this as I
+        \\        return m()
+        \\    }
+        \\    fun objContract(): String = if (isI()) this.m() else "n/a"
+        \\    fun objPlain(): Any = m()
+        \\    fun objPlainExplicit(): Any = this.m()
+        \\}
+        \\
+    ;
+
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write(main_path, plain_main);
+    try tree.write(peer_path, peer_source);
+    _ = try tree.rescan();
+    var before = try tree.index.publish();
+    defer before.deinit();
+    try testing.expectEqual(@as(usize, 12), before.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+
+    const method_names = [_][]const u8{
+        "openBare",
+        "openExplicit",
+        "openContract",
+        "finalCast",
+        "finalContract",
+        "finalProp",
+        "finalPlain",
+        "finalPlainExplicit",
+        "objCast",
+        "objContract",
+        "objPlain",
+        "objPlainExplicit",
+    };
+    var saved_ids: [method_names.len]semidx.core.model.EntityId = undefined;
+    for (method_names, 0..) |name, idx| {
+        saved_ids[idx] = before.findDefinition(main_path, name).?.id;
+    }
+
+    try tree.write(main_path, refined_main);
+    const edit = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), edit.changed);
+    try testing.expectEqual(@as(usize, 1), edit.unchanged);
+    var edited = try tree.index.publish();
+    defer edited.deinit();
+
+    // Only the 4 plain controls stay facts; all 8 refined calls are unresolved.
+    try testing.expectEqual(@as(usize, 4), edited.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    for (method_names, 0..) |name, idx| {
+        try testing.expectEqual(saved_ids[idx], edited.findDefinition(main_path, name).?.id);
+    }
+
+    var fresh = try Tree.init(testing.allocator);
+    defer fresh.deinit();
+    try fresh.write(main_path, refined_main);
+    try fresh.write(peer_path, peer_source);
+    _ = try fresh.rescan();
+    var rebuilt = try fresh.index.publish();
+    defer rebuilt.deinit();
+
+    try testing.expectEqual(
+        rebuilt.countRelationships(.{ .kind = .calls, .resolution = .fact }),
+        edited.countRelationships(.{ .kind = .calls, .resolution = .fact }),
+    );
+    try testing.expectEqual(
+        rebuilt.countRelationships(.{ .kind = .calls, .resolution = .unresolved }),
+        edited.countRelationships(.{ .kind = .calls, .resolution = .unresolved }),
+    );
+
+    for (method_names) |name| {
+        const inc_def = edited.findDefinition(main_path, name).?;
+        const fresh_def = rebuilt.findDefinition(main_path, name).?;
+        var inc_calls = edited.relationships(.{ .source = inc_def.id, .kind = .calls });
+        var fresh_calls = rebuilt.relationships(.{ .source = fresh_def.id, .kind = .calls });
+        while (inc_calls.next()) |inc_call| {
+            const fresh_call = fresh_calls.next() orelse return error.MissingFreshCall;
+            try testing.expectEqual(fresh_call.resolution.category(), inc_call.resolution.category());
+            try testing.expectEqualDeep(fresh_call.evidence.?.range, inc_call.evidence.?.range);
+            switch (inc_call.resolution) {
+                .fact => {
+                    const inc_target = edited.entityById(inc_call.claim.relationship.target.entity).?;
+                    const fresh_target = rebuilt.entityById(fresh_call.claim.relationship.target.entity).?;
+                    try testing.expectEqualStrings(fresh_target.identity.name.?, inc_target.identity.name.?);
+                    try testing.expectEqualStrings(fresh_target.identity.container_path[0], inc_target.identity.container_path[0]);
+                },
+                .unresolved => |u| {
+                    try testing.expectEqualStrings(
+                        fresh_call.claim.relationship.target.designator.name,
+                        inc_call.claim.relationship.target.designator.name,
+                    );
+                    try testing.expectEqualStrings(fresh_call.resolution.unresolved.explanation, u.explanation);
+                },
+                .approximate => return error.UnexpectedApproximateAssertion,
+            }
+        }
+        try testing.expect(fresh_calls.next() == null);
+    }
+
+    // Restoring plain calls brings all 12 facts back with identical method identities.
+    try tree.write(main_path, plain_main);
+    _ = try tree.rescan();
+    var restored = try tree.index.publish();
+    defer restored.deinit();
+    try testing.expectEqual(@as(usize, 12), restored.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    for (method_names, 0..) |name, idx| {
+        try testing.expectEqual(saved_ids[idx], restored.findDefinition(main_path, name).?.id);
+    }
+}
+
+test "Kotlin local annotation edits preserve unresolved calls and match a fresh index" {
+    const path = "src/main/kotlin/annot/Sample.kt";
+    const plain =
+        \\package annot
+        \\annotation class Marker(val labels: Array<String>)
+        \\class Sample {
+        \\    fun m(): Int = 1
+        \\    fun localVal(): Int {
+        \\        val x = 1
+        \\        return x + m()
+        \\    }
+        \\    fun whenVal(): Int = when (val x = 1) {
+        \\        1 -> x + m()
+        \\        else -> 0
+        \\    }
+        \\}
+        \\
+    ;
+    const annotated =
+        \\package annot
+        \\annotation class Marker(val labels: Array<String>)
+        \\class Sample {
+        \\    fun m(): Int = 1
+        \\    fun localVal(): Int {
+        \\        @Marker(arrayOf("x"))
+        \\        val x = 1
+        \\        return x + m()
+        \\    }
+        \\    fun whenVal(): Int = when (@Marker(arrayOf("x")) val x = 1) {
+        \\        1 -> x + m()
+        \\        else -> 0
+        \\    }
+        \\}
+        \\
+    ;
+
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.write(path, plain);
+    _ = try tree.rescan();
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const local_id = before.findDefinition(path, "localVal").?.id;
+    const when_id = before.findDefinition(path, "whenVal").?.id;
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .resolution = .unresolved }));
+
+    try tree.write(path, annotated);
+    _ = try tree.rescan();
+    var edited = try tree.index.publish();
+    defer edited.deinit();
+    try testing.expectEqual(local_id, edited.findDefinition(path, "localVal").?.id);
+    try testing.expectEqual(when_id, edited.findDefinition(path, "whenVal").?.id);
+    try testing.expectEqual(@as(usize, 2), edited.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 2), edited.countRelationships(.{ .kind = .calls, .designator = "arrayOf", .resolution = .unresolved }));
+
+    var fresh = try Tree.init(testing.allocator);
+    defer fresh.deinit();
+    try fresh.write(path, annotated);
+    _ = try fresh.rescan();
+    var rebuilt = try fresh.index.publish();
+    defer rebuilt.deinit();
+    for ([_][]const u8{ "localVal", "whenVal" }) |name| {
+        var inc_calls = edited.relationships(.{ .source = edited.findDefinition(path, name).?.id, .kind = .calls });
+        var fresh_calls = rebuilt.relationships(.{ .source = rebuilt.findDefinition(path, name).?.id, .kind = .calls });
+        while (inc_calls.next()) |inc_call| {
+            const fresh_call = fresh_calls.next() orelse return error.MissingFreshCall;
+            try testing.expectEqual(fresh_call.resolution.category(), inc_call.resolution.category());
+            try testing.expectEqualDeep(fresh_call.evidence.?.range, inc_call.evidence.?.range);
+            if (inc_call.resolution == .unresolved) {
+                try testing.expectEqualStrings(
+                    fresh_call.claim.relationship.target.designator.name,
+                    inc_call.claim.relationship.target.designator.name,
+                );
+                try testing.expectEqualStrings(
+                    fresh_call.resolution.unresolved.explanation,
+                    inc_call.resolution.unresolved.explanation,
+                );
+            }
+        }
+        try testing.expect(fresh_calls.next() == null);
+    }
+
+    try tree.write(path, plain);
+    _ = try tree.rescan();
+    var restored = try tree.index.publish();
+    defer restored.deinit();
+    try testing.expectEqual(@as(usize, 2), restored.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), restored.countRelationships(.{ .kind = .calls, .resolution = .unresolved }));
+}
+
+test "elixir Mix visibility keeps main/test, .exs, and umbrella boundaries honest" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/repo.ex",
+        \\defmodule App.Repo do
+        \\  def fetch(id), do: id
+        \\  def list(limit \\ 10), do: limit
+        \\end
+        \\
+    );
+    try tree.write("lib/service.ex",
+        \\defmodule App.Service do
+        \\  alias App.Repo
+        \\  import App.Repo, only: [list: 0]
+        \\
+        \\  defdelegate get(id), to: Repo, as: :fetch
+        \\
+        \\  def run(id) do
+        \\    Repo.fetch(id)
+        \\    list()
+        \\    App.Factory.build(id)
+        \\    App.ScriptMock.mock(id)
+        \\  end
+        \\end
+        \\
+    );
+    try tree.write("test/support/factory.ex",
+        \\defmodule App.Factory do
+        \\  def build(id), do: {:user, id}
+        \\end
+        \\
+    );
+    try tree.write("test/mock.exs",
+        \\defmodule App.ScriptMock do
+        \\  def mock(id), do: id
+        \\end
+        \\
+    );
+    try tree.write("test/service_test.exs",
+        \\defmodule App.ServiceTest do
+        \\  use ExUnit.Case, async: true
+        \\  alias App.{Factory, Service}
+        \\
+        \\  def check(id) do
+        \\    Service.get(id)
+        \\    Factory.build(id)
+        \\  end
+        \\end
+        \\
+    );
+    try tree.write("apps/alpha/lib/alpha.ex",
+        \\defmodule Alpha do
+        \\  def call_beta(x), do: Beta.work(x)
+        \\end
+        \\
+    );
+    try tree.write("apps/beta/lib/beta.ex",
+        \\defmodule Beta do
+        \\  def work(x), do: x
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+    var snap = try tree.index.publish();
+    defer snap.deinit();
+
+    const fetch = snap.findDefinition("lib/repo.ex", "fetch").?;
+    const list = snap.findDefinition("lib/repo.ex", "list").?;
+    const get_del = snap.findDefinition("lib/service.ex", "get").?;
+    const run = snap.findDefinition("lib/service.ex", "run").?;
+    const build_factory = snap.findDefinition("test/support/factory.ex", "build").?;
+    const mock_fn = snap.findDefinition("test/mock.exs", "mock").?;
+    const check = snap.findDefinition("test/service_test.exs", "check").?;
+    const call_beta = snap.findDefinition("apps/alpha/lib/alpha.ex", "call_beta").?;
+    const beta_work = snap.findDefinition("apps/beta/lib/beta.ex", "work").?;
+
+    // `lib/service.ex` -> `lib/repo.ex` resolves alias remote, `import ..., only:`, and `defdelegate`.
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = get_del.id,
+        .target = fetch.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = fetch.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = list.id,
+        .resolution = .fact,
+    }));
+
+    // `lib/service.ex` cannot resolve into `test/support/factory.ex` or `.exs` script `test/mock.exs`.
+    try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = build_factory.id,
+    }));
+    var out_of_scope_it = snap.relationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .designator = "build",
+        .resolution = .unresolved,
+    });
+    const out_of_scope_call = out_of_scope_it.next().?;
+    try testing.expect(std.mem.indexOf(u8, out_of_scope_call.resolution.unresolved.explanation, "Mix visibility scope") != null);
+    try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+        .kind = .calls,
+        .source = run.id,
+        .target = mock_fn.id,
+    }));
+
+    // `test/service_test.exs` CAN resolve both `lib/service.ex` and `test/support/factory.ex`.
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = check.id,
+        .target = get_del.id,
+        .resolution = .fact,
+    }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = check.id,
+        .target = build_factory.id,
+        .resolution = .fact,
+    }));
+
+    // Umbrella siblings `apps/alpha` and `apps/beta` are isolated without `mix.exs` reading.
+    try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+        .kind = .calls,
+        .source = call_beta.id,
+        .target = beta_work.id,
+    }));
+    try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+        .kind = .calls,
+        .source = call_beta.id,
+        .designator = "work",
+        .resolution = .unresolved,
+    }));
+}
+
+test "elixir Upkeep reader hints bound reanalyses on edits, late providers, duplicates, and moves" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/provider.ex",
+        \\defmodule Core.Provider do
+        \\  def stable(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("lib/resolved_caller.ex",
+        \\defmodule Core.ResolvedCaller do
+        \\  def call_stable(x), do: Core.Provider.stable(x)
+        \\end
+        \\
+    );
+    try tree.write("lib/unresolved_caller.ex",
+        \\defmodule Core.UnresolvedCaller do
+        \\  def call_missing(x), do: Core.Provider.missing(x)
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+
+    // 1. Editing the body of `stable/1` reanalyzes `lib/provider.ex` and its
+    // resolved dependent `lib/resolved_caller.ex`, WITHOUT reanalyzing
+    // `lib/unresolved_caller.ex` (which only asked about `missing`).
+    try tree.write("lib/provider.ex",
+        \\defmodule Core.Provider do
+        \\  def stable(x), do: x + 1
+        \\end
+        \\
+    );
+    const body_edit = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), body_edit.changed);
+    try testing.expectEqual(@as(usize, 1), body_edit.invalidated);
+    try testing.expectEqual(@as(usize, 2), body_edit.analyzed);
+
+    // 2. Adding `def missing(x)` wakes `lib/unresolved_caller.ex` via its
+    // `(Core.Provider, missing)` reader hint and upgrades `unresolved -> fact`.
+    try tree.write("lib/provider.ex",
+        \\defmodule Core.Provider do
+        \\  def stable(x), do: x + 1
+        \\  def missing(x), do: x * 2
+        \\end
+        \\
+    );
+    const add_fn = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), add_fn.changed);
+    try testing.expectEqual(@as(usize, 2), add_fn.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_missing = snap.findDefinition("lib/unresolved_caller.ex", "call_missing").?;
+        const missing_def = snap.findDefinition("lib/provider.ex", "missing").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_missing.id,
+            .target = missing_def.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 3. Introducing a duplicate `defmodule Core.Provider` in a third `.ex`
+    // unit wakes both callers via the module-level aspect and downgrades their
+    // cross-unit calls to `unresolved`.
+    try tree.write("lib/provider_dup.ex",
+        \\defmodule Core.Provider do
+        \\  def stable(x), do: x
+        \\  def missing(x), do: x
+        \\end
+        \\
+    );
+    const dup_added = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), dup_added.added);
+    try testing.expectEqual(@as(usize, 2), dup_added.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_stable = snap.findDefinition("lib/resolved_caller.ex", "call_stable").?;
+        const call_missing = snap.findDefinition("lib/unresolved_caller.ex", "call_missing").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_stable.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_missing.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 4. Relocating `lib/provider_dup.ex` into `test/support/provider_dup.ex`
+    // removes the ambiguity for `lib/` callers (`main` cannot see `test`),
+    // restoring both `CALLS` facts!
+    try tree.move("lib/provider_dup.ex", "test/support/provider_dup.ex");
+    const moved_to_test = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), moved_to_test.renamed);
+    try testing.expectEqual(@as(usize, 2), moved_to_test.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_stable = snap.findDefinition("lib/resolved_caller.ex", "call_stable").?;
+        const stable_def = snap.findDefinition("lib/provider.ex", "stable").?;
+        const call_missing = snap.findDefinition("lib/unresolved_caller.ex", "call_missing").?;
+        const missing_def = snap.findDefinition("lib/provider.ex", "missing").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_stable.id,
+            .target = stable_def.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_missing.id,
+            .target = missing_def.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 5. Moving `lib/provider.ex` itself into `test/support/provider.ex`
+    // puts all providers out of `main` scope, downgrading `lib/` callers to
+    // `unresolved` again; removing the duplicate and moving `provider.ex` back
+    // to `lib/provider.ex` restores them.
+    try tree.remove("test/support/provider_dup.ex");
+    try tree.move("lib/provider.ex", "test/support/provider.ex");
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_stable = snap.findDefinition("lib/resolved_caller.ex", "call_stable").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_stable.id,
+            .resolution = .fact,
+        }));
+    }
+    try tree.move("test/support/provider.ex", "lib/provider.ex");
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const call_stable = snap.findDefinition("lib/resolved_caller.ex", "call_stable").?;
+        const stable_def = snap.findDefinition("lib/provider.ex", "stable").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = call_stable.id,
+            .target = stable_def.id,
+            .resolution = .fact,
+        }));
+    }
+}
+
+test "elixir Upkeep maintains cross-unit ExUnit test callers and open-import providers across edits" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/helpers.ex",
+        \\defmodule App.Helpers do
+        \\  def format(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("lib/service.ex",
+        \\defmodule App.Service do
+        \\  import App.Helpers
+        \\
+        \\  def local_only(x), do: x
+        \\  defp step(x), do: x
+        \\
+        \\  def run(x) do
+        \\    y = x |> format() |> step()
+        \\    local_only(y)
+        \\  end
+        \\end
+        \\
+    );
+    try tree.write("lib/future_importer.ex",
+        \\defmodule App.FutureImporter do
+        \\  import App.FutureHelpers
+        \\  def go(x), do: wanted(x)
+        \\end
+        \\
+    );
+    try tree.write("test/service_test.exs",
+        \\defmodule App.ServiceTest do
+        \\  use ExUnit.Case, async: true
+        \\  alias App.Service
+        \\
+        \\  describe "run/1" do
+        \\    test "formats via open import" do
+        \\      assert Service.run(1) == 1
+        \\    end
+        \\  end
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const fmt = snap.findDefinition("lib/helpers.ex", "format").?;
+        const run = snap.findDefinition("lib/service.ex", "run").?;
+        const step = snap.findDefinition("lib/service.ex", "step").?;
+        const local_only = snap.findDefinition("lib/service.ex", "local_only").?;
+        const ex_test = snap.findDefinition("test/service_test.exs", "test run/1 formats via open import").?;
+
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = ex_test.id,
+            .target = run.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = fmt.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = step.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = local_only.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 1. Adding `lib/future_helpers.ex` wakes `lib/future_importer.ex` (without
+    // touching `lib/service.ex` or `test/service_test.exs`) and upgrades `wanted(x)`.
+    try tree.write("lib/future_helpers.ex",
+        \\defmodule App.FutureHelpers do
+        \\  def wanted(x), do: x + 1
+        \\end
+        \\
+    );
+    const future_added = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), future_added.added);
+    try testing.expectEqual(@as(usize, 1), future_added.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const go = snap.findDefinition("lib/future_importer.ex", "go").?;
+        const wanted = snap.findDefinition("lib/future_helpers.ex", "wanted").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = go.id,
+            .target = wanted.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 2. Adding `def local_only(x)` to `App.Helpers` introduces a local-vs-import
+    // compile conflict in `App.Service.run/1`, downgrading `local_only(y)` to unresolved!
+    try tree.write("lib/helpers.ex",
+        \\defmodule App.Helpers do
+        \\  def format(x), do: x
+        \\  def local_only(x), do: x
+        \\end
+        \\
+    );
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const run = snap.findDefinition("lib/service.ex", "run").?;
+        const local_only = snap.findDefinition("lib/service.ex", "local_only").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = local_only.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 3. Adding an untrusted `use UnknownMacro` to `App.Helpers` opens its exports,
+    // downgrading open-import `format` and `|>` pipe calls in `App.Service.run/1`!
+    try tree.write("lib/helpers.ex",
+        \\defmodule App.Helpers do
+        \\  def format(x), do: x
+        \\  use UnknownMacro
+        \\end
+        \\
+    );
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const run = snap.findDefinition("lib/service.ex", "run").?;
+        const step = snap.findDefinition("lib/service.ex", "step").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .calls,
+            .source = run.id,
+            .target = step.id,
+            .resolution = .fact,
+        }));
+    }
+}
+
+test "elixir Upkeep maintains cross-unit captures, %Struct{} references, and defprotocol/defimpl across edits" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/serializable.ex",
+        \\defprotocol App.Serializable do
+        \\  def encode(value)
+        \\end
+        \\
+    );
+    try tree.write("lib/user.ex",
+        \\defmodule App.User do
+        \\  defstruct [:id, :name]
+        \\  defguard valid_id?(id) when is_integer(id) and id > 0
+        \\  def label(u), do: u.name
+        \\end
+        \\
+    );
+    try tree.write("lib/draft.ex",
+        \\defmodule App.Draft do
+        \\  def empty, do: :none
+        \\end
+        \\
+    );
+    try tree.write("lib/user_impl.ex",
+        \\defimpl App.Serializable, for: App.User do
+        \\  def encode(u), do: App.User.label(u)
+        \\end
+        \\
+        \\defimpl App.FutureProto, for: App.User do
+        \\  def render(u), do: u
+        \\end
+        \\
+    );
+    try tree.write("lib/service.ex",
+        \\defmodule App.Service do
+        \\  alias App.{Draft, Serializable, User}
+        \\  require User
+        \\
+        \\  def build(id, name) when User.valid_id?(id) do
+        \\    u = %User{id: id, name: name}
+        \\    _ = %Draft{}
+        \\    {Serializable.encode(u), &User.label/1, &User.valid_id?/1, &Serializable.encode/1}
+        \\  end
+        \\end
+        \\
+    );
+    try tree.write("test/user_test.exs",
+        \\defmodule App.UserTest do
+        \\  use ExUnit.Case, async: true
+        \\  alias App.{Service, User}
+        \\
+        \\  test "builds user struct" do
+        \\    assert {%User{}, _, _, _} = elem(Service.build(1, "Ada"), 0) |> then(&{&1, 1, 2, 3})
+        \\  end
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const proto = snap.findDefinition("lib/serializable.ex", "App.Serializable").?;
+        const proto_encode = snap.findDefinition("lib/serializable.ex", "encode").?;
+        const user_mod = snap.findDefinition("lib/user.ex", "App.User").?;
+        const valid_id = snap.findDefinition("lib/user.ex", "valid_id?").?;
+        const label = snap.findDefinition("lib/user.ex", "label").?;
+        const draft_mod = snap.findDefinition("lib/draft.ex", "App.Draft").?;
+        const user_impl = snap.findDefinition("lib/user_impl.ex", "App.Serializable.App.User").?;
+        const future_impl = snap.findDefinition("lib/user_impl.ex", "App.FutureProto.App.User").?;
+        const impl_encode = snap.findDefinition("lib/user_impl.ex", "encode").?;
+        const build = snap.findDefinition("lib/service.ex", "build").?;
+        const user_test = snap.findDefinition("test/user_test.exs", "test builds user struct").?;
+
+        // Cross-unit `defimpl` -> `defprotocol` and `defmodule` `REFERENCES` facts!
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = user_impl.id,
+            .target = proto.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = user_impl.id,
+            .target = user_mod.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .calls,
+            .source = impl_encode.id,
+            .target = label.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = future_impl.id,
+            .designator = "App.FutureProto",
+            .resolution = .unresolved,
+        }));
+
+        // `Service.build/2` resolves guard call, protocol call, `%User{}`, and all 3 captures, while `%Draft{}` stays unresolved!
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = build.id, .target = valid_id.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = build.id, .target = proto_encode.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = user_mod.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = draft_mod.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = label.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = valid_id.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = build.id, .target = proto_encode.id, .resolution = .fact }));
+
+        // `test/user_test.exs` resolves both `Service.build/2` (`CALLS`) and `%User{}` (`REFERENCES`)!
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .calls, .source = user_test.id, .target = build.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = user_test.id, .target = user_mod.id, .resolution = .fact }));
+    }
+
+    // 1. Adding `defstruct [:body]` to `lib/draft.ex` wakes `lib/service.ex` via
+    // `(App.Draft, "")` module reader hint and upgrades `%Draft{}` to a `REFERENCES` fact!
+    try tree.write("lib/draft.ex",
+        \\defmodule App.Draft do
+        \\  defstruct [:body]
+        \\  def empty, do: :none
+        \\end
+        \\
+    );
+    const draft_upgraded = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), draft_upgraded.changed);
+    try testing.expectEqual(@as(usize, 1), draft_upgraded.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const draft_mod = snap.findDefinition("lib/draft.ex", "App.Draft").?;
+        const build = snap.findDefinition("lib/service.ex", "build").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = build.id,
+            .target = draft_mod.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 2. Adding `lib/future_proto.ex` wakes `lib/user_impl.ex` and upgrades `defimpl App.FutureProto`!
+    try tree.write("lib/future_proto.ex",
+        \\defprotocol App.FutureProto do
+        \\  def render(x)
+        \\end
+        \\
+    );
+    const proto_added = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), proto_added.added);
+    try testing.expectEqual(@as(usize, 1), proto_added.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const future_proto = snap.findDefinition("lib/future_proto.ex", "App.FutureProto").?;
+        const future_impl = snap.findDefinition("lib/user_impl.ex", "App.FutureProto.App.User").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = future_impl.id,
+            .target = future_proto.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 3. Removing `defstruct` from `lib/draft.ex` downgrades `%Draft{}` back to `unresolved`!
+    try tree.write("lib/draft.ex",
+        \\defmodule App.Draft do
+        \\  def empty, do: :none
+        \\end
+        \\
+    );
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const draft_mod = snap.findDefinition("lib/draft.ex", "App.Draft").?;
+        const build = snap.findDefinition("lib/service.ex", "build").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .references,
+            .source = build.id,
+            .target = draft_mod.id,
+            .resolution = .fact,
+        }));
+    }
+}
+
+test "elixir Upkeep maintains cross-unit @behaviour and multi-target defimpl REFERENCES across edits and moves" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+
+    try tree.write("lib/protocol.ex",
+        \\defprotocol App.Display do
+        \\  def render(x)
+        \\end
+        \\
+    );
+    try tree.write("lib/models.ex",
+        \\defmodule App.Alpha do
+        \\  defstruct [:id]
+        \\end
+        \\
+        \\defmodule App.Beta do
+        \\  defstruct [:id]
+        \\end
+        \\
+    );
+    try tree.write("lib/multi_impl.ex",
+        \\defimpl App.Display, for: [App.Alpha, App.Beta, Atom] do
+        \\  def render(x), do: x
+        \\end
+        \\
+    );
+    try tree.write("lib/worker.ex",
+        \\defmodule App.Worker do
+        \\  alias App.Store
+        \\  @behaviour Store
+        \\  def fetch(k), do: k
+        \\end
+        \\
+    );
+
+    _ = try tree.rescan();
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+
+        const proto = snap.findDefinition("lib/protocol.ex", "App.Display").?;
+        const alpha = snap.findDefinition("lib/models.ex", "App.Alpha").?;
+        const beta = snap.findDefinition("lib/models.ex", "App.Beta").?;
+        const alpha_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.App.Alpha").?;
+        const beta_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.App.Beta").?;
+        const atom_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.Atom").?;
+        const worker = snap.findDefinition("lib/worker.ex", "App.Worker").?;
+
+        // Multi-target cross-unit `defimpl` references `defprotocol` and each non-builtin target `defmodule`!
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = alpha_impl.id, .target = proto.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = alpha_impl.id, .target = alpha.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = beta_impl.id, .target = proto.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = beta_impl.id, .target = beta.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = atom_impl.id, .target = proto.id, .resolution = .fact }));
+
+        // `@behaviour Store` starts unresolved before `lib/store.ex` exists.
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = worker.id,
+            .designator = "Store",
+            .resolution = .unresolved,
+        }));
+    }
+
+    // 1. Adding `lib/store.ex` wakes `lib/worker.ex` via `(App.Store, "")` hint and resolves `@behaviour Store`!
+    try tree.write("lib/store.ex",
+        \\defmodule App.Store do
+        \\  def marker, do: :ok
+        \\end
+        \\
+    );
+    const store_added = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), store_added.added);
+    try testing.expectEqual(@as(usize, 1), store_added.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const store = snap.findDefinition("lib/store.ex", "App.Store").?;
+        const worker = snap.findDefinition("lib/worker.ex", "App.Worker").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = worker.id,
+            .target = store.id,
+            .resolution = .fact,
+        }));
+    }
+
+    // 2. Moving `lib/store.ex` into `test/support/store.ex` (outside `lib/` Mix visibility) downgrades `@behaviour Store`!
+    try tree.remove("lib/store.ex");
+    try tree.write("test/support/store.ex",
+        \\defmodule App.Store do
+        \\  def marker, do: :ok
+        \\end
+        \\
+    );
+    const store_moved = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), store_moved.renamed);
+    try testing.expectEqual(@as(usize, 1), store_moved.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const store = snap.findDefinition("test/support/store.ex", "App.Store").?;
+        const worker = snap.findDefinition("lib/worker.ex", "App.Worker").?;
+        try testing.expectEqual(@as(usize, 0), snap.countRelationships(.{
+            .kind = .references,
+            .source = worker.id,
+            .target = store.id,
+            .resolution = .fact,
+        }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{
+            .kind = .references,
+            .source = worker.id,
+            .designator = "Store",
+            .resolution = .unresolved,
+        }));
+    }
+
+    // 3. Removing `App.Beta` from `lib/models.ex` wakes `lib/multi_impl.ex`, keeping `App.Alpha` resolved and downgrading `App.Beta`!
+    try tree.write("lib/models.ex",
+        \\defmodule App.Alpha do
+        \\  defstruct [:id]
+        \\end
+        \\
+    );
+    const beta_removed = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), beta_removed.changed);
+    try testing.expectEqual(@as(usize, 1), beta_removed.invalidated);
+    {
+        var snap = try tree.index.publish();
+        defer snap.deinit();
+        const alpha = snap.findDefinition("lib/models.ex", "App.Alpha").?;
+        const alpha_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.App.Alpha").?;
+        const beta_impl = snap.findDefinition("lib/multi_impl.ex", "App.Display.App.Beta").?;
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = alpha_impl.id, .target = alpha.id, .resolution = .fact }));
+        try testing.expectEqual(@as(usize, 1), snap.countRelationships(.{ .kind = .references, .source = beta_impl.id, .designator = "App.Beta", .resolution = .unresolved }));
+    }
+}
+
+test "Swift SwiftPM-shaped indexing records closed-type facts and never resolves calls across files" {
+    var tree = try Tree.init(testing.allocator);
+    defer tree.deinit();
+    const main_path = "Sources/Demo/Main.swift";
+    const peer_path = "Sources/Demo/Peer.swift";
+    try tree.write(main_path,
+        \\func top() { peer() }
+        \\private struct Box {
+        \\    func pick(_ n: Int) -> String { "member" }
+        \\    func run() -> String { _ = self.pick(1); return pick(2) }
+        \\}
+        \\struct Open {
+        \\    func helper() {}
+        \\    func go() { helper() }
+        \\}
+        \\
+    );
+    try tree.write(peer_path,
+        \\func pick(_ s: String) -> String { "global" }
+        \\func peer() {}
+        \\extension Open { func helper(x: Int = 0) {} }
+        \\
+    );
+    try tree.write("Package.swift", "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Demo\")\n");
+    try tree.write(".build/debug/Generated.swift", "func generated() {}\n");
+    try tree.write(".swiftpm/xcode/Cached.swift", "func cached() {}\n");
+    try tree.write("DerivedData/Demo/Built.swift", "func built() {}\n");
+
+    const initial = try tree.rescan();
+    try testing.expectEqual(@as(usize, 3), initial.added);
+    const baseline = tree.invocations();
+    try testing.expectEqual(@as(usize, 3), baseline);
+    var before = try tree.index.publish();
+    defer before.deinit();
+    const top = before.findDefinition(main_path, "top").?;
+    const run = before.findDefinition(main_path, "run").?;
+    const go = before.findDefinition(main_path, "go").?;
+    const member = before.findDefinition(main_path, "pick").?;
+    const global = before.findDefinition(peer_path, "pick").?;
+    const peer = before.findDefinition(peer_path, "peer").?;
+    const member_calls: semidx.core.Snapshot.RelationshipFilter = .{
+        .kind = .calls,
+        .source = run.id,
+        .target = member.id,
+        .resolution = .fact,
+    };
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(member_calls));
+    try testing.expectEqual(@as(usize, 2), before.countRelationships(.{ .kind = .calls, .resolution = .fact }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = global.id }));
+    try testing.expectEqual(@as(usize, 0), before.countRelationships(.{ .kind = .calls, .target = peer.id }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = top.id,
+        .designator = "peer",
+        .resolution = .unresolved,
+    }));
+    try testing.expectEqual(@as(usize, 1), before.countRelationships(.{
+        .kind = .calls,
+        .source = go.id,
+        .designator = "helper",
+        .resolution = .unresolved,
+    }));
+    try testing.expectEqual(@as(usize, 1), before.countDiagnostics(.confirmed_absence));
+    try testing.expectEqual(@as(usize, 0), before.countApproximateAssertions());
+
+    try tree.write(peer_path, "func pick(_ s: String) -> String { \"edited\" }\nfunc peer() { _ = 1 }\n");
+    const edit = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), edit.changed);
+    try testing.expectEqual(@as(usize, 2), edit.unchanged);
+    try testing.expectEqual(baseline + 1, tree.invocations());
+    var after = try tree.index.publish();
+    defer after.deinit();
+    try testing.expectEqual(peer.id, after.findDefinition(peer_path, "peer").?.id);
+    try testing.expectEqual(@as(usize, 2), after.countRelationships(member_calls));
+
+    try tree.write(main_path, "private struct Box { func run(\n");
+    _ = try tree.rescan();
+    var broken = try tree.index.publish();
+    defer broken.deinit();
+    try testing.expectEqual(@as(usize, 1), broken.countDiagnostics(.analysis_failed));
+    try testing.expect(broken.findDefinition(main_path, "run") == null);
+    try testing.expectEqual(@as(usize, 0), broken.countRelationships(member_calls));
+    var stale_calls = member_calls;
+    stale_calls.freshness = .stale;
+    try testing.expectEqual(@as(usize, 2), broken.countRelationships(stale_calls));
+}
+
+test "Kotlin closed roots isolate compilations, inventory declarations and blockers, and keep ADR 017 facts" {
+    const cross_dir = try std.fs.path.join(testing.allocator, &.{
+        std.fs.path.dirname(build_options.fixtures_dir).?,
+        "kotlin-cross-file",
+    });
+    defer testing.allocator.free(cross_dir);
+
+    var found = try semidx.source.discovery.scan(testing.allocator, testing.io, cross_dir, .{});
+    defer found.deinit();
+    try testing.expectEqual(@as(usize, 12), found.units.len);
+
+    var scoped = try semidx.Index.initWithOptions(testing.allocator, cross_dir, .{
+        .kotlin_closed_roots = &.{ "compilation_a", "compilation_b" },
+    });
+    defer scoped.deinit();
+    _ = try scoped.applyScan(found);
+
+    var baseline = try semidx.Index.init(testing.allocator, cross_dir);
+    defer baseline.deinit();
+    _ = try baseline.applyScan(found);
+
+    // ADR 017 member call facts are unchanged. Inside the declared roots, rule
+    // 1 adds signature references, and rule 2 settles 23 bare top-level calls
+    // that ADR 017 leaves unresolved: the 8 labeled positives and the 15
+    // zero-argument calls `main` makes to same-package functions, each
+    // confirmed by `kotlinc-jvm 2.4.21` (`invokestatic sample/app/CallersKt`).
+    var scoped_snap = try scoped.publish();
+    defer scoped_snap.deinit();
+    var baseline_snap = try baseline.publish();
+    defer baseline_snap.deinit();
+    try testing.expectEqual(
+        baseline_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }) + 23,
+        scoped_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }),
+    );
+    try testing.expectEqual(
+        baseline_snap.countRelationships(.{ .kind = .calls }),
+        scoped_snap.countRelationships(.{ .kind = .calls }),
+    );
+    try testing.expectEqual(@as(usize, 0), baseline_snap.countRelationships(.{ .kind = .references }));
+    try testing.expect(scoped_snap.countRelationships(.{ .kind = .references, .resolution = .fact }) > 0);
+
+    try testing.expectEqual(@as(usize, 2), scoped.kotlinClosedRoots().len);
+    try testing.expectEqualStrings("compilation_a", scoped.kotlinClosedRoots()[0]);
+    try testing.expectEqualStrings("compilation_b", scoped.kotlinClosedRoots()[1]);
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, scoped.kotlinClosureStatus(0));
+    try testing.expectEqual(semidx.frontends.kotlin_scope.ClosureBlocker.closed, scoped.kotlinClosureStatus(1));
+
+    const lib_a = scoped.graph.unitByPath("compilation_a/src/sample/lib/Library.kt").?;
+    const lib_b = scoped.graph.unitByPath("compilation_b/src/sample/lib/Library.kt").?;
+    try testing.expectEqual(@as(?u32, 0), scoped.analyzer.kotlin_scope.scopeOfUnit(lib_a));
+    try testing.expectEqual(@as(?u32, 1), scoped.analyzer.kotlin_scope.scopeOfUnit(lib_b));
+
+    const inv_a = scoped.analyzer.kotlin_scope.inventoryOf(lib_a).?;
+    try testing.expect(inv_a.parse_clean and !inv_a.opens_scope and !inv_a.opens_package);
+    try testing.expectEqualStrings("sample.lib", inv_a.package);
+    try testing.expect(inv_a.findType("Token").?.ordinary_final_class);
+    try testing.expect(inv_a.findType("ExplicitFinal").?.ordinary_final_class);
+    try testing.expect(inv_a.findType("InternalToken").?.ordinary_final_class);
+    try testing.expect(inv_a.findType("ServiceIface").?.eligible);
+    try testing.expect(!inv_a.findType("ServiceIface").?.ordinary_final_class);
+    try testing.expect(inv_a.findType("ConfigObj").?.eligible);
+    try testing.expect(!inv_a.findType("OpenBox").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("DataBox").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("WithSuper").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("WithCompanion").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("WithNested").?.ordinary_final_class);
+    try testing.expect(!inv_a.findType("PrivateLibType").?.eligible);
+    try testing.expect(!inv_a.findType("AliasType").?.eligible);
+
+    const token_cls = inv_a.findClass("Token").?;
+    try testing.expect(token_cls.findMember("value").?.eligible);
+    try testing.expect(!token_cls.findMember("secret").?.eligible);
+    try testing.expect(!token_cls.findMember("dup").?.eligible);
+    try testing.expect(!token_cls.findMember("suspendMember").?.eligible);
+    try testing.expect(!token_cls.findMember("genMember").?.eligible);
+    try testing.expect(!token_cls.findMember("withDefault").?.eligible);
+    try testing.expect(!token_cls.findMember("withVararg").?.eligible);
+    try testing.expect(!token_cls.findMember("hiddenMember").?.eligible);
+
+    const inv_b = scoped.analyzer.kotlin_scope.inventoryOf(lib_b).?;
+    try testing.expectEqualStrings("sample.lib", inv_b.package);
+    try testing.expect(inv_b.findType("Token").?.ordinary_final_class);
+}
+
+test "Kotlin closed-root closure responds to empty, broken, Java, scan-blocked, unavailable, and moved units" {
+    const Scope = semidx.frontends.kotlin_scope;
+    var tree = try Tree.initWithOptions(testing.allocator, .{
+        .kotlin_closed_roots = &.{ "mod_a/src", "mod_b/src" },
+    });
+    defer tree.deinit();
+
+    // Clean package-only file + comment-only file preserve closure.
+    try tree.write("mod_a/src/EmptyPkg.kt", "package a\n// nothing here\n");
+    try tree.write("mod_b/src/EmptyDefault.kt", "/* empty */\n");
+    try tree.write("outside/Helper.java", "class Helper {}\n");
+    _ = try tree.rescan();
+
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+    try testing.expect(tree.index.analyzer.kotlin_scope.isPackageClosed(&tree.index.graph, 0, "a"));
+
+    var snap0 = try tree.index.publish();
+    defer snap0.deinit();
+    const empty_u = tree.index.graph.unitByPath("mod_a/src/EmptyPkg.kt").?;
+    try testing.expect(tree.index.analyzer.kotlin_scope.inventoryOf(empty_u).?.isEmptySurface());
+
+    // Java file inside mod_a opens mod_a without affecting mod_b.
+    try tree.write("mod_a/src/Interop.java", "package a;\nclass Interop {}\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.java_input, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+
+    // Move Java file to mod_b: mod_a closes, mod_b opens.
+    try tree.move("mod_a/src/Interop.java", "mod_b/src/Interop.java");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.java_input, tree.index.kotlinClosureStatus(1));
+
+    try tree.remove("mod_b/src/Interop.java");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+
+    // Broken Kotlin syntax inside mod_a opens mod_a only; repairing closes it.
+    // A unit whose analysis failed is not current in the graph, and closure
+    // reports the graph's freshness before the unit's inventory. The inventory
+    // still records the failed parse as opening the root on its own.
+    try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken {\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.pending_or_stale_unit, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+    const broken_u = tree.index.graph.unitByPath("mod_a/src/Broken.kt").?;
+    try testing.expectEqual(semidx.core.graph.UnitAnalysis.pending, tree.index.graph.unit(broken_u).?.analysis());
+    const broken_inv = tree.index.analyzer.kotlin_scope.inventoryOf(broken_u).?;
+    try testing.expect(!broken_inv.parse_clean and broken_inv.opens_scope);
+
+    try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+
+    // Breaking a unit that was current leaves it stale, with the same reason.
+    try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken {\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(semidx.core.graph.UnitAnalysis.stale, tree.index.graph.unit(broken_u).?.analysis());
+    try testing.expectEqual(Scope.ClosureBlocker.pending_or_stale_unit, tree.index.kotlinClosureStatus(0));
+    try tree.write("mod_a/src/Broken.kt", "package a\nclass Broken\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+
+    // Scan blocker inside mod_a opens mod_a; symlink diagnostic on mod_a opens mod_a.
+    tree.tmp.dir.symLink(testing.io, ".", "mod_a/src/loop", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.Unexpected => return error.SkipZigTest,
+        else => return err,
+    };
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.scan_incomplete, tree.index.kotlinClosureStatus(0));
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+    try tree.tmp.dir.deleteFile(testing.io, "mod_a/src/loop");
+    _ = try tree.rescan();
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(0));
+
+    // Root availability transition opens and closes the affected scope.
+    try tree.index.setKotlinRootAvailable(1, false);
+    try testing.expectEqual(Scope.ClosureBlocker.root_unavailable, tree.index.kotlinClosureStatus(1));
+    try tree.index.setKotlinRootAvailable(1, true);
+    try testing.expectEqual(Scope.ClosureBlocker.closed, tree.index.kotlinClosureStatus(1));
+}
+
+test "a Kotlin reader moved to another closed root is no longer reanalyzed for its former root's providers" {
+    // The reader writes no signature type, so the frontend records no hint
+    // for it; the hints a reader of `work` and `Token.value` would record are
+    // noted directly. Everything else is the ordinary rescan path.
+    var tree = try Tree.initWithOptions(testing.allocator, .{
+        .kotlin_closed_roots = &.{ "a", "b" },
+    });
+    defer tree.deinit();
+
+    try tree.write("a/Provider.kt", "package demo\nfun work() {}\n");
+    try tree.write("a/Reader.kt", "package demo\nfun read() {}\n");
+    try tree.write("b/Other.kt", "package demo\nfun other() {}\n");
+    _ = try tree.rescan();
+
+    const kotlin_scope = &tree.index.analyzer.kotlin_scope;
+    const reader = tree.index.graph.unitByPath("a/Reader.kt").?;
+    try kotlin_scope.noteScopeReader(0, reader);
+    try kotlin_scope.noteNameReader(0, "demo", "work", reader);
+    try kotlin_scope.noteMemberReader(0, "demo", "Token", "value", reader);
+
+    // Positive control: while the reader sits in `a`, a change to the
+    // provider's surface reanalyzes the provider and the reader.
+    var before = tree.invocations();
+    try tree.write("a/Provider.kt", "package demo\nfun work(x: Int) {}\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(usize, 2), tree.invocations() - before);
+
+    try tree.move("a/Reader.kt", "b/Reader.kt");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(?u32, 1), kotlin_scope.scopeOfUnit(reader));
+
+    // The same provider change now reanalyzes the provider alone.
+    before = tree.invocations();
+    try tree.write("a/Provider.kt", "package demo\nfun work() {}\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(usize, 1), tree.invocations() - before);
+    // The provider writes `Int` and stays a reader of its own root.
+    try testing.expect(std.mem.indexOfScalar(model.SourceUnitId, kotlin_scope.readersOfScope(0), reader) == null);
+    try testing.expectEqual(@as(usize, 0), (try kotlin_scope.readersOfName(0, "demo", "work", testing.allocator)).len);
+    try testing.expectEqual(@as(usize, 0), (try kotlin_scope.readersOfMember(0, "demo", "Token", "value", testing.allocator)).len);
+
+    // A reader removed from the tree leaves no hint behind either.
+    const other = tree.index.graph.unitByPath("b/Other.kt").?;
+    try kotlin_scope.noteNameReader(1, "demo", "work", other);
+    try tree.remove("b/Other.kt");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(usize, 0), (try kotlin_scope.readersOfName(1, "demo", "work", testing.allocator)).len);
+}
+
+const KotlinLabelTarget = struct {
+    path: []const u8,
+    role: []const u8,
+    name: []const u8,
+    line: u32,
+};
+
+const KotlinLabel = struct {
+    id: []const u8,
+    rule: []const u8,
+    source_path: []const u8,
+    source_callable: []const u8,
+    symbol_written: []const u8,
+    expected_category: []const u8,
+    expected_target: ?KotlinLabelTarget = null,
+    expected_targets: ?[]const KotlinLabelTarget = null,
+};
+
+/// The explanation each rule 1 and rule 2 negative of the fixture must carry.
+const kotlin_label_reasons = [_][2][]const u8{
+    .{ "r1-neg-type-param-shadow", "type parameter of this Kotlin callable" },
+    .{ "r1-neg-type-param-shadow-nullable", "type parameter of this Kotlin callable" },
+    .{ "r1-neg-typealias", "type alias" },
+    .{ "r1-neg-stdlib-classpath", "Kotlin/JVM library or the JDK" },
+    .{ "r1-neg-wildcard-import", "wildcard import" },
+    .{ "r1-neg-inherited-nested", "nested in a superclass" },
+    .{ "r1-neg-inherited-nested-beats-import", "nested in a superclass" },
+    .{ "r1-neg-outside-superclass", "outside the closed root and may declare a nested classifier" },
+    .{ "r1-neg-renamed-import-hides-package-type", "renaming Kotlin import hides" },
+    .{ "r1-neg-renamed-import-hides-superclass", "not a simple name its unit binds" },
+    .{ "r2-neg-local-shadow", "local Kotlin binding competes" },
+    .{ "r2-neg-default-param", "declares value parameters" },
+    .{ "r2-neg-vararg-param", "declares value parameters" },
+    .{ "r2-neg-overloaded", "more than one top-level Kotlin declaration" },
+    .{ "r2-neg-competing-property", "more than one top-level Kotlin declaration" },
+    .{ "r2-neg-constructor-call", "classifier, whose constructor or invoke operator" },
+    .{ "r2-neg-hidden-deprecated", "function is annotated" },
+    .{ "r2-neg-nested-lambda", "inside a lambda" },
+    .{ "r2-neg-wildcard-import", "wildcard import may supply" },
+    .{ "r2-neg-renamed-import-hides-package-function", "renaming Kotlin import hides" },
+    .{ "r2-neg-renamed-import-hides-same-file-function", "renaming Kotlin import hides" },
+};
+
+fn kotlinLabelReason(id: []const u8) ?[]const u8 {
+    for (kotlin_label_reasons) |entry| {
+        if (std.mem.eql(u8, entry[0], id)) return entry[1];
+    }
+    return null;
+}
+
+test "Kotlin rule 1 signature references agree with every compiler-labeled fixture query" {
+    var fixture = try KotlinLabeledFixture.init();
+    defer fixture.deinit();
+    // 9 Stage 0 rule 1 queries, 7 added with the rule 1 amendment, and 3
+    // renaming-import controls from the Stage 3 review.
+    try testing.expectEqual(@as(usize, 19), try fixture.check("rule1_signature_type", .references));
+
+    // A fact reads its provider, so the reader depends on it.
+    try testing.expect(dependsOn(&fixture.index, "compilation_a/src/sample/app/Callers.kt", "compilation_a/src/sample/lib/Library.kt"));
+    try testing.expect(dependsOn(&fixture.index, "compilation_b/src/sample/app/Callers.kt", "compilation_b/src/sample/lib/Library.kt"));
+    try testing.expect(!dependsOn(&fixture.index, "compilation_b/src/sample/app/Callers.kt", "compilation_a/src/sample/lib/Library.kt"));
+}
+
+test "Kotlin rule 2 top-level calls agree with every compiler-labeled fixture query" {
+    var fixture = try KotlinLabeledFixture.init();
+    defer fixture.deinit();
+    // The 6 Stage 0 positives and 9 negatives of rule 2, and 4
+    // renaming-import controls from the Stage 3 review.
+    try testing.expectEqual(@as(usize, 19), try fixture.check("rule2_top_level_call", .calls));
+
+    // Each compilation's caller reads its own `Peer.kt` and never the other's.
+    try testing.expect(dependsOn(&fixture.index, "compilation_a/src/sample/app/Callers.kt", "compilation_a/src/sample/app/Peer.kt"));
+    try testing.expect(dependsOn(&fixture.index, "compilation_b/src/sample/app/Callers.kt", "compilation_b/src/sample/app/Peer.kt"));
+    try testing.expect(!dependsOn(&fixture.index, "compilation_b/src/sample/app/Callers.kt", "compilation_a/src/sample/app/Peer.kt"));
+    try testing.expect(!dependsOn(&fixture.index, "compilation_a/src/sample/app/Callers.kt", "compilation_b/src/sample/lib/Library.kt"));
+
+    // The incoming calls of the shared name `top` stay in each compilation.
+    for ([_][2][]const u8{
+        .{ "compilation_a/src/sample/lib/Library.kt", "compilation_a/src/sample/app/Callers.kt" },
+        .{ "compilation_b/src/sample/lib/Library.kt", "compilation_b/src/sample/app/Callers.kt" },
+    }) |pair| {
+        const top = fixture.snapshot.findDefinition(pair[0], "top").?;
+        var incoming = fixture.snapshot.relationships(.{ .kind = .calls, .target = top.id });
+        var count: usize = 0;
+        while (incoming.next()) |claim| {
+            const source = fixture.snapshot.entityById(claim.relationship().?.source).?;
+            try testing.expectEqualStrings(pair[1], fixture.snapshot.unit(source.identity.scope.unit).?.path);
+            try testing.expectEqualStrings("rule2ImportAlias", source.identity.name.?);
+            count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), count);
+    }
+}
+
+const KotlinLabels = struct { queries: []const KotlinLabel };
+
+/// Both fixture compilations of `fixtures/kotlin-cross-file`, indexed with
+/// their closed roots, and the labeled queries `kotlinc-jvm 2.4.21` settled.
+const KotlinLabeledFixture = struct {
+    labels_json: []u8,
+    parsed: std.json.Parsed(KotlinLabels),
+    index: semidx.Index,
+    snapshot: semidx.Snapshot,
+
+    fn init() !KotlinLabeledFixture {
+        const gpa = testing.allocator;
+        const cross_dir = try std.fs.path.join(gpa, &.{
+            std.fs.path.dirname(build_options.fixtures_dir).?,
+            "kotlin-cross-file",
+        });
+        defer gpa.free(cross_dir);
+        const labels_path = try std.fs.path.join(gpa, &.{ cross_dir, "labeled_queries.json" });
+        defer gpa.free(labels_path);
+        const labels_json = try std.Io.Dir.cwd().readFileAlloc(testing.io, labels_path, gpa, .limited(1 << 20));
+        errdefer gpa.free(labels_json);
+        var parsed = try std.json.parseFromSlice(
+            KotlinLabels,
+            gpa,
+            labels_json,
+            .{ .ignore_unknown_fields = true },
+        );
+        errdefer parsed.deinit();
+
+        var found = try semidx.source.discovery.scan(gpa, testing.io, cross_dir, .{});
+        defer found.deinit();
+        var index = try semidx.Index.initWithOptions(gpa, cross_dir, .{
+            .kotlin_closed_roots = &.{ "compilation_a", "compilation_b" },
+        });
+        errdefer index.deinit();
+        _ = try index.applyScan(found);
+        return .{ .labels_json = labels_json, .parsed = parsed, .index = index, .snapshot = try index.publish() };
+    }
+
+    fn deinit(self: *KotlinLabeledFixture) void {
+        self.snapshot.deinit();
+        self.index.deinit();
+        self.parsed.deinit();
+        testing.allocator.free(self.labels_json);
+    }
+
+    /// Checks every label of `rule` against the `kind` claims of its source
+    /// callable whose evidence is the written symbol, and returns how many.
+    fn check(self: *KotlinLabeledFixture, rule: []const u8, relationship_kind: model.RelationshipKind) !usize {
+        const snapshot = &self.snapshot;
+        var checked: usize = 0;
+        for (self.parsed.value.queries) |label| {
+            if (!std.mem.eql(u8, label.rule, rule)) continue;
+            errdefer std.debug.print("label: {s}\n", .{label.id});
+            const dot = std.mem.indexOfScalar(u8, label.source_callable, '.');
+            const container = if (dot) |at| label.source_callable[0..at] else null;
+            const name = if (dot) |at| label.source_callable[at + 1 ..] else label.source_callable;
+            const from = definitionIn(snapshot, label.source_path, container, name).?;
+
+            const one = [_]KotlinLabelTarget{label.expected_target orelse undefined};
+            const targets: []const KotlinLabelTarget = label.expected_targets orelse
+                if (label.expected_target != null) &one else &.{};
+            const fact = std.mem.eql(u8, label.expected_category, "fact");
+            try testing.expect(fact == (targets.len > 0));
+
+            var symbols = std.mem.splitScalar(u8, label.symbol_written, ',');
+            var position: usize = 0;
+            while (symbols.next()) |written| : (position += 1) {
+                var claims = snapshot.relationships(.{ .kind = relationship_kind, .source = from.id });
+                var seen: usize = 0;
+                while (claims.next()) |claim| {
+                    if (!std.mem.eql(u8, claim.evidence.?.text, written)) continue;
+                    seen += 1;
+                    const target = claim.relationship().?.target;
+                    if (fact) {
+                        const expected = targets[position];
+                        try testing.expect(claim.resolution.isFact());
+                        try testing.expect(target == .entity);
+                        const entity = snapshot.entityById(target.entity).?;
+                        try testing.expectEqualStrings(expected.name, entity.identity.name.?);
+                        try testing.expectEqualStrings(expected.role, entity.identity.role);
+                        try testing.expectEqualStrings(expected.path, snapshot.unit(entity.identity.scope.unit).?.path);
+                        try testing.expectEqual(expected.line, entity.evidence.?.range.start_row + 1);
+                    } else {
+                        try testing.expect(target == .designator);
+                        try testing.expect(claim.resolution.category() == .unresolved);
+                        const bare = std.mem.trimEnd(u8, written, "?");
+                        try testing.expectEqualStrings(bare, target.designator.name);
+                        const reason = claim.resolution.unresolved.explanation;
+                        if (kotlinLabelReason(label.id)) |fragment| {
+                            if (std.mem.indexOf(u8, reason, fragment) == null) {
+                                std.debug.print("reason: {s}\n", .{reason});
+                                return error.TestUnexpectedResult;
+                            }
+                        }
+                    }
+                }
+                try testing.expect(seen > 0);
+            }
+            checked += 1;
+        }
+        return checked;
+    }
+};
+
+/// Every current Kotlin claim of `relationship_kind` in `snapshot`, one
+/// sorted line each, named by paths and names rather than entity ids so two
+/// indexes compare: source definition, target definition or designator,
+/// resolution and its reason, freshness, and evidence location and text.
+///
+/// A stale claim is one a unit made before its contents changed and its new
+/// contents failed to analyze. An incremental index keeps it, marked stale;
+/// a fresh index never saw it. So stale claims are left out of the lines,
+/// and each must belong to a unit whose analysis is not current.
+fn kotlinClaimLines(
+    gpa: std.mem.Allocator,
+    snapshot: *const semidx.Snapshot,
+    relationship_kind: model.RelationshipKind,
+) !std.ArrayList([]u8) {
+    var lines: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (lines.items) |line| gpa.free(line);
+        lines.deinit(gpa);
+    }
+    var claims = snapshot.relationships(.{ .kind = relationship_kind, .freshness = null });
+    while (claims.next()) |claim| {
+        if (!std.mem.eql(u8, claim.producer.name, "frontend.kotlin")) continue;
+        if (snapshot.assertionFreshness(claim) != .current) {
+            try testing.expect(snapshot.unit(claim.evidence.?.unit).?.analysis() != .current);
+            continue;
+        }
+        const relationship = claim.relationship().?;
+        const source = snapshot.entityById(relationship.source).?;
+        var target_buf: [512]u8 = undefined;
+        const target = switch (relationship.target) {
+            .entity => |id| blk: {
+                const entity = snapshot.entityById(id).?;
+                break :blk try std.fmt.bufPrint(&target_buf, "{s}:{s}:{s}", .{
+                    snapshot.unit(entity.identity.scope.unit).?.path,
+                    entity.identity.role,
+                    entity.identity.name.?,
+                });
+            },
+            .designator => |designator| try std.fmt.bufPrint(&target_buf, "?{s}", .{designator.name}),
+        };
+        const resolution = switch (claim.resolution) {
+            .fact => |fact| fact.method,
+            .unresolved => |unresolved| unresolved.explanation,
+            .approximate => |approximate| approximate.basis,
+        };
+        const evidence = claim.evidence.?;
+        const container = if (source.identity.container_path.len > 0) source.identity.container_path[0] else "";
+        try lines.append(gpa, try std.fmt.allocPrint(gpa, "{s}:{s}.{s} -> {s} [{s}: {s}] {s} @{d}:{d}-{d}:{d} '{s}'", .{
+            snapshot.unit(source.identity.scope.unit).?.path,
+            container,
+            source.identity.name.?,
+            target,
+            @tagName(claim.resolution.category()),
+            resolution,
+            @tagName(snapshot.assertionFreshness(claim)),
+            evidence.range.start_row,
+            evidence.range.start_column,
+            evidence.range.end_row,
+            evidence.range.end_column,
+            evidence.text,
+        }));
+    }
+    std.mem.sort([]u8, lines.items, {}, struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    return lines;
+}
+
+fn freeLines(gpa: std.mem.Allocator, lines: *std.ArrayList([]u8)) void {
+    for (lines.items) |line| gpa.free(line);
+    lines.deinit(gpa);
+}
+
+fn hasLine(lines: []const []u8, fragments: []const []const u8) bool {
+    outer: for (lines) |line| {
+        for (fragments) |fragment| {
+            if (std.mem.indexOf(u8, line, fragment) == null) continue :outer;
+        }
+        return true;
+    }
+    return false;
+}
+
+const kotlin_parity_roots: []const []const u8 = &.{ "a/src", "b/src" };
+
+/// Rescans `tree`, indexes the same files afresh with the same roots, and
+/// requires both to publish the same Kotlin references and calls. Returns
+/// the reference lines.
+fn expectKotlinParity(tree: *Tree) !std.ArrayList([]u8) {
+    return expectKotlinParityOf(tree, .references);
+}
+
+/// As `expectKotlinParity`, returning the call lines.
+fn expectKotlinCallParity(tree: *Tree) !std.ArrayList([]u8) {
+    return expectKotlinParityOf(tree, .calls);
+}
+
+fn expectKotlinParityOf(tree: *Tree, returned: model.RelationshipKind) !std.ArrayList([]u8) {
+    const gpa = testing.allocator;
+    _ = try tree.rescan();
+    var fresh = try semidx.Index.initWithOptions(gpa, "tree", .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer fresh.deinit();
+    var found = try semidx.source.discovery.scanDir(gpa, testing.io, tree.tmp.dir, "tree", .{});
+    defer found.deinit();
+    _ = try fresh.applyScan(found);
+
+    var incremental_snap = try tree.index.publish();
+    defer incremental_snap.deinit();
+    var fresh_snap = try fresh.publish();
+    defer fresh_snap.deinit();
+    var result: ?std.ArrayList([]u8) = null;
+    errdefer if (result) |*lines| freeLines(gpa, lines);
+    for ([_]model.RelationshipKind{ .references, .calls }) |relationship_kind| {
+        var incremental = try kotlinClaimLines(gpa, &incremental_snap, relationship_kind);
+        errdefer freeLines(gpa, &incremental);
+        var rebuilt = try kotlinClaimLines(gpa, &fresh_snap, relationship_kind);
+        defer freeLines(gpa, &rebuilt);
+        errdefer {
+            std.debug.print("{s} incremental:\n", .{@tagName(relationship_kind)});
+            for (incremental.items) |line| std.debug.print("  {s}\n", .{line});
+            std.debug.print("{s} fresh:\n", .{@tagName(relationship_kind)});
+            for (rebuilt.items) |line| std.debug.print("  {s}\n", .{line});
+        }
+        try testing.expectEqual(rebuilt.items.len, incremental.items.len);
+        for (rebuilt.items, incremental.items) |want, got| try testing.expectEqualStrings(want, got);
+        if (relationship_kind == returned) {
+            result = incremental;
+        } else {
+            freeLines(gpa, &incremental);
+        }
+    }
+    return result.?;
+}
+
+test "Kotlin signature references match a fresh index across provider, closure, chain and root edits" {
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+
+    const reader = "a/src/app/Reader.kt";
+    try tree.write(reader,
+        \\package app
+        \\
+        \\import lib.Token as Alias
+        \\
+        \\fun take(t: Alias, p: Peer?): Peer = p!!
+        \\
+        \\class Sub : Base() {
+        \\    fun keep(x: Peer): Alias? = null
+        \\}
+        \\
+    );
+    try tree.write("a/src/app/Peer.kt", "package app\n\nclass Peer\n");
+    try tree.write("a/src/app/Base.kt", "package app\n\nopen class Base\n");
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token\n");
+    // A second compilation reusing every name.
+    try tree.write("b/src/app/Peer.kt", "package app\n\nclass Peer\n");
+    try tree.write("b/src/app/Reader.kt", "package app\n\nfun take(p: Peer): Peer = p\n");
+
+    const token_fact = [_][]const u8{ "a/src/app/Reader.kt:.take -> a/src/lib/Lib.kt:class:Token [fact", "'Alias'" };
+    const peer_nullable_fact = [_][]const u8{ "a/src/app/Reader.kt:.take -> a/src/app/Peer.kt:class:Peer [fact", "'Peer?'" };
+    const keep_peer_fact = [_][]const u8{ "a/src/app/Reader.kt:Sub.keep -> a/src/app/Peer.kt:class:Peer [fact", "'Peer'" };
+    const keep_alias_fact = [_][]const u8{ "a/src/app/Reader.kt:Sub.keep -> a/src/lib/Lib.kt:class:Token [fact", "'Alias?'" };
+    const b_fact = [_][]const u8{"b/src/app/Reader.kt:.take -> b/src/app/Peer.kt:class:Peer [fact"};
+
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+        try testing.expect(hasLine(lines.items, &peer_nullable_fact));
+        try testing.expect(hasLine(lines.items, &keep_peer_fact));
+        try testing.expect(hasLine(lines.items, &keep_alias_fact));
+        try testing.expect(hasLine(lines.items, &b_fact));
+    }
+
+    // A body edit keeps the provider's identity, and the reader's target.
+    var token_snap = try tree.index.publish();
+    const token_id = token_snap.findDefinition("a/src/lib/Lib.kt", "Token").?.id;
+    token_snap.deinit();
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token {\n    fun v(): Int = 1\n}\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+        var after = try tree.index.publish();
+        defer after.deinit();
+        try testing.expectEqual(token_id, after.findDefinition("a/src/lib/Lib.kt", "Token").?.id);
+    }
+
+    // A classifier nested in the superclass now shadows `Peer` in `Sub` only.
+    // Nothing `Sub` resolved lives in `Base.kt`, so only the chain hint
+    // reaches it.
+    try tree.write("a/src/app/Base.kt", "package app\n\nopen class Base {\n    class Peer\n}\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(!hasLine(lines.items, &keep_peer_fact));
+        try testing.expect(hasLine(lines.items, &.{ "Sub.keep -> ?Peer [unresolved", "nested in a superclass" }));
+        try testing.expect(hasLine(lines.items, &peer_nullable_fact));
+        try testing.expect(hasLine(lines.items, &keep_alias_fact));
+    }
+    try tree.write("a/src/app/Base.kt", "package app\n\nopen class Base\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &keep_peer_fact));
+    }
+
+    // Rename, removal and re-addition of the imported provider.
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Tokenized\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Alias [unresolved", "declares no top-level classifier" }));
+    }
+    // The reader resolved nothing, so it depends on nothing: only the name
+    // hint brings it back when the provider is renamed in place.
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+    }
+    try tree.remove("a/src/lib/Lib.kt");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Alias [unresolved", "outside the closed root" }));
+    }
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+    }
+
+    // A competing declaration of the package, then its removal.
+    try tree.write("a/src/app/Twin.kt", "package app\n\nclass Peer\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Peer [unresolved", "more than one top-level Kotlin declaration" }));
+        try testing.expect(hasLine(lines.items, &b_fact));
+    }
+    try tree.remove("a/src/app/Twin.kt");
+
+    // A unit that does not parse opens root `a` alone; repairing it closes it.
+    try tree.write("a/src/app/Broken.kt", "package app\n\nclass Broken {\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(!hasLine(lines.items, &token_fact));
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Alias [unresolved", "pending or stale" }));
+        try testing.expect(hasLine(lines.items, &b_fact));
+    }
+    try tree.write("a/src/app/Broken.kt", "package app\n\nclass Broken\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+    }
+
+    // The reader and its provider change in one scan: whichever is analyzed
+    // first sees the other stale, and the batch must still settle.
+    try tree.write(reader,
+        \\package app
+        \\
+        \\import lib.Token as Alias
+        \\
+        \\fun take(t: Alias, p: Peer?): Peer = p!!
+        \\
+        \\class Sub : Base() {
+        \\    fun keep(x: Peer): Alias? = null
+        \\}
+        \\// edited together with its provider
+        \\
+    );
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nclass Token {\n    fun w(): Int = 2\n}\n");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+        try testing.expect(hasLine(lines.items, &keep_peer_fact));
+    }
+
+    // The provider moves to the other root, and back.
+    try tree.move("a/src/lib/Lib.kt", "b/src/lib/Lib.kt");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> ?Alias [unresolved", "outside the closed root" }));
+    }
+    try tree.move("b/src/lib/Lib.kt", "a/src/lib/Lib.kt");
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &token_fact));
+    }
+
+    // An import edit rebinds the written name.
+    try tree.write(reader,
+        \\package app
+        \\
+        \\import lib.Token
+        \\
+        \\fun take(t: Token, p: Peer?): Peer = p!!
+        \\
+        \\class Sub : Exception() {
+        \\    fun keep(x: Peer): Token? = null
+        \\}
+        \\
+    );
+    {
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".take -> a/src/lib/Lib.kt:class:Token [fact", "'Token'" }));
+        // A superclass outside the root leaves every name in `Sub` open.
+        try testing.expect(hasLine(lines.items, &.{ "Sub.keep -> ?Token [unresolved", "outside the closed root and may declare" }));
+    }
+}
+
+test "a Kotlin import alias resolves to the selected class in the reader's file or another, as a fresh index does" {
+    // `kotlinc-jvm 2.4.21` selects `demo.Pixel` for `Alias?` in every state
+    // below (Plan 026 Stage 2 review P1).
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const reader = "a/src/demo/Same.kt";
+    const header = "package demo\n\nimport demo.Pixel as Alias\n\n";
+    const body = "fun aliased(x: Alias?): Alias? = x\n";
+
+    const States = struct { files: []const [2][]const u8, target: []const u8 };
+    const states = [_]States{
+        // A class named like the alias competes with nothing: the alias wins.
+        .{ .files = &.{.{ reader, header ++ "class Pixel\nclass Alias\n\n" ++ body }}, .target = "a/src/demo/Same.kt:class:Pixel" },
+        .{ .files = &.{.{ reader, header ++ "class Pixel\n\n" ++ body }}, .target = "a/src/demo/Same.kt:class:Pixel" },
+        // `Pixel` leaves the reader's file, and comes back.
+        .{ .files = &.{ .{ reader, header ++ body }, .{ "a/src/demo/Pixel.kt", "package demo\n\nclass Pixel\n" } }, .target = "a/src/demo/Pixel.kt:class:Pixel" },
+        .{ .files = &.{.{ reader, header ++ "class Pixel\nclass Alias\n\n" ++ body }}, .target = "a/src/demo/Same.kt:class:Pixel" },
+    };
+    for (states, 0..) |state, number| {
+        errdefer std.debug.print("alias state: {d}\n", .{number});
+        if (number == 3) try tree.remove("a/src/demo/Pixel.kt");
+        for (state.files) |file| try tree.write(file[0], file[1]);
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        var facts: usize = 0;
+        for (lines.items) |line| {
+            if (std.mem.indexOf(u8, line, ".aliased -> ") == null) continue;
+            try testing.expect(std.mem.indexOf(u8, line, "'Alias?'") != null);
+            const arrow = std.mem.indexOf(u8, line, " -> ").? + 4;
+            try testing.expect(std.mem.startsWith(u8, line[arrow..], state.target));
+            try testing.expect(std.mem.indexOf(u8, line, "[fact:") != null);
+            facts += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), facts);
+    }
+}
+
+test "a Kotlin superclass name bound to a hidden declaration leaves inherited lookups unresolved, as a fresh index does" {
+    // `kotlinc-jvm 2.4.21` passes over a `HIDDEN` deprecated import and binds
+    // `Base` to `demo.Base`, whose nested `Token` it selects:
+    // `(Ldemo/Base$Token;)Ldemo/Base$Token;`. Without the annotation it binds
+    // `other.Base` and selects the top-level `demo.Token` (Plan 026 Stage 2
+    // review, second P1).
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const hidden_interface =
+        \\@Deprecated("hidden", level = DeprecationLevel.HIDDEN)
+        \\interface HiddenBase
+        \\
+    ;
+    const hidden_class = "@Deprecated(\"hidden\", level = DeprecationLevel.HIDDEN)\nopen class Base\n\n";
+    try tree.write("a/src/demo/Base.kt",
+        \\package demo
+        \\
+        \\class Token
+        \\
+        \\open class Base {
+        \\    class Token
+        \\}
+        \\
+    );
+    try tree.write("a/src/demo/Derived.kt",
+        \\package demo
+        \\
+        \\import other.Base
+        \\
+        \\class Derived : Base() {
+        \\    fun chosen(x: Token?): Token? = x
+        \\}
+        \\
+    );
+    try tree.write("a/src/demo/ViaAlias.kt",
+        \\package demo
+        \\
+        \\import other.HiddenBase as Base
+        \\
+        \\class ViaAlias : Base() {
+        \\    fun chosen(x: Token?): Token? = x
+        \\}
+        \\
+    );
+
+    const States = struct { other: []const u8, derived_fact: bool };
+    const states = [_]States{
+        .{ .other = "package other\n\n" ++ hidden_class ++ hidden_interface, .derived_fact = false },
+        // Positive control: the imported class binds, declares no `Token`,
+        // and the package's top-level `Token` is selected.
+        .{ .other = "package other\n\nopen class Base\n\n" ++ hidden_interface, .derived_fact = true },
+        .{ .other = "package other\n\n" ++ hidden_class ++ hidden_interface, .derived_fact = false },
+    };
+    for (states, 0..) |state, number| {
+        errdefer std.debug.print("hidden superclass state: {d}\n", .{number});
+        try tree.write("a/src/other/Base.kt", state.other);
+        var lines = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &lines);
+        var derived: usize = 0;
+        var via_alias: usize = 0;
+        for (lines.items) |line| {
+            if (std.mem.indexOf(u8, line, "Derived.chosen -> ") != null) {
+                derived += 1;
+                if (state.derived_fact) {
+                    try testing.expect(std.mem.indexOf(u8, line, "-> a/src/demo/Base.kt:class:Token [fact:") != null);
+                } else {
+                    try testing.expect(std.mem.indexOf(u8, line, "-> ?Token [unresolved: a superclass name of the enclosing Kotlin type binds to a declaration") != null);
+                }
+            }
+            if (std.mem.indexOf(u8, line, "ViaAlias.chosen -> ") != null) {
+                via_alias += 1;
+                try testing.expect(std.mem.indexOf(u8, line, "-> ?Token [unresolved: a superclass name of the enclosing Kotlin type binds to a declaration") != null);
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), derived);
+        try testing.expectEqual(@as(usize, 2), via_alias);
+    }
+}
+
+test "Kotlin top-level calls match a fresh index across provider, competitor, closure, import and root edits" {
+    // `kotlinc-jvm 2.4.21` selects each fact target below with `invokestatic`
+    // (Plan 026 Stage 3 probes): an aliased import, a same-package function in
+    // another file and one in the reader's own file, and a same-package
+    // function over a wildcard-imported one of the same name.
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+
+    // The reader writes no signature type, so only its calls register it as
+    // a reader of the root and of each name it looks up.
+    const reader = "a/src/app/Reader.kt";
+    const reader_source =
+        \\package app
+        \\
+        \\import lib.top as work
+        \\
+        \\fun viaImport() = work()
+        \\
+        \\fun viaPackage() = peer()
+        \\
+        \\fun viaFile() = helper()
+        \\
+        \\fun helper() = "helper"
+        \\
+    ;
+    const peer_source = "package app\n\nfun peer(): String = \"peer\"\n";
+    const lib_source = "package lib\n\nfun top(): String = \"top\"\n";
+    try tree.write(reader, reader_source);
+    try tree.write("a/src/app/Peer.kt", peer_source);
+    try tree.write("a/src/lib/Lib.kt", lib_source);
+    // A second compilation reusing every name.
+    try tree.write("b/src/app/Peer.kt", peer_source);
+    try tree.write("b/src/app/Reader.kt", "package app\n\nfun viaPackage(): String = peer()\n");
+
+    const import_fact = [_][]const u8{ "a/src/app/Reader.kt:.viaImport -> a/src/lib/Lib.kt:function:top [fact", "ADR 023 rule 2", "'work'" };
+    const package_fact = [_][]const u8{ "a/src/app/Reader.kt:.viaPackage -> a/src/app/Peer.kt:function:peer [fact", "'peer'" };
+    const file_fact = [_][]const u8{ "a/src/app/Reader.kt:.viaFile -> a/src/app/Reader.kt:function:helper [fact", "'helper'" };
+    const b_fact = [_][]const u8{"b/src/app/Reader.kt:.viaPackage -> b/src/app/Peer.kt:function:peer [fact"};
+    const all_facts = [_][]const []const u8{ &import_fact, &package_fact, &file_fact, &b_fact };
+
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        for (all_facts) |fact| try testing.expect(hasLine(lines.items, fact));
+    }
+
+    // A body edit keeps the provider's identity, and the reader's target.
+    var top_snap = try tree.index.publish();
+    const top_id = top_snap.findDefinition("a/src/lib/Lib.kt", "top").?.id;
+    top_snap.deinit();
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nfun top(): String = \"top, edited\"\n");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &import_fact));
+        var after = try tree.index.publish();
+        defer after.deinit();
+        try testing.expectEqual(top_id, after.findDefinition("a/src/lib/Lib.kt", "top").?.id);
+    }
+
+    // Competing declarations of the package: a property in another file, an
+    // overload beside the provider, and a classifier whose constructor or
+    // `invoke` a bare call can reach. Root `b` keeps its own target.
+    const competitors = [_][2][]const u8{
+        .{ "a/src/app/Twin.kt", "package app\n\nval peer: () -> String = { \"twin\" }\n" },
+        .{ "a/src/app/Peer.kt", "package app\n\nfun peer(): String = \"peer\"\n\nfun peer(x: Int): String = \"peer $x\"\n" },
+        .{ "a/src/app/Twin.kt", "package app\n\nobject peer {\n    operator fun invoke(): String = \"object\"\n}\n" },
+    };
+    for (competitors, 0..) |competitor, number| {
+        errdefer std.debug.print("competitor: {d}\n", .{number});
+        try tree.write(competitor[0], competitor[1]);
+        {
+            var lines = try expectKotlinCallParity(&tree);
+            defer freeLines(gpa, &lines);
+            try testing.expect(!hasLine(lines.items, &package_fact));
+            try testing.expect(hasLine(lines.items, &.{ ".viaPackage -> ?peer [unresolved", "more than one top-level Kotlin declaration" }));
+            try testing.expect(hasLine(lines.items, &b_fact));
+            try testing.expect(hasLine(lines.items, &import_fact));
+        }
+        if (std.mem.eql(u8, competitor[0], "a/src/app/Twin.kt")) {
+            try tree.remove(competitor[0]);
+        } else {
+            try tree.write(competitor[0], peer_source);
+        }
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &package_fact));
+    }
+
+    // The provider's own shape: a parameter, then a hiding annotation.
+    const shapes = [_][2][]const u8{
+        .{ "package lib\n\nfun top(x: Int = 1): String = \"top $x\"\n", "declares value parameters" },
+        .{ "package lib\n\n@Deprecated(\"hidden\", level = DeprecationLevel.HIDDEN)\nfun top(): String = \"top\"\n", "function is annotated" },
+        .{ "package lib\n\nprivate fun top(): String = \"top\"\n", "not public or internal" },
+    };
+    for (shapes, 0..) |shape, number| {
+        errdefer std.debug.print("shape: {d}\n", .{number});
+        try tree.write("a/src/lib/Lib.kt", shape[0]);
+        {
+            var lines = try expectKotlinCallParity(&tree);
+            defer freeLines(gpa, &lines);
+            try testing.expect(hasLine(lines.items, &.{ ".viaImport -> ?work [unresolved", shape[1] }));
+        }
+        try tree.write("a/src/lib/Lib.kt", lib_source);
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &import_fact));
+    }
+
+    // A provider that does not parse opens root `a` alone; repairing it
+    // closes it again.
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nfun top(): String = {\n");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".viaImport -> ?work [unresolved", "pending or stale" }));
+        try testing.expect(hasLine(lines.items, &.{ ".viaPackage -> ?peer [unresolved", "pending or stale" }));
+        try testing.expect(hasLine(lines.items, &b_fact));
+    }
+    try tree.write("a/src/lib/Lib.kt", lib_source);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        for (all_facts) |fact| try testing.expect(hasLine(lines.items, fact));
+    }
+
+    // Rename away and back in place: the reader resolved nothing in between,
+    // so only the name hint brings it back.
+    try tree.write("a/src/lib/Lib.kt", "package lib\n\nfun topped(): String = \"top\"\n");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".viaImport -> ?work [unresolved", "declares no top-level function of this name" }));
+    }
+    try tree.write("a/src/lib/Lib.kt", lib_source);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &import_fact));
+    }
+
+    // Removal and re-addition, then a move to the other root and back.
+    try tree.remove("a/src/lib/Lib.kt");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".viaImport -> ?work [unresolved", "outside the closed root" }));
+    }
+    try tree.write("a/src/lib/Lib.kt", lib_source);
+    try tree.move("a/src/lib/Lib.kt", "b/src/lib/Lib.kt");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".viaImport -> ?work [unresolved", "outside the closed root" }));
+    }
+    try tree.move("b/src/lib/Lib.kt", "a/src/lib/Lib.kt");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &import_fact));
+    }
+
+    // The same-file target moves to another file of the package, and back.
+    try tree.write(reader, reader_source[0..std.mem.indexOf(u8, reader_source, "fun helper").?]);
+    try tree.write("a/src/app/Helper.kt", "package app\n\nfun helper(): String = \"helper\"\n");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".viaFile -> a/src/app/Helper.kt:function:helper [fact", "'helper'" }));
+    }
+    try tree.remove("a/src/app/Helper.kt");
+    try tree.write(reader, reader_source);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &file_fact));
+    }
+
+    // Reader edits: a local binding shadows the import, a wildcard import
+    // supplies a name no higher level declares, and a same-package function
+    // still beats a wildcard-imported one of the same name.
+    try tree.write("a/src/other/Other.kt", "package other\n\nfun peer(): String = \"other\"\n\nfun onlyOther(): String = \"other\"\n");
+    try tree.write(reader,
+        \\package app
+        \\
+        \\import lib.top as work
+        \\import other.*
+        \\
+        \\fun viaImport(): String {
+        \\    val work = { "local" }
+        \\    return work()
+        \\}
+        \\
+        \\fun viaPackage(): String = peer()
+        \\
+        \\fun viaWildcard(): String = onlyOther()
+        \\
+    );
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".viaImport -> ?work [unresolved", "local Kotlin binding competes" }));
+        try testing.expect(hasLine(lines.items, &package_fact));
+        try testing.expect(hasLine(lines.items, &.{ ".viaWildcard -> ?onlyOther [unresolved", "wildcard import may supply" }));
+    }
+
+    // Outside the roots, ADR 017 behavior holds for the same call.
+    try tree.write("outside/Plain.kt", "package app\n\nfun plain(): String = peer()\n");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ "outside/Plain.kt:.plain -> ?peer [unresolved", "no established member receiver" }));
+    }
+}
+
+test "a Kotlin provider edit in one closed root reanalyzes no top-level caller of the other" {
+    var tree = try Tree.initWithOptions(testing.allocator, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const peer_source = "package app\n\nfun peer(): String = \"peer\"\n";
+    try tree.write("a/src/app/Peer.kt", peer_source);
+    try tree.write("a/src/app/Reader.kt", "package app\n\nfun read(): String = peer()\n");
+    try tree.write("b/src/app/Peer.kt", peer_source);
+    try tree.write("b/src/app/Reader.kt", "package app\n\nfun read(): String = peer()\n");
+    _ = try tree.rescan();
+
+    // Positive control: a surface change in `a` reanalyzes `a`'s caller.
+    var before = tree.invocations();
+    try tree.write("a/src/app/Peer.kt", "package app\n\nfun peer(x: Int = 0): String = \"peer\"\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(usize, 2), tree.invocations() - before);
+
+    // The same change in `b` reanalyzes `b`'s provider and caller only.
+    before = tree.invocations();
+    try tree.write("b/src/app/Peer.kt", "package app\n\nfun peer(x: Int = 0): String = \"peer\"\n");
+    _ = try tree.rescan();
+    try testing.expectEqual(@as(usize, 2), tree.invocations() - before);
+    var snapshot = try tree.index.publish();
+    defer snapshot.deinit();
+    const a_read = snapshot.findDefinition("a/src/app/Reader.kt", "read").?;
+    var calls = snapshot.relationships(.{ .kind = .calls, .source = a_read.id });
+    const claim = calls.next().?;
+    try testing.expect(claim.resolution.category() == .unresolved);
+    try testing.expect(std.mem.indexOf(u8, claim.resolution.unresolved.explanation, "declares value parameters") != null);
+}
+
+test "a Kotlin import alias resolves a top-level call to the selected function in the reader's file or another, as a fresh index does" {
+    // `kotlinc-jvm 2.4.21` selects `app.helper` for `h()` in every state
+    // below, with or without a function named like the alias (Plan 026
+    // Stage 3 probe: `invokestatic helper`).
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const reader = "a/src/app/Same.kt";
+    const header = "package app\n\nimport app.helper as h\n\n";
+    const body = "fun viaAlias() = h()\n";
+
+    const States = struct { files: []const [2][]const u8, target: []const u8 };
+    const states = [_]States{
+        // A function named like the alias competes with nothing: the import wins.
+        .{ .files = &.{.{ reader, header ++ "fun helper() = \"helper\"\nfun h() = \"h\"\n\n" ++ body }}, .target = "a/src/app/Same.kt:function:helper" },
+        .{ .files = &.{.{ reader, header ++ "fun helper() = \"helper\"\n\n" ++ body }}, .target = "a/src/app/Same.kt:function:helper" },
+        // `helper` leaves the reader's file, and comes back.
+        .{ .files = &.{ .{ reader, header ++ body }, .{ "a/src/app/Helper.kt", "package app\n\nfun helper() = \"helper\"\n" } }, .target = "a/src/app/Helper.kt:function:helper" },
+        .{ .files = &.{.{ reader, header ++ "fun helper() = \"helper\"\nfun h() = \"h\"\n\n" ++ body }}, .target = "a/src/app/Same.kt:function:helper" },
+    };
+    for (states, 0..) |state, number| {
+        errdefer std.debug.print("alias state: {d}\n", .{number});
+        if (number == 3) try tree.remove("a/src/app/Helper.kt");
+        for (state.files) |file| try tree.write(file[0], file[1]);
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        var facts: usize = 0;
+        for (lines.items) |line| {
+            if (std.mem.indexOf(u8, line, ".viaAlias -> ") == null) continue;
+            try testing.expect(std.mem.indexOf(u8, line, "'h'") != null);
+            const arrow = std.mem.indexOf(u8, line, " -> ").? + 4;
+            try testing.expect(std.mem.startsWith(u8, line[arrow..], state.target));
+            try testing.expect(std.mem.indexOf(u8, line, "[fact:") != null);
+            facts += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), facts);
+    }
+}
+
+test "a Kotlin renaming import hides its original name from the package level, as a fresh index does" {
+    // `kotlinc-jvm 2.4.21` (Plan 026 Stage 3 review P1): with
+    // `import app.pick as renamed` and `import stars.*`, `pick()` emits
+    // `invokestatic stars/StarsKt.pick` and `renamed()` the selected
+    // `app.pick`, from another file or the reader's own; `Token` reads as
+    // `stars.Token` and `Alias` as `app.Token`. Without the renaming import
+    // the package level wins over the wildcard import.
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const reader = "a/src/app/Reader.kt";
+    try tree.write("a/src/stars/Stars.kt", "package stars\n\nfun pick(): String = \"stars\"\n\nclass Token\n");
+    const provider = "package app\n\nfun pick(): String = \"app\"\n\nclass Token\n";
+    const renaming = "package app\n\nimport app.pick as renamed\nimport app.Token as Alias\nimport stars.*\n\n";
+    const plain = "package app\n\nimport stars.*\n\n";
+    const uses = "fun viaOriginal() = pick()\nfun read(t: Token): Token = t\n";
+    const alias_uses = "fun viaAlias() = renamed()\nfun readAlias(t: Alias): Alias = t\n";
+    const own = "fun pick(): String = \"own\"\nclass Token\n";
+
+    const State = struct {
+        provider: bool,
+        reader: []const u8,
+        /// Where `pick()` and `Token` land, or `null` for unresolved.
+        original: ?[]const u8,
+        /// Where `renamed()` and `Alias` land, when the reader writes them.
+        alias: ?[]const u8,
+    };
+    const states = [_]State{
+        .{ .provider = true, .reader = plain ++ uses, .original = "a/src/app/App.kt", .alias = null },
+        .{ .provider = true, .reader = renaming ++ uses ++ alias_uses, .original = null, .alias = "a/src/app/App.kt" },
+        // The renamed declaration moves into the reader: still hidden.
+        .{ .provider = false, .reader = renaming ++ own ++ uses ++ alias_uses, .original = null, .alias = reader },
+        .{ .provider = false, .reader = plain ++ own ++ uses, .original = reader, .alias = null },
+        .{ .provider = true, .reader = renaming ++ uses ++ alias_uses, .original = null, .alias = "a/src/app/App.kt" },
+    };
+    for (states, 0..) |state, number| {
+        errdefer std.debug.print("renaming state: {d}\n", .{number});
+        if (state.provider) {
+            try tree.write("a/src/app/App.kt", provider);
+        } else if (number == 2) {
+            try tree.remove("a/src/app/App.kt");
+        }
+        try tree.write(reader, state.reader);
+        var references = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &references);
+        var calls = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &calls);
+
+        const Expect = struct { lines: []const []u8, from: []const u8, written: []const u8, count: usize, role: []const u8, name: []const u8 };
+        var expectations: std.ArrayList(Expect) = .empty;
+        defer expectations.deinit(gpa);
+        try expectations.append(gpa, .{ .lines = calls.items, .from = ".viaOriginal -> ", .written = "'pick'", .count = 1, .role = "function", .name = "pick" });
+        try expectations.append(gpa, .{ .lines = references.items, .from = ".read -> ", .written = "'Token'", .count = 2, .role = "class", .name = "Token" });
+        for (expectations.items) |want| {
+            var seen: usize = 0;
+            for (want.lines) |line| {
+                if (std.mem.indexOf(u8, line, want.from) == null) continue;
+                if (std.mem.indexOf(u8, line, want.written) == null) continue;
+                seen += 1;
+                errdefer std.debug.print("line: {s}\n", .{line});
+                if (state.original) |path| {
+                    const target = try std.fmt.allocPrint(gpa, " -> {s}:{s}:{s} [fact:", .{ path, want.role, want.name });
+                    defer gpa.free(target);
+                    try testing.expect(std.mem.indexOf(u8, line, target) != null);
+                } else {
+                    try testing.expect(std.mem.indexOf(u8, line, "[unresolved: a renaming Kotlin import hides") != null);
+                }
+            }
+            try testing.expectEqual(want.count, seen);
+        }
+        if (state.alias) |path| {
+            const call = try std.fmt.allocPrint(gpa, ".viaAlias -> {s}:function:pick [fact:", .{path});
+            defer gpa.free(call);
+            try testing.expect(hasLine(calls.items, &.{call}));
+            const reference = try std.fmt.allocPrint(gpa, ".readAlias -> {s}:class:Token [fact:", .{path});
+            defer gpa.free(reference);
+            var aliased: usize = 0;
+            for (references.items) |line| {
+                if (std.mem.indexOf(u8, line, reference) != null) aliased += 1;
+            }
+            try testing.expectEqual(@as(usize, 2), aliased);
+        }
+    }
+}
+
+test "a Kotlin provider body edit reanalyzes no reader that rule 2 leaves unresolved on its own" {
+    // Plan 026 Stage 3 review P2: a call in a lambda, an object literal or
+    // under a local binding never consults the context, so it reads no
+    // provider. Only the direct caller is reanalyzed with the provider.
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const excluded = [_][2][]const u8{
+        .{ "a/src/app/Lambda.kt", "package app\n\nfun viaLambda(): String = run { pick() }\n" },
+        .{ "a/src/app/Object.kt", "package app\n\nfun viaObject(): Any = object {\n    fun m() = pick()\n}\n" },
+        .{ "a/src/app/Shadow.kt", "package app\n\nfun viaShadow(): String {\n    val pick = { \"local\" }\n    return pick()\n}\n" },
+    };
+    const direct = "a/src/app/Direct.kt";
+    const provider = "a/src/app/Pick.kt";
+    try tree.write(provider, "package app\n\nfun pick(): String = \"one\"\n");
+    try tree.write(direct, "package app\n\nfun direct(): String = pick()\n");
+    for (excluded) |file| try tree.write(file[0], file[1]);
+    var lines = try expectKotlinCallParity(&tree);
+    freeLines(gpa, &lines);
+
+    try testing.expect(dependsOn(&tree.index, direct, provider));
+    for (excluded) |file| {
+        errdefer std.debug.print("reader: {s}\n", .{file[0]});
+        try testing.expect(!dependsOn(&tree.index, file[0], provider));
+    }
+
+    const before = tree.invocations();
+    try tree.write(provider, "package app\n\nfun pick(): String = \"two\"\n");
+    lines = try expectKotlinCallParity(&tree);
+    defer freeLines(gpa, &lines);
+    // `expectKotlinCallParity` rescans `tree` once: the provider and its
+    // direct caller.
+    try testing.expectEqual(@as(usize, 2), tree.invocations() - before);
+    try testing.expect(hasLine(lines.items, &.{ "Direct.kt:.direct -> a/src/app/Pick.kt:function:pick [fact:", "'pick'" }));
+    try testing.expect(hasLine(lines.items, &.{ "Lambda.kt:.viaLambda -> ?pick [unresolved: Kotlin call is inside a lambda", "'pick'" }));
+    try testing.expect(hasLine(lines.items, &.{ "Shadow.kt:.viaShadow -> ?pick [unresolved: a local Kotlin binding competes", "'pick'" }));
 }

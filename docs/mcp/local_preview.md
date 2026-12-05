@@ -4,7 +4,7 @@ doc_type: "reference"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-09-18"
+updated: "2026-11-29"
 ---
 
 # Local MCP Preview
@@ -22,7 +22,10 @@ It does:
 
 - index one local directory (`--root`) into an in-memory graph at startup and
   publish one snapshot;
-- answer every tool call from the snapshot published when the call arrives;
+- answer every tool call from the snapshot published when the call arrives,
+  after confirming with a fresh scan that the configured root still matches it
+  (`semidx_health`, `semidx_sync`, and `semidx_refresh` excepted — see
+  [Result Fields](#result-fields));
 - report, for every claim it returns, the claim's resolution (`fact`,
   `unresolved`, `approximate`), freshness (`current`, `stale`), and producer;
 - rescan the root and publish the next snapshot when `semidx_refresh` is called.
@@ -63,10 +66,13 @@ You must not infer:
 
 The preview is built from source. Prerequisites:
 
-- Zig 0.16.0 exactly. Run `./scripts/check-zig-version.sh` before building.
-- `git` and network access once, for the grammar setup script.
+- The exact Zig version in [`.zigversion`](../../.zigversion).
+  Run `./scripts/check-zig-version.sh` before building.
+- `git` and network access once, to prepare the pinned grammars and binding
+  generator.
 - A tree-sitter runtime providing `tree_sitter/api.h` and `libtree-sitter.a`.
-  `zig build` looks under `/opt/homebrew`, `/usr/local`, and `/usr`; on macOS
+  `zig build` looks under `/opt/homebrew/opt/tree-sitter`, `/opt/homebrew`,
+  `/usr/local`, and `/usr`. On macOS,
   `brew install tree-sitter` provides both files (verified with 0.26.3). For any
   other install prefix pass `-Dtree-sitter-prefix=<prefix>` or set
   `SEMIDX_TREE_SITTER_PREFIX`.
@@ -74,8 +80,8 @@ The preview is built from source. Prerequisites:
 From the root of a semidx checkout:
 
 ```sh
-./scripts/setup-tree-sitter-grammars.sh   # once; clones pinned grammar sources into .tree-sitter-grammars/
-./scripts/check-zig-version.sh             # fails unless `zig version` is 0.16.0
+./scripts/check-zig-version.sh
+./scripts/setup-tree-sitter-grammars.sh   # prepares grammars and translate-c locally
 zig build                                  # installs zig-out/bin/semidx-mcp
 zig-out/bin/semidx-mcp --version           # semidx-mcp 0.1.0-preview.4
 zig build test-mcp                         # optional: unit tests and the stdio smoke test
@@ -101,6 +107,27 @@ zig build mcp -- --root .                  # same, through the build system
 | `--allow-evidence-text` | Opt-in: include the source text producers recorded as evidence for each claim, at most 400 bytes per claim. Off by default. See [Source Text](#source-text). |
 | `--version` | Print `semidx-mcp <product version>` to stdout and exit. |
 | `--help` | Print usage to stderr and exit. |
+| `--enable-jev-ranking` | Opt-in: accept complete outbound consent for the experimental Jev ranking projection ([ADR 013](../adr/013_optional_jev_ranking_projection.md), [Plan 015](../plans/015_optional_jev_ranking_projection.md)). Off by default; requires the three flags below and `TYPESAFE_API_KEY` together. |
+| `--jev-endpoint <url>` | The exact consented HTTPS destination, e.g. `https://api.typesafe.ai/v1/systemone`. No userinfo, query, or fragment. |
+| `--jev-model <id>` | A versioned model id, e.g. `jev-1.13.0`. Moving aliases such as `jev-latest` are rejected. |
+| `--jev-send <categories>` | Must be exactly `query-text,graph-metadata` (either order); no other value is accepted. |
+
+`--enable-jev-ranking` accepts only complete consent: any missing, partial, or
+invalid item among the four inputs above fails startup before indexing, and
+names the offending item without ever printing the key. `TYPESAFE_API_KEY` is
+read from the environment only when `--enable-jev-ranking` is present, and its
+value is never logged, printed, or returned. Complete consent is reported
+(redacted) under `outbound_projection` in `semidx_health` and advertises the
+experimental `semidx_rank_context` tool (see [Tools](#tools)). A real Jev HTTP
+adapter is wired in (Plan 015 Stage 3), using Zig's standard-library HTTP
+client only: it rejects redirects, retries at most once for a `429`/`529`
+that names a `Retry-After` fitting the remaining deadline, and never logs or
+returns the raw provider response or the API key. Its usefulness is not yet
+measured (Plan 015 Stage 4): until a labelled evaluation shows the ranking
+helps, treat any `ranking.status: "ranked"` result as an unproven ordering, not
+a recommendation. Every provider or transport failure, and any consent that is
+absent or incomplete, falls back to `ranking.status: "unavailable"` with the
+candidates in original graph order.
 
 Streams and exit status:
 
@@ -172,21 +199,36 @@ Read this before registering semidx with a client that uses a hosted model.
 
 ### First Calls
 
-Discover progressively: learn where to look, then open a small map, then ask
-focused questions. Every step uses the default compact
-[detail level](#detail-levels-and-budgets) and response budget:
+Call `semidx_sync` first, every session and after every edit: it is what makes
+every later call's `in_sync` trustworthy rather than assumed. Then discover
+progressively: learn where to look, then open a small map, then ask focused
+questions. Every step uses the default compact
+[detail level](#detail-levels-and-budgets) and response budget.
 
-1. `semidx_health`: is every unit `current`, and which languages have parsers?
-2. `semidx_outline`: which directories and files exist under the root, and how
+`semidx_sync` and every call after it are dependent calls, not independent
+ones: never launch them in parallel. A call launched before an in-flight sync
+completes could observe either snapshot, which defeats the point of syncing
+first ([ADR 014](../adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)).
+
+1. `semidx_sync`: idempotent, so calling it when nothing changed costs one
+   scan and changes nothing. Skipping it does not skip the check — every
+   graph-reading tool below still runs the same comparison and fails closed
+   on a mismatch — it only means finding out from a tool error instead of
+   from this call.
+2. `semidx_health`, only when a diagnostic summary is useful before narrowing
+   further: is every unit `current` (snapshot-relative — see
+   [Result Fields](#result-fields)), and which languages have parsers?
+3. `semidx_outline`: which directories and files exist under the root, and how
    many units, definitions, and diagnostics each holds? Repeat with a
    directory's `path_prefix` to descend. It lists no definitions.
-3. `semidx_repo_map` with the `path_prefix` of one directory (or file): which
+4. `semidx_repo_map` with the `path_prefix` of one directory (or file): which
    top-level definitions exist there, and at which lines?
-4. `semidx_find_definitions` with a `name`: where is a definition introduced?
-5. `semidx_references` or `semidx_context` on it: what calls it, what does it
+5. `semidx_find_definitions` with a `name`: where is a definition introduced?
+6. `semidx_references` or `semidx_context` on it: what calls it, what does it
    call, and which of those claims are facts? For impact beyond one step, give
    `semidx_context` a `direction` and `depth: 2`.
-6. `semidx_refresh` after editing files, before trusting later answers.
+7. `semidx_sync` again after editing files, before trusting later answers
+   (`semidx_refresh` remains a compatible alias over the same operation).
 
 When a result is cut, read its `narrowing_hints` and narrow the next call
 rather than raising every limit; follow `next_cursor` only when you need the
@@ -252,10 +294,13 @@ defaults, and maxima the server validates.
 | `semidx_find_definitions` | `name`, `path`, `language`, `role`, `freshness` (`current`), `resolution` (`any`), `limit` (50, max 500), `max_response_bytes`, `cursor` | Definitions matching every given filter, each with its existence claim's resolution, producer, and freshness. |
 | `semidx_references` | `entity_id`, or `name` with optional `path`/`language`; `direction` (`incoming`), `freshness` (`current`), `resolution` (`any`), `limit` (100, max 1000), `mention_limit` (50, max 500), `detail` (`compact`), `max_response_bytes`, `cursor` | The target definitions (at most 50, on every page), the `REFERENCES`/`CALLS` relationships into them (`incoming`) or out of them (`outgoing`), and `unresolved_mentions` (see below). A call is one occurrence and is listed once. `compact` renders each target once, with its existence claim, and names a relationship end that is a target by `id` alone; `full` renders both ends of every relationship. |
 | `semidx_context` | `entity_id`, `name` (with optional `path`/`language`), or `path` alone for a source unit; `freshness` (`current`), `direction` (`both`), `depth` (1, max 3), `relationship_limit` (50, max 500, per direction), `diagnostic_limit` (50, max 500), `detail` (`compact`), `max_response_bytes` | Up to 10 focus entities, each with its unit's analysis state, incoming and outgoing relationships of every kind (only those `direction` includes), the unit's diagnostics, and the entity's last identity event. `compact` names the focus end of each relationship by `id` alone and renders the other end, resolutions, producers, evidence, and diagnostics without their full fields; `full` renders them all. `depth` 2 or 3 adds a [traversal](#traversal). |
-| `semidx_refresh` | none | The new and previous snapshot revisions, `entity_ids_preserved` (false when this refresh published an index rebuilt after a failure), the scan outcome (unchanged, changed, renamed, added, removed, analyzed, ambiguous renames, invalidated), unit counts, and diagnostic counts. |
+| `semidx_sync` | none | Idempotent scan/compare/publish ([ADR 014](../adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md) D3): scans the root, compares its source-state identity with the published snapshot's, and either leaves the snapshot untouched (`changed: false`) or reconciles and publishes once (`changed: true`). Same result shape as `semidx_refresh`. |
+| `semidx_refresh` | none | A compatibility alias for `semidx_sync` over the same operation, keeping its historical field names: `previous_revision`, `entity_ids_preserved` (false when this call published an index rebuilt after a failure), the scan outcome (unchanged, changed, renamed, added, removed, analyzed, ambiguous renames, invalidated), unit counts, and diagnostic counts — plus `changed`, `snapshot.source_state_id`, and `working_copy` (see below). |
+| `semidx_rank_context` (experimental, only when `--enable-jev-ranking` consent is complete) | `query`; `entity_id`, `name` (with optional `path`/`language`), or `path`; `freshness` (`current`), `direction` (`both`), `depth` (1, max 3), `relationship_limit` (50, max 500), `candidate_limit` (20, max 32), `max_response_bytes` | The same focus and candidate selection as `semidx_context`, plus a `ranking` block: `kind: "approximate_projection"`, `status` (`"ranked"` or `"unavailable"`), provider/model/destination/category provenance, and a `ranking.probability`/`ranking.original_position` per candidate. Every selected candidate is always present; only order and the `ranking` block ever depend on the provider. Absent from `tools/list` and rejected as an unknown tool when ranking is not enabled. See [ADR 013](../adr/013_optional_jev_ranking_projection.md) and [Plan 015](../plans/015_optional_jev_ranking_projection.md). |
 
 `freshness` is `current`, `stale`, or `any`. `resolution` is `any`, `fact`,
-`unresolved`, or `approximate`. `language` is `java`, `clojure`, or `zig`.
+`unresolved`, or `approximate`. `language` is `java`, `clojure`, `zig`,
+`python`, `elixir`, `kotlin`, or `swift`.
 `detail` is `compact` or `full`. `direction` is `incoming`, `outgoing`, or
 `both`. `max_response_bytes` defaults to 32000 (max 2000000).
 `role` is the frontend's role for a definition: for Zig `function` or
@@ -270,6 +315,24 @@ Every structured result carries:
 | --- | --- |
 | `snapshot.revision` | The graph revision every value in this result was read from. |
 | `semantic_contract_version` | Always `null`: no semantic contract is published. |
+
+Every successful result additionally carries `snapshot.source_state_id`
+(64 lowercase hex characters, a deterministic identity over what the scan
+immediately before that result saw — [ADR 014](../adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
+D2) and `working_copy: {status, observed_source_state_id}`. `semidx_outline`,
+`semidx_repo_map`, `semidx_find_definitions`, `semidx_references`,
+`semidx_context`, and `semidx_rank_context` run this comparison as a
+fail-closed preflight (ADR 014 D4) immediately before answering: a match
+(`status: "in_sync"`) is the only way to reach a successful result from one of
+them, so `working_copy.status` in a successful result from these six is
+always `"in_sync"`; a mismatch or scan failure returns a tool error naming
+`semidx_sync` as the next step instead (see [Errors](#errors)) and renders no
+graph data. `semidx_health` runs the same comparison but never fails closed:
+it reports whichever status the comparison found — `in_sync`, `out_of_date`,
+or `scan_failed` — alongside its usual counts, so it stays callable to
+diagnose a mismatch rather than being blocked by one. `semidx_sync` and
+`semidx_refresh` report the post-operation state, always `"in_sync"`, since a
+completed sync is itself the comparison.
 
 The product version (`0.1.0-preview.4`) is reported by `--version`, in
 `serverInfo.version`, and as `product_version` in `semidx_health`. It versions
@@ -577,6 +640,8 @@ and `from`, the entity it was found from. In a traversal result:
 | `cursor` altered after it was issued, issued by another server process, or issued by another tool, at another snapshot revision, or for other arguments | Tool result with `isError: true` saying which, and to repeat the call without `cursor` after a refresh |
 | Refresh cannot scan the root | Tool result with `isError: true`; the index is unchanged and the previous snapshot stays published |
 | Refresh fails while reconciling or publishing | Tool result with `isError: true` saying whether the index was rebuilt; the previous snapshot stays published, and the next refresh publishes the rebuilt index or retries the rebuild |
+| A graph-reading tool's preflight scan finds the working copy out of date | Tool result with `isError: true`, text starting `semidx_preflight_out_of_date:`, naming `semidx_sync` as the next step; no `structuredContent`, no graph data, and no change to the published snapshot, revision, or graph counts |
+| A graph-reading tool's preflight scan fails | Tool result with `isError: true`, text starting `semidx_preflight_scan_failed:`, naming `semidx_sync` as the next step; no `structuredContent`, no graph data, and no change to the published snapshot |
 
 Notifications, including malformed ones, are never answered.
 
@@ -641,8 +706,10 @@ Notifications, including malformed ones, are never answered.
   configuration changes that. Expect it to be most of what Java leaves
   unresolved.
 - The graph lives in memory and is rebuilt on every start. Edits are observed
-  only after `semidx_refresh`. A refresh with no source changes publishes the
-  same revision.
+  only after `semidx_sync` (or its compatible alias `semidx_refresh`). A sync
+  over unchanged source publishes the same revision, unchanged (idempotent);
+  every other graph-reading tool fails closed instead of answering when a
+  fresh scan does not match the published snapshot.
 - List results stop at the response budget, 32000 structured bytes by
   default, plus the few hundred bytes of fields that close a result. Every
   tool result also repeats its structured object as JSON text for clients
@@ -650,8 +717,8 @@ Notifications, including malformed ones, are never answered.
   65 KB on the wire. Whether a client shows the model one copy or both, and
   where it starts warning or spilling to a file, depends on the client. An
   explicit `max_response_bytes` up to 2000000 returns larger results, and
-  `semidx_health` and `semidx_refresh` are not budgeted (their size does not
-  grow with the number of definitions).
+  `semidx_health`, `semidx_sync`, and `semidx_refresh` are not budgeted (their
+  size does not grow with the number of definitions).
 - A refresh that fails after reconciliation started (for example, out of
   memory) never publishes a partly updated graph. The server discards that index
   and rebuilds a fresh one from the same scan; the published snapshot stays the

@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-09-17"
+updated: "2026-12-02"
 ---
 
 # Testing and Verification Policy
@@ -58,6 +58,31 @@ defects.
   error reporting.
 - Each external runtime dependency: local absence, CI/offline behavior, path or
   env-var resolution, generated-artifact freshness, and startup mode.
+
+## Review Quality Rubric
+
+Assess implementation quality for the behavior under review. When reviewing
+a proposed fix, also assess fix quality for the finding it addresses.
+
+| Assessment | Criterion | Evidence for a score of 2 |
+| --- | --- | --- |
+| Implementation | Semantic correctness | The changed behavior matches the applicable contract or language semantics. When a resolution rule changes, check an exact target and the relevant boundary where the result should be unresolved or absent. |
+| Implementation | Supported coverage | A representative supported case still produces the expected result across relevant paths, such as same-file and imported definitions. |
+| Implementation | Incremental equivalence | The affected edit sequence and a fresh index of the same final files agree on the observed semantics. |
+| Implementation | Failure handling | Relevant failures leave resource ownership and observable state consistent. |
+| Fix | Root cause | The evidence identifies the cause and shows how the fix addresses it. |
+| Fix | Before and after | The same focused reproduction fails for the reported reason before the fix and passes after it. |
+| Fix | Neighboring counterexample | A distinct case exercising the same rule produces the expected fallback or otherwise respects the rule's boundary. |
+| Fix | Positive control | A supported case exercising the same rule still produces the expected result. |
+
+Use **0** when the evidence is missing or contradicts the criterion, **1**
+when it supports only part of the criterion, and **2** when it satisfies the
+criterion. Distinguish a failed check from a missing check in the evidence
+note. Use **N/A** with a reason for criteria outside the reviewed scope.
+
+Record the acceptance decision separately as `accepted` or `blocked`.
+A blocking finding or missing required evidence takes precedence over the
+scores. The scores describe only the recorded scope and evidence.
 
 ## Verification Lanes
 
