@@ -958,16 +958,16 @@ Fixes on top of `090f4e5` for the review of `b0090f0`. Fix cycle count: 1.
   matching imported classifier without proving it is available for the
   superclass binding. Treat an unproven superclass binding as unresolved
   before using its inventory or skipping it as an interface.
-+- The same false fact appears with `import other.HiddenBase as Base` when
+- The same false fact appears with `import other.HiddenBase as Base` when
   `HiddenBase` is a hidden interface. As a positive control, removing the
   annotation from the imported open class makes kotlinc select `other.Base`
   and the top-level `demo.Token`, matching MCP. A live add/remove annotation
   edit preserved the reader ID and matched a fresh MCP index at each step.
   Both indexes retained the wrong fact at the hidden step.
-+- `zig fmt --check build.zig src tests` passed. The independent
+- `zig fmt --check build.zig src tests` passed. The independent
   `zig build test test-mcp preview-gate --summary all` passed 37/37 steps,
   with 476 tests passed and two skipped.
-+- **Stage 2 acceptance: `blocked` on the newly found P1.** Fix cycle 1
+- **Stage 2 acceptance: `blocked` on the newly found P1.** Fix cycle 1
   scores 8/8 (10/10) for the alias correction: root cause 2, before and after
   2, neighboring counterexamples 2, positive controls 2. Stage 2 implementation
   remains 6/8 (7.8/10): semantic correctness 0, supported coverage 2,
@@ -1013,3 +1013,34 @@ Fixes for the review of fix cycle 1 (`c30789a`). Completed fix cycles: 2.
     477/479 tests passed (2 skipped).
   - `./scripts/check-register-status.sh`: no drift.
 - **Status.** Awaiting independent review. Stage 3 is not started.
+
+### Stage 2 fix cycle 2 acceptance review, 2026-12-04
+
+- **Accepted revision:** `3b79db7`. Stage 2 required two completed fix cycles.
+  Both P1 findings were in the initial Stage 2 implementation and discovered
+  in separate reviews. The two corrections and the G16/G17 expectation
+  correction are independently verified.
+- In a live MCP edit, adding and removing `HIDDEN` on `other.Base` produced
+  `fact → unresolved → fact` for both signature occurrences, kept the reader
+  ID and `Token?` evidence, and matched a fresh index at each state. The same
+  guard declined the hidden interface imported under an alias. In an
+  additional compiler probe without an explicit import, kotlinc selects
+  `java.lang.Thread$State` after passing over the hidden same-package
+  `Thread`; MCP now leaves the signature type unresolved. A visible
+  same-package superclass still reports the nested-classifier reason.
+- Rechecked the earlier alias correction through live MCP with the type in
+  the reader, a colliding class added or removed, a separate provider file,
+  and the provider returned to the reader. Both references target `Pixel`
+  in every state and preserve `Alias?`. All 15 labeled positive occurrences
+  on pinned `gameboy-lib` still resolve to their expected declarations.
+- Independent verification passed: `zig fmt --check build.zig src tests`,
+  `zig build test test-mcp preview-gate --summary all` (37/37 steps, 477 tests
+  passed, two skipped), and `./scripts/check-register-status.sh`.
+- **Stage 2 acceptance: `accepted`.** Implementation 8/8 (10/10): semantic
+  correctness 2, supported coverage 2, incremental equivalence 2, failure
+  handling 2 in the reviewed rule 1 slice. Fix cycle 2 scores 8/8 (10/10):
+  root cause 2, before and after 2, neighboring counterexamples 2, positive
+  controls 2.
+- Stage 3 is the next implementation stage. `gameboy-lib` validates rule 1;
+  rule 2 still needs its own real-project sample or an explicit decision to
+  use the labeled fixtures for positive admission evidence.
