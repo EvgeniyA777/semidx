@@ -2,7 +2,7 @@
 title: "Bounded call paths for impact analysis"
 doc_type: "plan"
 lifecycle: "active"
-status: "planned"
+status: "in_progress"
 agent_action: "reference_for_context"
 updated: "2026-12-05"
 ---
@@ -11,8 +11,7 @@ updated: "2026-12-05"
 
 [Decision](../adr/027_explain_impact_with_bounded_call_paths.md)
 
-Create and link `docs/reports/032_bounded_call_paths_for_impact_analysis_progress.md`
-when implementation starts.
+[Progress log](../reports/032_bounded_call_paths_for_impact_analysis_progress.md)
 
 ## Goal And Scope
 
