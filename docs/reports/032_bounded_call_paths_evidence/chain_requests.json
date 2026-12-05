@@ -1,0 +1,35 @@
+{
+  "control": {
+    "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+    "name": "hop_0_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+  },
+  "requests": [
+    {
+      "label": "chain_response_limited",
+      "from": {
+        "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+        "name": "hop_0_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+      },
+      "to": {
+        "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+        "name": "hop_600_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+      },
+      "expected": "response_limit_reached",
+      "verify_bytes": true
+    },
+    {
+      "label": "chain_found",
+      "from": {
+        "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+        "name": "hop_0_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+      },
+      "to": {
+        "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+        "name": "hop_600_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+      },
+      "max_response_bytes": 2000000,
+      "expected": "found",
+      "expected_hops": 600
+    }
+  ]
+}

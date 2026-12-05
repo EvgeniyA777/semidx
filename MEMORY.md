@@ -198,6 +198,18 @@ documents that own history, rationale, and evidence.
   complete Jev ranking consent, the experimental `semidx_rank_context`
   ([ADR 013](docs/adr/013_optional_jev_ranking_projection.md),
   [Plan 015](docs/plans/015_optional_jev_ranking_projection.md)).
+- `semidx_call_path` returns one shortest chain of current fact `CALLS` between
+  two live, current definitions, with each hop's call site and producer, by a
+  BFS in `src/mcp/call_path.zig` charged per raw outgoing candidate
+  ([ADR 027](docs/adr/027_explain_impact_with_bounded_call_paths.md),
+  [Plan 032](docs/plans/032_bounded_call_paths_for_impact_analysis.md)).
+  Outcomes are `found`, a scoped `no_path` that may cite one reached unresolved
+  call, `search_limit_reached`, and `response_limit_reached` with the exact
+  proof size; `next_step` guides the retry. Endpoint ids need the
+  `snapshot.token` that `semidx_find_definitions` returns: a per-process MAC of
+  the revision, refused after a publication or restart. The qualified candidate
+  budget is 1000; `--call-path-max-candidates` can only lower it. No result
+  carries source text.
 - MCP results return graph values only by default: ids, paths, ranges, kinds,
   relationships, and per-claim resolution, freshness, and producer
   (`semantic_contract_version: null`). Every result also carries

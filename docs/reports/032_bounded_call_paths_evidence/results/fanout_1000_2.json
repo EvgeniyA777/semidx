@@ -1,0 +1,187 @@
+{
+  "root": "<synthetic>/fanout",
+  "budget": 1000,
+  "snapshot_revision": 26,
+  "units": 14,
+  "assertions": 1707031,
+  "startup_ns": 18311240625,
+  "rss_before_startup_bytes": 2195456,
+  "rss_after_startup_bytes": 1293729792,
+  "control": {
+    "definition": {
+      "path": "fanout_0.zig",
+      "name": "f0"
+    },
+    "rss_before_bytes": 1293402112,
+    "rss_after_bytes": 1295466496,
+    "sequence": {
+      "n": 15,
+      "p50_ns": 51268249,
+      "p95_ns": 51994917,
+      "max_ns": 51994917,
+      "first5_ns": [
+        51399249,
+        51242750,
+        51305167,
+        51994917,
+        51240082
+      ],
+      "last5_ns": [
+        51314959,
+        50874084,
+        51516792,
+        51100500,
+        51936583
+      ]
+    },
+    "semidx_sync": {
+      "n": 15,
+      "p50_ns": 8897916,
+      "p95_ns": 9065459,
+      "max_ns": 9065459,
+      "first5_ns": [
+        8782708,
+        8872417,
+        8897916,
+        8937625,
+        9065459
+      ],
+      "last5_ns": [
+        8923292,
+        8950792,
+        8982250,
+        8879458,
+        8799083
+      ]
+    },
+    "semidx_find_definitions": {
+      "n": 15,
+      "p50_ns": 13874125,
+      "p95_ns": 14142625,
+      "max_ns": 14142625,
+      "first5_ns": [
+        14074375,
+        13871083,
+        13874125,
+        14142625,
+        13739666
+      ],
+      "last5_ns": [
+        13908042,
+        13698958,
+        13869792,
+        13909500,
+        14106875
+      ]
+    },
+    "semidx_references": {
+      "n": 15,
+      "p50_ns": 14068000,
+      "p95_ns": 14351750,
+      "max_ns": 14351750,
+      "first5_ns": [
+        14081708,
+        14068000,
+        14075209,
+        14308917,
+        13991166
+      ],
+      "last5_ns": [
+        13970875,
+        13887417,
+        14351750,
+        13922917,
+        14332000
+      ]
+    },
+    "semidx_context": {
+      "n": 15,
+      "p50_ns": 14405167,
+      "p95_ns": 14698625,
+      "max_ns": 14698625,
+      "first5_ns": [
+        14460458,
+        14431250,
+        14457917,
+        14605750,
+        14443791
+      ],
+      "last5_ns": [
+        14512750,
+        14336917,
+        14313000,
+        14388625,
+        14698625
+      ]
+    }
+  },
+  "requests": [
+    {
+      "label": "fanout_capped",
+      "from": {
+        "path": "fanout_0.zig",
+        "name": "f0"
+      },
+      "to": {
+        "path": "target.zig",
+        "name": "target"
+      },
+      "max_hops": null,
+      "max_response_bytes": null,
+      "expected": "search_limit_reached",
+      "outcome": "search_limit_reached",
+      "expected_hops": null,
+      "matches_expected": true,
+      "consistent_across_repetitions": true,
+      "inspected_candidates": 1000,
+      "hops": null,
+      "required_path_bytes": null,
+      "independent_path_bytes": null,
+      "next_step": "inspect_callers",
+      "rss_before_bytes": 1287356416,
+      "rss_after_bytes": 1287405568,
+      "traversal": {
+        "n": 15,
+        "p50_ns": 16708,
+        "p95_ns": 22250,
+        "max_ns": 22250,
+        "first5_ns": [
+          18125,
+          16417,
+          16334,
+          16125,
+          16500
+        ],
+        "last5_ns": [
+          16167,
+          18459,
+          16209,
+          16125,
+          17709
+        ]
+      },
+      "end_to_end": {
+        "n": 15,
+        "p50_ns": 8749459,
+        "p95_ns": 9104625,
+        "max_ns": 9104625,
+        "first5_ns": [
+          8870042,
+          8653417,
+          8925333,
+          8794333,
+          8873042
+        ],
+        "last5_ns": [
+          8651750,
+          8681750,
+          8749459,
+          9104625,
+          8605875
+        ]
+      }
+    }
+  ],
+  "peak_rss_bytes": 1295482880,
+  "rss_at_end_bytes": 1287405568
+}

@@ -363,9 +363,31 @@ pub fn build(b: *std.Build) void {
     const run_mcp_smoke = b.addRunArtifact(mcp_smoke);
     test_step.dependOn(&run_mcp_smoke.step);
 
-    const mcp_test_step = b.step("test-mcp", "Run the MCP preview's unit tests and stdio smoke test");
+    // The call-path stdio proof (Plan 032 Stage 4) over fixtures/call_path.
+    const call_path_options = b.addOptions();
+    call_path_options.addOptionPath("mcp_exe", mcp_exe.getEmittedBin());
+    call_path_options.addOption([]const u8, "fixtures_dir", pathFromRoot(b, "fixtures/call_path"));
+    const mcp_call_path = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/mcp_call_path_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            // The stdio client polls the child's exit with `waitpid`.
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "build_options", .module = call_path_options.createModule() },
+            },
+        }),
+    });
+    const run_mcp_call_path = b.addRunArtifact(mcp_call_path);
+    // The fixtures are read at run time.
+    run_mcp_call_path.has_side_effects = true;
+    test_step.dependOn(&run_mcp_call_path.step);
+
+    const mcp_test_step = b.step("test-mcp", "Run the MCP preview's unit tests and stdio smoke and call-path tests");
     mcp_test_step.dependOn(&run_mcp_tests.step);
     mcp_test_step.dependOn(&run_mcp_smoke.step);
+    mcp_test_step.dependOn(&run_mcp_call_path.step);
 
     // Dogfood proofs over this repository. Both work on a temporary copy of
     // the source units a scan of the repository finds; neither edits the

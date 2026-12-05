@@ -4,7 +4,7 @@ doc_type: "reference"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-11-29"
+updated: "2026-12-05"
 ---
 
 # Local MCP Preview
@@ -105,6 +105,7 @@ zig build mcp -- --root .                  # same, through the build system
 | --- | --- |
 | `--root <dir>` | Directory to index. Default: the current directory. Result paths are relative to it and `/`-separated. |
 | `--allow-evidence-text` | Opt-in: include the source text producers recorded as evidence for each claim, at most 400 bytes per claim. Off by default. See [Source Text](#source-text). |
+| `--call-path-max-candidates <n>` | Lower the [call path](#call-paths) candidate budget from its qualified default of 1000 to `n`, at least 1. A larger value is a usage error. |
 | `--version` | Print `semidx-mcp <product version>` to stdout and exit. |
 | `--help` | Print usage to stderr and exit. |
 | `--enable-jev-ranking` | Opt-in: accept complete outbound consent for the experimental Jev ranking projection ([ADR 013](../adr/013_optional_jev_ranking_projection.md), [Plan 015](../plans/015_optional_jev_ranking_projection.md)). Off by default; requires the three flags below and `TYPESAFE_API_KEY` together. |
@@ -227,7 +228,10 @@ first ([ADR 014](../adr/014_distinguish_snapshot_analysis_from_working_copy_sync
 6. `semidx_references` or `semidx_context` on it: what calls it, what does it
    call, and which of those claims are facts? For impact beyond one step, give
    `semidx_context` a `direction` and `depth: 2`.
-7. `semidx_sync` again after editing files, before trusting later answers
+7. `semidx_call_path` when the question names two definitions: does one reach
+   the other through established calls, and through which call sites? See
+   [Call Paths](#call-paths).
+8. `semidx_sync` again after editing files, before trusting later answers
    (`semidx_refresh` remains a compatible alias over the same operation).
 
 When a result is cut, read its `narrowing_hints` and narrow the next call
@@ -291,11 +295,12 @@ defaults, and maxima the server validates.
 | `semidx_health` | none | Product version, root, snapshot revision, refresh recovery state (`recovery`: rebuild count, a rebuilt index awaiting publication, a rebuild still needed), unit counts by analysis state and language, entity and assertion counts, per-language parser availability and declared coverage, diagnostic counts, the last scan outcome, and whether evidence text is enabled. |
 | `semidx_outline` | `path_prefix` (a directory; omitted for the root), `language`, `limit` (100, max 1000 entries), `max_response_bytes`, `cursor` | The directories and files directly under `path_prefix`, sorted by name, with counts and no definitions. See [Outline](#outline). |
 | `semidx_repo_map` | `path_prefix`, `language`, `limit` (100, max 1000 files), `definitions_per_file` (50, max 500), `detail` (`compact`), `max_response_bytes`, `cursor` | Units sorted by path, each with its analysis state, diagnostic counts, and top-level definitions (definitions with an empty container path), plus the number of nested definitions. `path_prefix` is a plain string prefix of unit paths. `compact` gives each unit's `id`, `path`, `language`, and `analysis`, and each definition's `id`, `role`, `name`, `freshness`, and `range` lines; `full` gives the unit's revisions and entity id and each definition as an entity with its `evidence`. |
-| `semidx_find_definitions` | `name`, `path`, `language`, `role`, `freshness` (`current`), `resolution` (`any`), `limit` (50, max 500), `max_response_bytes`, `cursor` | Definitions matching every given filter, each with its existence claim's resolution, producer, and freshness. |
+| `semidx_find_definitions` | `name`, `path`, `language`, `role`, `freshness` (`current`), `resolution` (`any`), `limit` (50, max 500), `max_response_bytes`, `cursor` | Definitions matching every given filter, each with its existence claim's resolution, producer, and freshness. `snapshot.token` binds the returned ids to this snapshot and process for `semidx_call_path`. |
 | `semidx_references` | `entity_id`, or `name` with optional `path`/`language`; `direction` (`incoming`), `freshness` (`current`), `resolution` (`any`), `limit` (100, max 1000), `mention_limit` (50, max 500), `detail` (`compact`), `max_response_bytes`, `cursor` | The target definitions (at most 50, on every page), the `REFERENCES`/`CALLS` relationships into them (`incoming`) or out of them (`outgoing`), and `unresolved_mentions` (see below). A call is one occurrence and is listed once. `compact` renders each target once, with its existence claim, and names a relationship end that is a target by `id` alone; `full` renders both ends of every relationship. |
 | `semidx_context` | `entity_id`, `name` (with optional `path`/`language`), or `path` alone for a source unit; `freshness` (`current`), `direction` (`both`), `depth` (1, max 3), `relationship_limit` (50, max 500, per direction), `diagnostic_limit` (50, max 500), `detail` (`compact`), `max_response_bytes` | Up to 10 focus entities, each with its unit's analysis state, incoming and outgoing relationships of every kind (only those `direction` includes), the unit's diagnostics, and the entity's last identity event. `compact` names the focus end of each relationship by `id` alone and renders the other end, resolutions, producers, evidence, and diagnostics without their full fields; `full` renders them all. `depth` 2 or 3 adds a [traversal](#traversal). |
 | `semidx_sync` | none | Idempotent scan/compare/publish ([ADR 014](../adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md) D3): scans the root, compares its source-state identity with the published snapshot's, and either leaves the snapshot untouched (`changed: false`) or reconciles and publishes once (`changed: true`). Same result shape as `semidx_refresh`. |
 | `semidx_refresh` | none | A compatibility alias for `semidx_sync` over the same operation, keeping its historical field names: `previous_revision`, `entity_ids_preserved` (false when this call published an index rebuilt after a failure), the scan outcome (unchanged, changed, renamed, added, removed, analyzed, ambiguous renames, invalidated), unit counts, and diagnostic counts — plus `changed`, `snapshot.source_state_id`, and `working_copy` (see below). |
+| `semidx_call_path` | `from_entity_id`, `to_entity_id`, `snapshot_token` (all required); `max_hops` (omitted: no hop bound); `max_response_bytes` | One shortest chain of current fact `CALLS` from the first definition to the second, with every hop's call site and producer, or a scoped negative, a work-limit stop, or a proof too large for the response budget. See [Call Paths](#call-paths). |
 | `semidx_rank_context` (experimental, only when `--enable-jev-ranking` consent is complete) | `query`; `entity_id`, `name` (with optional `path`/`language`), or `path`; `freshness` (`current`), `direction` (`both`), `depth` (1, max 3), `relationship_limit` (50, max 500), `candidate_limit` (20, max 32), `max_response_bytes` | The same focus and candidate selection as `semidx_context`, plus a `ranking` block: `kind: "approximate_projection"`, `status` (`"ranked"` or `"unavailable"`), provider/model/destination/category provenance, and a `ranking.probability`/`ranking.original_position` per candidate. Every selected candidate is always present; only order and the `ranking` block ever depend on the provider. Absent from `tools/list` and rejected as an unknown tool when ranking is not enabled. See [ADR 013](../adr/013_optional_jev_ranking_projection.md) and [Plan 015](../plans/015_optional_jev_ranking_projection.md). |
 
 `freshness` is `current`, `stale`, or `any`. `resolution` is `any`, `fact`,
@@ -610,6 +615,109 @@ and `from`, the entity it was found from. In a traversal result:
   and `edges_truncated` says whether fewer edges were listed. An entity reached
   only through an edge that was not listed is not expanded.
 
+## Call Paths
+
+`semidx_call_path` answers whether one known definition reaches another through
+a chain of statically established calls, and shows the call site behind each
+hop ([ADR 027](../adr/027_explain_impact_with_bounded_call_paths.md)). Order the
+endpoints as the calls go: for a change in `parseCurrency` that may affect
+`handleInvoice`, search **from** `handleInvoice` **to** `parseCurrency`. For
+open-ended exploration of callers, use `semidx_context` with
+`direction: "incoming"`.
+
+Call `semidx_sync`, resolve both definitions with `semidx_find_definitions`
+(exact `name` and `path`, `resolution: "fact"`), and disambiguate a lookup that
+returns more than one before asking:
+
+```json
+{"from_entity_id": 123, "to_entity_id": 456, "snapshot_token": "0123456789abcdef0123456789abcdef"}
+```
+
+**Snapshot token.** Every `semidx_find_definitions` and `semidx_call_path`
+result carries `snapshot.token`, 32 lowercase hex characters. Pass the token the
+two lookups returned; if they differ, look both up again. The token stays the
+same within one published snapshot, including across a sync that changes
+nothing, and changes with the next publication and with every server restart.
+Revisions and entity ids repeat across processes, so the token is what keeps a
+cached or replayed request from naming a different pair of definitions. It is
+checked after the preflight and before either id is read; a stale, foreign,
+malformed, or altered token is the tool error `semidx_snapshot_token_mismatch`.
+
+**Scope.** Every step is a recorded `CALLS` assertion that is a current fact
+naming a live, current definition in a unit whose analysis is current. Unresolved
+calls, approximate candidates, stale claims, `REFERENCES`, and name matches
+never supply a step. A path is static declaration reachability within what the
+frontends establish: not execution, dispatch, reflection, callbacks, or data
+flow. Coverage differs by language and construct; see the
+[capability matrix](../spec/capability_matrix.md).
+
+**Depth.** Omit `max_hops` to search for a path of any length; that is the
+recommended first call when the question names no bound. Use `1` for a direct
+call and `2` for at most one intermediate definition. The bound is inclusive.
+
+**Work.** The search reads at most a candidate budget of outgoing relationships,
+counting every one it reads, eligible or not. The qualified default is 1000;
+`--call-path-max-candidates` can lower it. The result reports
+`candidate_budget` and `inspected_candidates`.
+
+Every result carries `from_entity_id`, `to_entity_id`, `max_hops` (null when
+omitted), `candidate_budget`, `inspected_candidates`, `outcome`, and
+`budget.max_response_bytes`. No result carries source text, with or without
+`--allow-evidence-text`.
+
+| `outcome` | Meaning |
+| --- | --- |
+| `found` | `path` holds the route with the fewest calls: `hops`, ordered `definitions` (`id`, `name`, `path`, `range`), and ordered `steps` (`assertion_id`, `source_id`, `target_id`, `kind`, `resolution`, `freshness`, `producer`, `call_site` with `path` and `range`). Among equal routes the first discovered in snapshot order wins, so a repeated query on one snapshot answers the same way. |
+| `no_path` | The search finished and the eligible recorded graph has no route, through `max_hops` when given. Program behavior the graph does not record stays open. It may carry `unresolved_example`. |
+| `search_limit_reached` | The candidate budget stopped the search. Reachability is undetermined. |
+| `response_limit_reached` | A route was found, but its encoded `path` is larger than `max_response_bytes`. `required_path_bytes` is its exact size; no part of it is returned. |
+
+A found two-hop path, abridged:
+
+```json
+{"outcome": "found", "path": {"hops": 2,
+  "definitions": [
+    {"id": 7, "name": "begin", "path": "start.zig", "range": {"start_line": 7, "end_line": 10}},
+    {"id": 9, "name": "relay", "path": "middle.zig", "range": {"start_line": 3, "end_line": 5}},
+    {"id": 14, "name": "arrive", "path": "finish.zig", "range": {"start_line": 1, "end_line": 3}}],
+  "steps": [
+    {"assertion_id": 31, "source_id": 7, "target_id": 9, "kind": "calls", "resolution": {"category": "fact"},
+     "freshness": "current", "producer": {"name": "frontend.zig"},
+     "call_site": {"path": "start.zig", "range": {"start_line": 9, "end_line": 9}}},
+    {"assertion_id": 35, "source_id": 9, "target_id": 14, "kind": "calls", "resolution": {"category": "fact"},
+     "freshness": "current", "producer": {"name": "frontend.zig"},
+     "call_site": {"path": "middle.zig", "range": {"start_line": 4, "end_line": 4}}}]}}
+```
+
+**Unresolved example.** A `no_path` result may cite the first current,
+unresolved call the search read from a definition it reached, as
+`unresolved_example`: `prefix`, the proven route from the start to the
+definition that makes the call (one definition and zero hops when that is the
+start), and `call`, with its `assertion_id`, `source_id`, `designator`,
+`resolution` with its explanation, `freshness`, `producer`, and `call_site`. It
+is a place to look, not a link: it names no target, even when its written name
+is the requested definition's. When it does not fit `max_response_bytes` it is
+left out whole and `unresolved_example_omitted` is `true`.
+
+**Next steps.** `next_step.action` says what can address a limit. It is
+guidance for a later request and claims nothing about reachability.
+
+| Result | `next_step` |
+| --- | --- |
+| `found` | none: the proof is complete |
+| `no_path` with `max_hops`, when a definition at the bound has outgoing candidates the search did not read | `retry_without_max_hops`: repeat without `max_hops`, only if the question allows a longer path. Deeper candidates exist; whether any is an eligible call is unknown. |
+| `no_path` otherwise | none: report the completed negative within the searched facts and scope; `semidx_references` and `semidx_health` give more on unresolved evidence and unavailable analysis |
+| `search_limit_reached` | `inspect_callers` with `entity_id` set to `to_entity_id`: use `semidx_context` with that id and `direction: "incoming"` to find an intermediate definition, then ask about smaller segments. The same request on the same snapshot repeats the same work. |
+| `response_limit_reached`, `required_path_bytes` at most 2000000 | `increase_max_response_bytes` with `max_response_bytes` set to `required_path_bytes` |
+| `response_limit_reached`, larger | `inspect_callers` with `entity_id` set to `to_entity_id` |
+
+Joining two segment proofs shows reachability only when both name the same
+intermediate definition and carry the original `snapshot.token`. It answers a
+question with a hop bound only when the two hop counts together fit that bound:
+two segments of two hops each are a four-hop route, so after a work-limit stop
+under `max_hops: 2` the bounded question stays undetermined. Claiming a
+shortest path needs a `found` result for the original pair.
+
 ## Source Text
 
 - **Default:** no source text. The server never reads a unit's contents into a
@@ -642,6 +750,9 @@ and `from`, the entity it was found from. In a traversal result:
 | Refresh fails while reconciling or publishing | Tool result with `isError: true` saying whether the index was rebuilt; the previous snapshot stays published, and the next refresh publishes the rebuilt index or retries the rebuild |
 | A graph-reading tool's preflight scan finds the working copy out of date | Tool result with `isError: true`, text starting `semidx_preflight_out_of_date:`, naming `semidx_sync` as the next step; no `structuredContent`, no graph data, and no change to the published snapshot, revision, or graph counts |
 | A graph-reading tool's preflight scan fails | Tool result with `isError: true`, text starting `semidx_preflight_scan_failed:`, naming `semidx_sync` as the next step; no `structuredContent`, no graph data, and no change to the published snapshot |
+| `semidx_call_path` with a token not issued for the published snapshot by this process | Tool result with `isError: true`, text starting `semidx_snapshot_token_mismatch:`, naming `semidx_sync` and fresh lookups as the next step |
+| `semidx_call_path` with a missing required argument, equal endpoints, or an endpoint that is not a live, current definition | Tool result with `isError: true`; an endpoint failure starts `semidx_call_path_endpoint_unavailable:` and names the endpoint |
+| `semidx_call_path` cannot allocate memory for a request | Tool result with `isError: true`, text starting `semidx_call_path_allocation_failed:` |
 
 Notifications, including malformed ones, are never answered.
 

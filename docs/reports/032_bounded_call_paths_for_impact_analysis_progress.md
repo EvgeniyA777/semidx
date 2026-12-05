@@ -107,7 +107,7 @@ reading them".
 
 ## Stage 3: Qualify The Candidate Budget, 2026-12-05
 
-Status: in progress.
+Status: complete. The qualified default is **1000 candidates**.
 
 ### Wiring In The Isolated Development Build
 
@@ -150,3 +150,143 @@ response-limit hints.
 
 Verification: `zig build test-mcp --summary all` passed 109 of 110 with one
 skipped; `zig fmt --check build.zig src tests` is clean.
+
+### Measurement Driver
+
+`src/call_path_measure.zig` (`zig build call-path-measure`, committed in
+`837d6d0`) is developer-only: no lane depends on it. It runs `Server` in
+process with `Options.call_path` set, which is the only way the tool was
+reachable before Stage 4, and sends whole JSON-RPC lines through
+`Server.handleLine`. `select` chooses Dubbo pairs by a fixed rule over snapshot
+order and labels them with a separate unbounded BFS oracle; `synth` writes the
+synthetic roots; `replay` runs one server block. The measured binary was built
+with `-Doptimize=ReleaseFast` at `837d6d0` (SHA-256
+`526101fcb3dca36cce1423310a2b08daf9054b6b3089823c736214055faaeda8`).
+
+Raw inputs and outputs are in
+[032_bounded_call_paths_evidence](032_bounded_call_paths_evidence/README.md).
+
+### Host And Limits
+
+Apple M4, 10 cores, 16 GiB, macOS 27.2.1, Zig 0.17.1, warm OS cache. Plan 017
+limits: graph-read p95 at most 1 s; server RSS ceiling
+`H = min(25% of 16 GiB, 8 GiB) = 4 GiB`.
+
+### Requests, Fixed Before Any Budget Was Run
+
+| Label | Endpoints | Expected |
+| --- | --- | --- |
+| Dubbo `direct` | `dubbo-cluster/.../CacheableRouterFactory.java` `getRouter` to `createRouter` | `found`, 1 hop |
+| Dubbo `multi_hop` | `dubbo-cluster/.../SingleRouterChain.java` `route` to `dubbo-cluster/.../router/RouterSnapshotSwitcher.java` `setSnapshot` | `found`, 3 hops |
+| Dubbo `exhausted_no_path` | the multi-hop pair reversed | `no_path` |
+| `fanout_capped` | synthetic `fanout_0.zig` `f0` to `target.zig` `target`: 12 files of 3000 functions with 40 local calls and one import call each, 1,471,036 reachable candidates, and a disconnected `island.zig` that calls the target | `search_limit_reached` at every tested budget |
+| `chain_response_limited` | synthetic 600-hop chain of long names under the directory `chain/dür "q" \ ☃`, default `max_response_bytes` | `response_limit_reached`, byte count equal to an independent re-encoding |
+| `chain_found` | the same pair at `max_response_bytes` 2,000,000 | `found`, 600 hops |
+
+The rule in `select`: `direct` is the first definition in snapshot order with an
+eligible fact call to another definition; `multi_hop` is the first definition
+with a definition at oracle distance exactly three; every selector is unique by
+path and name. The tested budgets, 1000, 10000, 100000 and 1000000, were fixed
+before the sweep started.
+
+### Results
+
+Every run matched its expected outcome, and every request answered identically
+across its 20 repetitions. Two blocks per budget and root, five warmups and 15
+measured repetitions each, as in Plan 017's canonical replay. Times are
+p50 / p95 over 15 measured repetitions; ranges cover both blocks.
+
+| Root, request | Budget | Inspected | Traversal ms | End-to-end ms |
+| --- | ---: | ---: | --- | --- |
+| Dubbo `direct` | all four | 4 | < 0.01 | 99.0-100.0 / 100.0-112.6 |
+| Dubbo `multi_hop` | all four | 73 | < 0.01 | 98.7-99.8 / 99.6-101.3 |
+| Dubbo `exhausted_no_path` | all four | 2 | < 0.01 | 98.9-100.0 / 99.4-113.8 |
+| `fanout_capped` | 1,000 | 1,000 | 0.02 / 0.03 | 8.6-8.7 / 9.0-9.1 |
+| `fanout_capped` | 10,000 | 10,000 | 0.17 / 0.19-0.20 | 8.8-8.9 / 9.1-9.2 |
+| `fanout_capped` | 100,000 | 100,000 | 1.86-1.87 / 1.94-2.22 | 11.0-11.1 / 11.5-12.2 |
+| `fanout_capped` | 1,000,000 | 1,000,000 | 22.6-22.7 / 22.9-23.1 | 32.1-32.2 / 32.4-33.6 |
+| `chain_response_limited` | all four | 600 | 0.03 / 0.03-0.05 | 0.5 / 0.5 |
+| `chain_found` | all four | 600 | 0.03 / 0.03-0.05 | 2.1-2.2 / 2.2 |
+
+`chain_response_limited` reported `required_path_bytes` 333,593 with
+`next_step` `increase_max_response_bytes`, and the proof found at 2,000,000
+bytes re-encoded to exactly 333,593 bytes in every run. `fanout_capped` carried
+`next_step` `inspect_callers`.
+
+Control (Plan 017 Impact card, sequence p95 over four calls): Dubbo 400.9-428.9
+ms, about 100 ms per call; fanout 51.7-59.2 ms; chain 0.8-0.9 ms. The Dubbo
+call-path end-to-end time matches one control call: the working-copy preflight
+over 4,050 units dominates it, and the traversal is below 0.01 ms.
+
+Memory: peak RSS was 224-226 MiB for Dubbo, 1,235-1,236 MiB for fanout (its
+1.7 million assertions, after startup at 1,234 MiB), and 15 MiB for chain, all
+under H. Resident size around a request's 20 repetitions did not grow, except
+`chain_found`, from 13 to 15 MiB once, with the same value in every block and
+budget. The repeated oversized proof (`chain_response_limited`) stayed at 8 MiB
+before and after.
+
+### Qualification
+
+The smallest tested budget, 1000, completes the three labeled Dubbo requests
+(at most 73 candidates), finds the synthetic proof (600 candidates), and keeps
+every case far inside the 1 s graph-read p95 and the 4 GiB ceiling. It is the
+preview default, `qualified_call_path_max_candidates` in `src/mcp/root.zig`.
+
+Residual risk, for the operator: the rule selects the smallest qualifying
+budget, and the labeled Dubbo requests needed few candidates, so the default is
+small. The measured cost of larger budgets is low: a capped search of 1,000,000
+candidates took 23 ms of traversal and 33 ms end to end. Ordinary requests with
+large frontiers will report `search_limit_reached` at 1000 where a larger budget
+would have answered. Changing the default needs a plan or decision change, not
+a different reading of this rule.
+
+## Stage 4: Expose And Verify The Preview, 2026-12-05
+
+Status: implemented and verified; awaiting review and operator acceptance
+before closure.
+
+### Changes
+
+- `src/mcp/main.zig` starts the server with the qualified budget, which makes
+  `semidx_call_path` and `snapshot.token` part of the preview.
+  `--call-path-max-candidates <n>` lowers the budget; zero, a non-number, or a
+  value above the default is a usage error (exit 2).
+- `fixtures/call_path/` holds the stdio fixture: `start.zig:begin` reaches
+  `finish.zig:arrive` in two calls through `middle.zig:relay` and in three
+  through `detour.zig`, all cross-file calls through local `@import` aliases;
+  `arrive` makes the unresolved call `vanish()`. An edit file breaks the
+  shorter route; `restart/before` and `restart/after` hold different pairs at
+  the same positions.
+- `tests/mcp_call_path_test.zig` (in `zig build test-mcp` and `zig build test`):
+  - "semidx_call_path over stdio follows edits and agrees with a fresh index
+    after each sync": the uniquely shortest path, every call site checked
+    against the line in the file, the unresolved example from the reached
+    prefix, preflight rejection of an unsynced edit, token rejection after the
+    changed sync, the three-hop route after the break, the two-hop route after
+    the restore, and, after the first query and after each sync, the same
+    outcome, names, lines, kinds, resolutions, freshness, producers, and call
+    sites from a fresh server process over the same files;
+  - "a token from a previous process is refused although revision and ids
+    repeat": the second process reaches the first's revision and ids for a
+    different pair, refuses the replayed request, and answers after fresh
+    lookups;
+  - "the candidate budget can be lowered at startup and never raised".
+- `tests/mcp_smoke_test.zig` lists the new tool.
+- `docs/mcp/local_preview.md` documents the tool, token lifecycle, scope,
+  depth guidance, outcomes, an evidence example, the unresolved example,
+  next-step hints, segment joining, the startup option, and the new errors.
+- `MEMORY.md` records the implemented preview behavior.
+
+### Verification
+
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test-mcp --summary all`: all 15 steps succeeded, including the
+  three stdio call-path tests and the ten smoke tests.
+- `zig build test --summary all`: all 26 steps succeeded.
+- `zig build test-core --summary all` and
+  `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: succeeded.
+- `zig build preview-gate --summary all`: 20 of 20 steps and 7 of 7 tests
+  succeeded; a repeated run exited 0.
+
+Several runs were served partly from the build cache of an earlier run at the
+same source, so their summaries count only the tests rerun.

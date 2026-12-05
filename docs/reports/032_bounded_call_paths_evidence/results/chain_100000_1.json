@@ -1,0 +1,252 @@
+{
+  "root": "<synthetic>/chain",
+  "budget": 100000,
+  "snapshot_revision": 2,
+  "units": 1,
+  "assertions": 1805,
+  "startup_ns": 6015167,
+  "rss_before_startup_bytes": 2211840,
+  "rss_after_startup_bytes": 7241728,
+  "control": {
+    "definition": {
+      "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+      "name": "hop_0_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+    },
+    "rss_before_bytes": 7438336,
+    "rss_after_bytes": 8011776,
+    "sequence": {
+      "n": 15,
+      "p50_ns": 787417,
+      "p95_ns": 887417,
+      "max_ns": 887417,
+      "first5_ns": [
+        798916,
+        793209,
+        793958,
+        887417,
+        776583
+      ],
+      "last5_ns": [
+        783418,
+        829583,
+        818832,
+        795500,
+        787167
+      ]
+    },
+    "semidx_sync": {
+      "n": 15,
+      "p50_ns": 140917,
+      "p95_ns": 167000,
+      "max_ns": 167000,
+      "first5_ns": [
+        142666,
+        139709,
+        140417,
+        167000,
+        146083
+      ],
+      "last5_ns": [
+        138750,
+        138292,
+        154791,
+        145500,
+        140917
+      ]
+    },
+    "semidx_find_definitions": {
+      "n": 15,
+      "p50_ns": 149584,
+      "p95_ns": 185834,
+      "max_ns": 185834,
+      "first5_ns": [
+        152708,
+        150167,
+        151250,
+        185834,
+        146250
+      ],
+      "last5_ns": [
+        149584,
+        147791,
+        165000,
+        149459,
+        151792
+      ]
+    },
+    "semidx_references": {
+      "n": 15,
+      "p50_ns": 144875,
+      "p95_ns": 159833,
+      "max_ns": 159833,
+      "first5_ns": [
+        146542,
+        146292,
+        146375,
+        159833,
+        135042
+      ],
+      "last5_ns": [
+        148000,
+        142125,
+        143875,
+        148791,
+        136875
+      ]
+    },
+    "semidx_context": {
+      "n": 15,
+      "p50_ns": 355500,
+      "p95_ns": 401375,
+      "max_ns": 401375,
+      "first5_ns": [
+        357000,
+        357041,
+        355916,
+        374750,
+        349208
+      ],
+      "last5_ns": [
+        347084,
+        401375,
+        355166,
+        351750,
+        357583
+      ]
+    }
+  },
+  "requests": [
+    {
+      "label": "chain_response_limited",
+      "from": {
+        "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+        "name": "hop_0_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+      },
+      "to": {
+        "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+        "name": "hop_600_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+      },
+      "max_hops": null,
+      "max_response_bytes": null,
+      "expected": "response_limit_reached",
+      "outcome": "response_limit_reached",
+      "expected_hops": null,
+      "matches_expected": true,
+      "consistent_across_repetitions": true,
+      "inspected_candidates": 600,
+      "hops": null,
+      "required_path_bytes": 333593,
+      "independent_path_bytes": 333593,
+      "next_step": "increase_max_response_bytes",
+      "rss_before_bytes": 8060928,
+      "rss_after_bytes": 8126464,
+      "traversal": {
+        "n": 15,
+        "p50_ns": 25250,
+        "p95_ns": 31167,
+        "max_ns": 31167,
+        "first5_ns": [
+          25917,
+          25542,
+          25250,
+          25084,
+          25166
+        ],
+        "last5_ns": [
+          25333,
+          25333,
+          24791,
+          25208,
+          24459
+        ]
+      },
+      "end_to_end": {
+        "n": 15,
+        "p50_ns": 487500,
+        "p95_ns": 498083,
+        "max_ns": 498083,
+        "first5_ns": [
+          496333,
+          482333,
+          483208,
+          489666,
+          487500
+        ],
+        "last5_ns": [
+          492375,
+          485875,
+          491875,
+          482291,
+          498083
+        ]
+      }
+    },
+    {
+      "label": "chain_found",
+      "from": {
+        "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+        "name": "hop_0_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+      },
+      "to": {
+        "path": "chain/dür \"q\" \\ ☃/long chain é.zig",
+        "name": "hop_600_with_a_deliberately_long_descriptive_name_that_makes_every_rendered_definition_heavy_so_the_encoded_proof_grows_much_faster_than_the_candidates_the_search_has_to_read"
+      },
+      "max_hops": null,
+      "max_response_bytes": 2000000,
+      "expected": "found",
+      "outcome": "found",
+      "expected_hops": 600,
+      "matches_expected": true,
+      "consistent_across_repetitions": true,
+      "inspected_candidates": 600,
+      "hops": 600,
+      "required_path_bytes": null,
+      "independent_path_bytes": null,
+      "next_step": null,
+      "rss_before_bytes": 13778944,
+      "rss_after_bytes": 15400960,
+      "traversal": {
+        "n": 15,
+        "p50_ns": 26500,
+        "p95_ns": 40542,
+        "max_ns": 40542,
+        "first5_ns": [
+          26458,
+          24792,
+          25542,
+          29500,
+          27083
+        ],
+        "last5_ns": [
+          25208,
+          40542,
+          29750,
+          29625,
+          31125
+        ]
+      },
+      "end_to_end": {
+        "n": 15,
+        "p50_ns": 2162584,
+        "p95_ns": 2213084,
+        "max_ns": 2213084,
+        "first5_ns": [
+          2152416,
+          2134292,
+          2213084,
+          2161125,
+          2162584
+        ],
+        "last5_ns": [
+          2188500,
+          2185708,
+          2171166,
+          2170375,
+          2165375
+        ]
+      }
+    }
+  ],
+  "peak_rss_bytes": 15400960,
+  "rss_at_end_bytes": 15400960
+}
