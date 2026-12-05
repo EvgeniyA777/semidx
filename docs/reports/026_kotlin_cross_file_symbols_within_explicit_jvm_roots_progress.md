@@ -1284,3 +1284,81 @@ resolution and reason, freshness, evidence position).
     the selected level.
 - **Wildcard reading.** It awaits operator confirmation; see above.
 - **Not started:** Stage 4.
+
+### Independent Stage 3 review of `b66acc5`, 2026-12-04
+
+**Stage 3 is `blocked`.** The first review found an incorrect call fact and
+unnecessary provider invalidation. Stage 4 remains pending. The fix-cycle count
+starts at zero.
+
+- **P1, confirmed, open. A same-package alias hides the original spelling.**
+  [`ImportSet.binding`](../../src/frontends/kotlin.zig#L258) searches by visible
+  name. [`resolveCall`](../../src/frontends/kotlin_types.zig#L179) then falls
+  back to an unfiltered package lookup at line 202. In a closed root,
+  `Local.kt` defines `app.pick()` and `Stars.kt` defines `stars.pick()`.
+  `Reader.kt` is in `app` with `import app.pick as renamed` and `import stars.*`.
+  The compiler emits `invokestatic stars/StarsKt.pick` for `pick()` and
+  `invokestatic app/LocalKt.pick` for `renamed()`. MCP emits `fact` targeting
+  `Local.kt` for both. Moving the `app.pick` declaration into the reader
+  reproduces the miss on the local path too. Adding and removing the alias in
+  a live session gives the same results as a fresh index at each step. Both
+  indexes select the wrong declaration while the alias is present. The parent
+  `a7ab87f` publishes this call as unresolved. Without
+  the alias the same-package fact is correct. Rule 2 should leave the original
+  spelling unresolved after the rename because the remaining candidate comes
+  from a wildcard import. Retain explicit resolution for the alias. Filter the
+  package fallback by the reader's renaming imports and add this compiler-backed
+  control and edit replay. The positive alias test in Stage 3 checks the alias
+  spelling alone.
+
+  The same gap exists in rule 1's package fallback at
+  [`Resolver.resolve`](../../src/frontends/kotlin_types.zig#L117). With
+  `import app.Token as Alias` and
+  `import stars.*`, the compiler gives `fun read(t: Token): Token = t`
+  the JVM signature `(Lstars/Token;)Lstars/Token;`. MCP publishes two references
+  to `app.Token` on both the reviewed revision and its parent. Include a type
+  control in the shared import correction.
+
+- **P2, confirmed, open. Rejected call sites create provider dependencies.**
+  [`topLevelCallQueries`](../../src/frontends/kotlin.zig#L1088) collects names
+  under lambdas and other excluded shapes. The context resolves them and
+  registers provider dependencies before the frontend applies its call-site
+  guards ([query loop](../../src/frontends/kotlin_types.zig#L81),
+  [dependency](../../src/frontends/kotlin_types.zig#L227)). In one root with
+  41 current files, 20 callers only write `run { pick() }`, which leaves
+  `pick()` unresolved as a nested call. Another 20 control readers write
+  `run { "control" }`. Changing only the body of `pick()` reanalyzes 21
+  units and invalidates the 20 excluded readers. The same edit on `a7ab87f`
+  analyzes only the provider. The emitted reasons stay the same. Collect names
+  only for sites eligible to consult rule 2, with
+  shared syntax guards where possible. Keep name hints for eligible calls
+  that cannot resolve. Add a provider-body edit test covering both an excluded
+  reader and a direct-call positive control.
+
+**Wildcard decision.** Apply rejection at the lookup level. An eligible
+explicit or same-package binding can coexist with a star import. A remaining
+star-only candidate stays unresolved. The
+[Kotlin lookup order](https://kotlinlang.org/spec/overload-resolution.html#call-without-an-explicit-receiver)
+and separate same-package and explicit import control probes agree with this
+reading. The [renaming import rule](https://kotlinlang.org/spec/packages-and-imports.html#importing)
+explains the counterexample above. Clarify the scope of the wildcard exclusion
+in ADR 023 with the correction and keep both positive controls.
+
+**Independent verification.** The Zig version guard confirmed 0.17.1 and the
+Kotlin release check confirmed 2.4.21. `zig fmt --check build.zig src tests`
+passed. A warmed `zig build test test-mcp preview-gate
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter --summary all` exited 0 with
+38/38 steps and 48 hard passes. Cached suites were reused. The source, test and
+build files in the tested `HEAD` match `b66acc5`. Both documentation status
+checks passed. The fresh MCP fixture comparison used five states, from initial
+through competitor addition/removal and parse failure/repair, and kept
+compilation B's incoming and outgoing call facts unchanged. A fresh checkout
+of `kotlin-simple-json` at `bc25b4548c9da0d655fe8ac1001321aa85bf1ad2` compiled
+all 35 files. The seven K01–K07 call targets matched `javap -c -p` and MCP.
+
+**Review rubric, 6/8.** Semantic correctness **0** (the P1 false target).
+Supported coverage **2** (the seven corpus positives and two lookup-level
+controls). Incremental equivalence **2** (fresh parity over the five fixture
+states and alias edit replay, with the extra work separately recorded under
+P2). Failure handling **2** (preview gate, 32 one-shot and 32 sticky recovery
+points, and the independent provider break/repair check).
