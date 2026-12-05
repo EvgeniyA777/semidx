@@ -2569,10 +2569,8 @@ fn tokenMatches(ctx: *Context, text: []const u8) bool {
     return std.crypto.timing_safe.eql([snapshot_token_len]u8, expected, text[0..snapshot_token_len].*);
 }
 
-/// A writer that keeps at most `storage.len` bytes of JSON and, past that,
-/// either counts what it is given without keeping it or refuses it. A small
-/// staging buffer feeds it, so no write, string escaping included, holds more
-/// than the budget at once.
+/// A writer that sends JSON directly into the proof storage. Past its capacity
+/// the writer counts or refuses bytes as they arrive.
 const BoundedSink = struct {
     storage: []u8,
     stored: usize = 0,
@@ -2582,11 +2580,11 @@ const BoundedSink = struct {
     count_overflow: bool,
     writer: Writer,
 
-    fn init(storage: []u8, staging: []u8, count_overflow: bool) BoundedSink {
+    fn init(storage: []u8, count_overflow: bool) BoundedSink {
         return .{
             .storage = storage,
             .count_overflow = count_overflow,
-            .writer = .{ .vtable = &.{ .drain = drain }, .buffer = staging },
+            .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
         };
     }
 
@@ -2602,8 +2600,6 @@ const BoundedSink = struct {
 
     fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const self: *BoundedSink = @alignCast(@fieldParentPtr("writer", w));
-        try self.put(w.buffer[0..w.end]);
-        w.end = 0;
         var consumed: usize = 0;
         for (data[0 .. data.len - 1]) |bytes| {
             try self.put(bytes);
@@ -2621,17 +2617,12 @@ const BoundedValue = struct { json: ?[]const u8, size: ?u64 };
 
 fn renderBounded(ctx: *Context, max_bytes: usize, count_overflow: bool, comptime render: anytype, args: anytype) Error!BoundedValue {
     const storage = try ctx.arena.alloc(u8, max_bytes);
-    var staging: [256]u8 = undefined;
-    var sink: BoundedSink = .init(storage, &staging, count_overflow);
+    var sink: BoundedSink = .init(storage, count_overflow);
     var inner: Stringify = .{ .writer = &sink.writer };
-    const rendered: Writer.Error!void = rendered: {
-        @call(.auto, render, .{ ctx, &inner } ++ args) catch |err| switch (err) {
-            error.WriteFailed => break :rendered error.WriteFailed,
-            else => |e| return e,
-        };
-        break :rendered sink.writer.flush();
+    @call(.auto, render, .{ ctx, &inner } ++ args) catch |err| switch (err) {
+        error.WriteFailed => return .{ .json = null, .size = null },
+        else => |e| return e,
     };
-    rendered catch return .{ .json = null, .size = null };
     if (sink.overflow != 0) return .{ .json = null, .size = sink.stored + sink.overflow };
     return .{ .json = sink.storage[0..sink.stored], .size = sink.stored };
 }
@@ -2926,19 +2917,17 @@ test "every tool schema is one line of valid JSON naming exactly the declared ar
 
 test "a bounded sink keeps at most its storage and counts or refuses the rest" {
     var storage: [10]u8 = undefined;
-    var staging: [4]u8 = undefined;
-    var counting: BoundedSink = .init(&storage, &staging, true);
+    var counting: BoundedSink = .init(&storage, true);
+    try std.testing.expectEqual(@as(usize, 0), counting.writer.buffer.len);
     try counting.writer.writeAll("0123456789");
-    try counting.writer.flush();
     try std.testing.expectEqual(@as(u64, 0), counting.overflow);
     try std.testing.expectEqualStrings("0123456789", storage[0..counting.stored]);
     const ninety: [90]u8 = @splat('x');
     try counting.writer.writeAll(&ninety);
-    try counting.writer.flush();
     try std.testing.expectEqual(@as(usize, 10), counting.stored);
     try std.testing.expectEqual(@as(u64, 90), counting.overflow);
 
-    var refusing: BoundedSink = .init(&storage, &staging, false);
+    var refusing: BoundedSink = .init(&storage, false);
     const eleven: [11]u8 = @splat('x');
     try std.testing.expectError(error.WriteFailed, refusing.writer.writeAll(&eleven));
     try std.testing.expect(refusing.stored <= storage.len);

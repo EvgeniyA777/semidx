@@ -33,8 +33,10 @@ Bind the endpoint IDs to the server process and published snapshot with an
 opaque token from the definition lookups. Verify the token before interpreting
 either endpoint ID. Snapshot revisions and numeric IDs can repeat across
 server processes.
-Bound search by inspected candidates using a qualified server budget. Accept an
-optional hop bound from the caller. Distinguish a completed search with no path
+Bound search by inspected candidates using a qualified server budget. Qualify
+it with a known reachable path behind a wide frontier, alongside the capped
+search and oversized-proof measurements. Accept an optional hop bound from
+the caller. Distinguish a completed search with no path
 in scope from one stopped by its work limit. A negative answer is scoped to
 eligible recorded facts and any requested depth. It may cite an unresolved
 call encountered from a reachable definition, with its evidence and a proven

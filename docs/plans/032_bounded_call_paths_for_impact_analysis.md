@@ -235,8 +235,12 @@ before retrying.
    Record RSS before and after the repeated
    proof requests and existing graph-read timings and process RSS as a control.
    Choose the smallest tested budget that completes the labeled Dubbo requests,
-   finds the synthetic proof, and keeps all cases within Plan 017's graph-read
-   p95 threshold and server RSS ceiling on the qualification host. Use the
+   finds the synthetic proof and a labeled reachable path behind a wide frontier
+   that requires more than 10,000 inspected candidates, and keeps all cases
+   within Plan 017's graph-read p95 threshold and server RSS ceiling on the
+   qualification host. Pair the wide-frontier success with a capped search
+   that discovers distinct definitions as it goes. Repeat both using the same
+   block structure. Use the
    measured value as the preview default and document the evidence. If the
    corpus is unavailable or no tested value
    qualifies, keep the tool unavailable in preview builds, record the gap in

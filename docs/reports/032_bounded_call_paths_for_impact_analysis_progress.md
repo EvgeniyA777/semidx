@@ -318,3 +318,19 @@ No defect was found in the traversal, token, argument, or rendering code.
 | Fix criteria | N/A | Finding 1 is a documentation omission with no runtime reproduction |
 
 Decision: no blocking finding from this review. Acceptance is the operator's.
+
+## Independent Review, 2026-12-05
+
+Reviewed `0362617` against ADR 027, Plan 032 and the Stage 3 evidence.
+The initial acceptance decision is blocked pending the fixes and qualification
+below.
+
+| Severity | Finding | Disposition |
+| --- | --- | --- |
+| P2 | The Stage 3 driver compares only `outcome` and `inspected_candidates` across repetitions in `src/call_path_measure.zig`. The recorded consistency flag cannot detect a changed proof, scope hint, or exact byte count with the same two fields. Its expected-result flag also omits the independent byte comparison. | The driver now fingerprints the complete structured result within each block, outside the timed call, and requires the independent proof size to match when requested. Requalification pending. |
+| P3 | `renderBounded` in `src/mcp/tools.zig` adds an independent 256-byte JSON staging buffer to storage already sized at `max_response_bytes`. ADR 027 requires temporary proof storage within that budget. | Fixed. Sink writes go directly into capped storage. The focused invariant failed before the change (4 extra writable bytes in the test) and passed after it, alongside exact-size and unresolved-example controls in `test-mcp`. |
+| Decision | The original Dubbo labels need at most 73 candidates and the chain needs 600. The capped fanout request stops at every tested budget. The sweep measures cost but leaves the useful effect of a larger default unproven. | Qualify a known reachable path beyond the 10,000-candidate check and a capped frontier of distinct definitions under the amended Stage 3 rule. |
+
+`zig build test-mcp --summary all` passed 112 of 113 cases (dogfood skipped)
+after the sink fix. The optimized measurement driver compiled with
+`zig build call-path-measure -Doptimize=fast -- synth --kind chain --hops 600 --out <chain>`.

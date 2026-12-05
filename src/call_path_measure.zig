@@ -562,6 +562,7 @@ fn replay(gpa: Allocator, io: Io, options: Options, out: *Writer, log: *Writer) 
         var required: ?i64 = null;
         var next_step: ?[]const u8 = null;
         var consistent = true;
+        var first_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         const rss_before = try currentRss();
         for (0..warmups + repetitions) |round| {
             // Traversal alone, on the snapshot the server publishes.
@@ -586,15 +587,19 @@ fn replay(gpa: Allocator, io: Io, options: Options, out: *Writer, log: *Writer) 
                 },
             };
             if (round >= warmups) try end_to_end.append(gpa, duration);
-            const this_outcome = result.get("outcome").?.string;
-            const this_inspected = result.get("inspected_candidates").?.integer;
-            if (outcome.len == 0) {
-                outcome = try arena.dupe(u8, this_outcome);
-                inspected = this_inspected;
+            var digest_buffer: [1024]u8 = undefined;
+            var digest_writer = Writer.Hashing(std.crypto.hash.sha2.Sha256).init(&digest_buffer);
+            try std.json.Stringify.value(std.json.Value{ .object = result }, .{}, &digest_writer.writer);
+            try digest_writer.writer.flush();
+            const digest = digest_writer.hasher.finalResult();
+            if (round == 0) {
+                first_digest = digest;
+                outcome = try arena.dupe(u8, result.get("outcome").?.string);
+                inspected = result.get("inspected_candidates").?.integer;
                 if (result.get("path")) |path| hops = path.object.get("hops").?.integer;
                 if (result.get("required_path_bytes")) |bytes| required = bytes.integer;
                 if (result.get("next_step")) |step| next_step = try arena.dupe(u8, step.object.get("action").?.string);
-            } else if (!std.mem.eql(u8, outcome, this_outcome) or inspected != this_inspected) consistent = false;
+            } else if (!std.mem.eql(u8, &first_digest, &digest)) consistent = false;
         }
         const rss_after = try currentRss();
 
@@ -630,8 +635,11 @@ fn replay(gpa: Allocator, io: Io, options: Options, out: *Writer, log: *Writer) 
         try s.write(outcome);
         try s.objectField("expected_hops");
         try s.write(request.expected_hops);
+        const bytes_match = !request.verify_bytes or
+            (if (required) |bytes| independent_bytes == std.math.cast(usize, bytes) and independent_bytes != null else false);
         try s.objectField("matches_expected");
-        try s.write(std.mem.eql(u8, outcome, request.expected) and (request.expected_hops == null or request.expected_hops == hops));
+        try s.write(std.mem.eql(u8, outcome, request.expected) and
+            (request.expected_hops == null or request.expected_hops == hops) and bytes_match);
         try s.objectField("consistent_across_repetitions");
         try s.write(consistent);
         try s.objectField("inspected_candidates");
