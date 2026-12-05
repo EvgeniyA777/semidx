@@ -32,8 +32,11 @@ Use the synchronization boundary from [ADR 014](014_distinguish_snapshot_analysi
 Bound search by inspected candidates using a qualified server budget. Accept an
 optional hop bound from the caller. Distinguish a completed search with no path
 in scope from one stopped by its work limit. A negative answer is scoped to
-eligible recorded facts and any requested depth. A path that exceeds the
-response budget has an explicit outcome and no partial proof.
+eligible recorded facts and any requested depth. It may cite an unresolved
+call encountered from a reachable definition, with its evidence and a proven
+prefix to its source. That example makes no claim about the requested target.
+A path that exceeds the response budget has an explicit outcome and no
+partial proof.
 
 One-to-many navigation remains available through `semidx_context`. The path
 projection depends on the existing snapshot query surface. It carries no

@@ -32,6 +32,8 @@ scope. Unresolved calls, approximate candidates, stale claims, ordinary
 `REFERENCES` and guessed name matches cannot supply path steps. Coverage can
 differ by language and construct. Kotlin paths can use calls as soon as their
 frontend establishes them. This plan has no frontend-stage dependency.
+[Follow-up 029](../followups/029_potential_impact_through_dynamic_dispatch.md)
+tracks potential impact through language-derived dispatch candidates.
 
 ## Preview Behavior
 
@@ -73,23 +75,44 @@ executes no traversal until preflight and input validation succeed.
   budget exactly is sufficient when the target is found or the permitted
   frontier is drained.
 - Optional `max_response_bytes` uses the existing MCP byte-budget range and
-  default. For this tool it bounds the encoded `path` object. The small result
-  envelope is outside this budget. The complete path is one item. The query
-  returns its regular snapshot and working-copy metadata, applied `max_hops`
-  (null when omitted), candidate budget, inspected count and one outcome below.
-  No response includes source text. The path's ranges and producers establish
-  the evidence locations.
+  default. For this tool it bounds the encoded `path` or `unresolved_example`
+  object. The small result envelope is outside this budget. The query returns
+  its regular snapshot and working-copy metadata, applied `max_hops` (null when
+  omitted), candidate budget, inspected count and one outcome below. Each
+  evidence object is atomic and carries ranges and producers. Responses omit
+  source text.
 
 | Outcome | Meaning |
 | --- | --- |
 | `found` | Return `path` with hop count, ordered definitions (ID, name, path, declaration range), and ordered steps (assertion ID, source and target IDs, `calls`, `fact`, `current`, producer and call-site path/range). The chosen route has the fewest eligible calls. |
-| `no_path` | The eligible recorded graph yielded no route and the search finished. If `max_hops` was provided, this result applies through that depth. Unknown program behavior remains open. |
+| `no_path` | The eligible recorded graph yielded no route and the search finished. If `max_hops` was provided, this result applies through that depth. Return one optional `unresolved_example` from the inspected calls. Unknown program behavior remains open. |
 | `search_limit_reached` | The work limit prevented inspecting a further candidate in the requested scope. Reachability remains undetermined. |
 | `response_limit_reached` | A route was found but its encoded proof exceeded `max_response_bytes`. Return `required_path_bytes` and a next-step hint. |
 
-Only `found` carries a path. Endpoint, revision, argument, preflight and
-allocation failures use tool errors. None returns a partial path. Reject
-unknown fields using the same declaration and validator as the existing tools.
+Only `found` carries a `path` to the requested endpoint. Endpoint, revision,
+argument, preflight and allocation failures use tool errors. Reject unknown
+fields using the same declaration and validator as the existing tools.
+
+### Unresolved Call Example
+
+On `no_path`, use the first current, unresolved `CALLS` assertion with a
+designator and a current evidence unit that the search inspected from a reached
+definition. Use its snapshot order of inspection. Return it as
+`unresolved_example` with two fields:
+
+- `prefix` uses the proven path format from the start to the owner of the call.
+  When that owner is the start itself, the prefix has one definition and zero
+  hops.
+- `call` carries the recorded assertion ID, source ID, designator, resolution
+  and explanation, freshness, producer and call-site path and range.
+
+For example, the result can show `A -> B` and an unresolved `x.m()` in `B`.
+Present it as a call encountered from `A`. The example carries no link to the
+requested endpoint, even when the written name matches. A `no_path` result can
+also carry its existing depth hint. When the encoded example exceeds the byte
+budget, omit the whole object and return `unresolved_example_omitted: true`.
+Keep the `no_path` outcome and its next-step behavior. Omit both fields when
+the search found no eligible example or returned another outcome.
 
 ### Next Steps For The Caller
 
@@ -100,7 +123,7 @@ guidance for a later request and carries no reachability claim.
 | Result | `next_step` and caller behavior |
 | --- | --- |
 | `no_path`, with unexamined outgoing candidates at the requested hop boundary | `retry_without_max_hops`. Keep the endpoints and other arguments. Retry only if the original question allows a longer path. The hint means deeper candidates exist to inspect, regardless of whether they will yield eligible calls. |
-| `no_path`, with no remaining candidates at the boundary or with no hop bound | Omit `next_step`. Report the completed negative within the searched facts and scope. For a call the user expected, inspect `semidx_references` and `semidx_health` for unresolved evidence or unavailable analysis. |
+| `no_path`, with no remaining candidates at the boundary or with no hop bound | Omit `next_step`. Report the completed negative within the searched facts and scope. If present, show the unresolved example as a place to inspect. `semidx_references` and `semidx_health` can supply more detail on unresolved evidence or unavailable analysis. |
 | `search_limit_reached` | `inspect_callers`, with `entity_id` set to `to_entity_id`. Use `semidx_context` with that ID and `direction: "incoming"` to locate a grounded intermediate definition and ask about a smaller segment. An identical retry on the same snapshot with the same budget repeats the same work. |
 | `response_limit_reached`, with `required_path_bytes` within the existing maximum | `increase_max_response_bytes`, with `max_response_bytes` set to `required_path_bytes`. Keep the endpoints and search scope. |
 | `response_limit_reached`, with `required_path_bytes` above the maximum | `inspect_callers`, with `entity_id` set to `to_entity_id`. Inspect smaller segments. |
@@ -132,6 +155,11 @@ before retrying.
   snapshots, another equal shortest path may win. Keep the map and queue
   proportional to reached definitions, including when IDs are sparse after many
   edits.
+- While inspecting charged candidates, retain the first eligible unresolved
+  assertion and its source. Leave the frontier unchanged for that assertion.
+  If the outcome is `no_path`, use the same predecessor map to construct the
+  example's prefix. Selection examines no additional candidates or skipped
+  buckets and requires constant extra state before reconstruction.
 - Reuse `Snapshot.relationships` with a source anchor and freshness filtering
   disabled, and apply the eligibility checks after charging the raw candidate
   to the budget. The indexed outgoing bucket contains only relationships from
@@ -145,7 +173,7 @@ before retrying.
   work bound. The bound applies to traversal, separately from the server's
   working-copy preflight.
 - `src/mcp/tools.zig` owns arguments, next-step hints, evidence rendering and
-  the atomic path byte budget. Extend the schema and validator for required
+  the atomic byte budget. Extend the schema and validator for required
   fields and a revision integer. Reuse compact range and producer renderers and
   check the complete encoded path before emission. `src/mcp/root.zig` owns registration,
   dispatch and inclusion in the existing graph-read preflight. Pass the effective
@@ -190,10 +218,11 @@ before retrying.
    with a uniquely shortest cross-file `A -> B -> C`
    Zig path using already covered call forms. Replay a call edit that breaks
    and restores the path, compare with a fresh server after each sync, and
-   verify every reported call site. Update `docs/mcp/local_preview.md` with the
-   new query, examples, depth guidance, next-step hints and scope. Update
-   `MEMORY.md` with the implemented preview behavior, then review the result and
-   close the plan and progress log together after acceptance.
+   verify every reported call site. Include a no-path case that renders an
+   unresolved call from the reached prefix. Update `docs/mcp/local_preview.md`
+   with the query, evidence examples, depth guidance, next-step hints and scope.
+   Update `MEMORY.md` with the implemented preview behavior, then review the
+   result and close the plan and progress log together after acceptance.
 
 ## Verification And Exit
 
@@ -201,6 +230,7 @@ before retrying.
 | --- | --- | --- | --- | --- |
 | Shortest directed chain | First seen route is longer, reversed or repeatedly expanded | Unit | One shorter and one longer route, two equal shortest routes, duplicate call sites, cycle and reverse query. Match expected assertion and hop sequence. | Traversal tests |
 | Graph authority and freshness | False reachability | Unit | A current fact route succeeds. A route requiring an unresolved, approximate, non-call, stale or missing-target assertion fails. Include unchanged call evidence pointing into a stale or pending target unit. | Traversal tests |
+| Unresolved example | Negative answer loses useful evidence or implies a link to the target | Unit and stdio | `A -> B` with an unresolved call in `B` that names the requested target yields `no_path` and a prefix ending at `B`. Check a direct unresolved call from `A`, deterministic selection, stale and unvisited cases, no extra candidate work, and atomic omission under a tiny response budget. A successful path or work-cap stop omits the example. | Traversal tests and `zig build test-mcp` |
 | Bounded work | Large or filtered bucket hides expensive traversal | Unit | Path at hop boundary and past it, target at last allowed candidate, exhausted versus exactly drained bucket, heavily filtered and disconnected noise. Assert raw counts and no work beyond the budget. | Traversal tests and core iterator test if changed |
 | Qualified budget | Arbitrary cutoff truncates ordinary requests or blocks the local server | Measurement | Replay the labeled Dubbo requests and the high-fan-out case at the selected budget. Record searched candidates, timings, RSS and the exact stop outcome. | Stage 3 evidence in the progress log |
 | Preview arguments and output | Wrong endpoints or incomplete proof | Contract and stdio | Hop limit present and omitted, missing required inputs, stale revision, unknown argument, absent or invalid endpoint, equal endpoints, and tiny response budget. Verify the lower startup override and invalid overrides, tool discovery and complete provenance with evidence text excluded. | `zig build test-mcp` |

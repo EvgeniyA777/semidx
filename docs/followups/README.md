@@ -41,6 +41,7 @@ evidence would make it ready to implement or close.
 | [026](026_swift_module_and_extension_resolution.md) | open | `coverage_gap` | [ADR 018](../adr/018_add_minimal_swift_frontend.md), [Plan 021 report](../reports/021_minimal_swift_frontend_progress.md) | Swift module-scoped extensions, `internal` and cross-file calls, `enum` and `actor` member lookup, macros, and `#if` remain outside the closed-type rule. |
 | [027](027_python_union_annotations_on_typeddict_and_namedtuple.md) | open | `coverage_gap` | [Plan 029 fix cycle 9](../reports/029_python_level_4_type_checking_generics_stubs_and_coverage_progress.md#coverage-changes) | `X \| None` withholds the type reference when `X` is a `TypedDict` or `NamedTuple` class, 232 facts in the installed-packages corpus; recover them only where the stdlib metaclass is confirmed and `__or__` cannot be replaced. |
 | [028](028_java_new_package_refresh_allocation_failure.md) | open | `bug` | [Plan 026 Stage 1 fix cycle 1](../reports/026_kotlin_cross_file_symbols_within_explicit_jvm_roots_progress.md#stage-1-fix-cycle-1-2026-12-04) | Adding the first provider of a Java package can crash MCP sync recovery after allocation failure. Reproduced with default options before Kotlin Stage 1. |
+| [029](029_potential_impact_through_dynamic_dispatch.md) | open | `semantic_limitation` | [Plan 032](../plans/032_bounded_call_paths_for_impact_analysis.md) | Evaluate potential impact through language-derived dispatch candidates, starting with statically selected JVM targets and indexed overrides. |
 
 ## Completed Follow-ups
 
