@@ -42,6 +42,10 @@ pub const Options = struct {
     /// carries the API key: its value is read and checked for presence in
     /// `main.zig` and then discarded, never stored here or anywhere else.
     jev: ?jev_consent.Consent = null,
+    /// The limits `semidx_call_path` runs under, or null when the server does
+    /// not offer it (Plan 032). Null hides the tool from discovery and
+    /// invocation, and leaves `snapshot.token` out of every result.
+    call_path: ?tools.CallPathLimits = null,
 };
 
 const instructions = "semidx answers from an in-memory semantic graph of the configured root. " ++
@@ -330,6 +334,10 @@ pub const Server = struct {
         try protocol.endResult(s);
     }
 
+    fn availability(self: *const Server) tools.Availability {
+        return .{ .jev_ranking = self.options.jev != null, .call_path = self.options.call_path != null };
+    }
+
     fn listTools(self: *Server, s: *Stringify, request: protocol.Request, era: protocol.Era) !void {
         if (request.params) |params| {
             // No list here is paginated, so no cursor was ever issued.
@@ -339,7 +347,7 @@ pub const Server = struct {
         }
         try protocol.beginResult(s, request.id, era);
         try s.objectField("tools");
-        try tools.writeToolList(s, self.options.jev != null);
+        try tools.writeToolList(s, self.availability());
         if (era == .modern) try writeCacheFields(s);
         try protocol.endResult(s);
     }
@@ -355,7 +363,7 @@ pub const Server = struct {
             .object => |object| object,
             else => return protocol.writeError(s, request.id, .invalid_params, "tools/call arguments must be an object", null),
         } else null;
-        const tool = tools.byName(name, self.options.jev != null) orelse {
+        const tool = tools.byName(name, self.availability()) orelse {
             const message = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name});
             return protocol.writeError(s, request.id, .invalid_params, message, null);
         };
@@ -367,6 +375,7 @@ pub const Server = struct {
             .snapshot = &self.snapshot,
             .evidence_text = self.options.evidence_text,
             .cursor_key = self.cursor_key,
+            .call_path = self.options.call_path,
         };
 
         // ADR 014 D4-D5: every graph-reading tool and semidx_health run a
@@ -376,7 +385,7 @@ pub const Server = struct {
         var rendered_retained: [semidx.source.identity.hex_len]u8 = undefined;
         var rendered_observed: [semidx.source.identity.hex_len]u8 = undefined;
         const fails_closed = switch (tool) {
-            .semidx_outline, .semidx_repo_map, .semidx_find_definitions, .semidx_references, .semidx_context, .semidx_rank_context => true,
+            .semidx_outline, .semidx_repo_map, .semidx_find_definitions, .semidx_references, .semidx_context, .semidx_rank_context, .semidx_call_path => true,
             else => false,
         };
         var preflight_failure: ?tools.Error = null;
@@ -419,6 +428,7 @@ pub const Server = struct {
                 .destination_origin = if (self.options.jev) |consent| consent.origin else "",
                 .categories = .{ "query-text", "graph-metadata" },
             }),
+            .semidx_call_path => tools.callPath(&ctx, &body_stringify, arguments),
         };
 
         try protocol.beginResult(s, request.id, era);
@@ -687,9 +697,9 @@ test "one dispatcher serves modern requests statelessly and legacy requests afte
     try testing.expect(discovered.get("ttlMs") != null and discovered.get("cacheScope") != null);
     try testing.expectEqualStrings("semidx", discovered.get("_meta").?.object.get("io.modelcontextprotocol/serverInfo").?.object.get("name").?.string);
 
-    // This harness never enables Jev ranking, so its one gated tool is never
-    // advertised; every other declared tool always is.
-    const advertised_tools = tools.definitions.len - 1;
+    // This harness enables neither Jev ranking nor call paths, so their two
+    // gated tools are never advertised; every other declared tool always is.
+    const advertised_tools = tools.definitions.len - 2;
 
     // A modern tools/list needs no handshake, and says nothing legacy-shaped.
     const modern_list = (try h.send(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{" ++ modern_meta ++ "}}")).?;
@@ -751,6 +761,16 @@ test "every declared argument is validated as its advertised schema says, and an
         .model = "jev-1.13.0",
         .categories = .{ .query_text = true, .graph_metadata = true },
     };
+    // Offered so the sweep covers semidx_call_path's schema too. Its required
+    // arguments come from real lookups: greet calls greeting.
+    h.server.options.call_path = .{ .max_candidates = 1_000 };
+    const greet_lookup = (try h.callTool(arena, "semidx_find_definitions", "{\"name\":\"greet\"}")).object.get("structuredContent").?.object;
+    const greeting_lookup = (try h.callTool(arena, "semidx_find_definitions", "{\"name\":\"greeting\"}")).object.get("structuredContent").?.object;
+    const path_required = [_][2][]const u8{
+        .{ "from_entity_id", try std.fmt.allocPrint(arena, "{d}", .{greet_lookup.get("definitions").?.array.items[0].object.get("id").?.integer}) },
+        .{ "to_entity_id", try std.fmt.allocPrint(arena, "{d}", .{greeting_lookup.get("definitions").?.array.items[0].object.get("id").?.integer}) },
+        .{ "snapshot_token", try std.fmt.allocPrint(arena, "\"{s}\"", .{greet_lookup.get("snapshot").?.object.get("token").?.string}) },
+    };
 
     const Check = struct {
         fn call(harness: *Harness, a: Allocator, tool: tools.Tool, base: []const u8, argument: []const u8, value: []const u8) !std.json.Value {
@@ -769,16 +789,20 @@ test "every declared argument is validated as its advertised schema says, and an
 
     for (tools.definitions) |definition| {
         // References and context need a target; rank_context needs a target
-        // and a query; the others need nothing.
+        // and a query; call_path needs its required arguments; the others
+        // need nothing.
         const base: []const u8 = switch (definition.tool) {
             .semidx_references, .semidx_context => "\"name\":\"greet\",",
             .semidx_rank_context => "\"query\":\"q\",\"name\":\"greet\",",
+            .semidx_call_path => try requiredExcept(arena, &path_required, ""),
             else => "",
         };
         try Check.refused(try Check.call(&h, arena, definition.tool, base, "bogus_argument", "1"), "unknown argument \"bogus_argument\"");
         for (definition.params) |param| {
             const is_rank = definition.tool == .semidx_rank_context;
-            const own_base = if (is_rank and std.mem.eql(u8, param.name, "query"))
+            const own_base = if (definition.tool == .semidx_call_path)
+                try requiredExcept(arena, &path_required, param.name)
+            else if (is_rank and std.mem.eql(u8, param.name, "query"))
                 "\"name\":\"greet\","
             else if (std.mem.eql(u8, param.name, "name") or std.mem.eql(u8, param.name, "entity_id"))
                 (if (is_rank) "\"query\":\"q\"," else "")
@@ -789,6 +813,14 @@ test "every declared argument is validated as its advertised schema says, and an
                 .entity_id => {
                     try Check.refused(try Check.call(&h, arena, definition.tool, own_base, param.name, "\"1\""), "must be an integer");
                     try Check.refused(try Check.call(&h, arena, definition.tool, own_base, param.name, "-1"), "is not an entity id");
+                },
+                .bound => |bound| {
+                    try Check.refused(try Check.call(&h, arena, definition.tool, own_base, param.name, "\"1\""), "must be an integer");
+                    try Check.refused(try Check.call(&h, arena, definition.tool, own_base, param.name, "0"), "must be between 1 and");
+                    const above = try std.fmt.allocPrint(arena, "{d}", .{@as(u64, bound.maximum) + 1});
+                    try Check.refused(try Check.call(&h, arena, definition.tool, own_base, param.name, above), "must be between 1 and");
+                    const maximum = try std.fmt.allocPrint(arena, "{d}", .{bound.maximum});
+                    try Check.accepted(try Check.call(&h, arena, definition.tool, own_base, param.name, maximum));
                 },
                 .count => |count| {
                     try Check.refused(try Check.call(&h, arena, definition.tool, own_base, param.name, "\"1\""), "must be an integer");
@@ -820,6 +852,330 @@ test "every declared argument is validated as its advertised schema says, and an
         // Sync and refresh rebuild the server's own index and touch no file.
         if (publishes) try testing.expect(!annotations.get("destructiveHint").?.bool);
     }
+}
+
+// -- semidx_call_path (Plan 032) ----------------------------------------------
+
+/// alpha -> beta -> gamma in one unit, an unresolved call in beta, and a
+/// definition nothing calls.
+const call_path_source =
+    \\pub fn alpha() void {
+    \\    beta();
+    \\}
+    \\
+    \\fn beta() void {
+    \\    gamma();
+    \\    missing();
+    \\}
+    \\
+    \\fn gamma() void {}
+    \\
+    \\fn lonely() void {}
+    \\
+;
+
+const Lookup = struct { id: i64, token: []const u8 };
+
+fn lookupDefinition(h: *Harness, arena: Allocator, name: []const u8) !Lookup {
+    const arguments = try std.fmt.allocPrint(arena, "{{\"name\":\"{s}\",\"resolution\":\"fact\"}}", .{name});
+    const result = try h.callTool(arena, "semidx_find_definitions", arguments);
+    try testing.expect(!result.object.get("isError").?.bool);
+    const structured = result.object.get("structuredContent").?.object;
+    const definitions = structured.get("definitions").?.array.items;
+    try testing.expectEqual(@as(usize, 1), definitions.len);
+    return .{
+        .id = definitions[0].object.get("id").?.integer,
+        .token = structured.get("snapshot").?.object.get("token").?.string,
+    };
+}
+
+fn callPathArguments(arena: Allocator, from: i64, to: i64, token: []const u8, extra: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"from_entity_id\":{d},\"to_entity_id\":{d},\"snapshot_token\":\"{s}\"{s}}}", .{ from, to, token, extra });
+}
+
+fn callPathResult(h: *Harness, arena: Allocator, arguments: []const u8) !std.json.ObjectMap {
+    const result = try h.callTool(arena, "semidx_call_path", arguments);
+    if (result.object.get("isError").?.bool) {
+        std.debug.print("unexpected tool error: {s}\n", .{try toolError(result)});
+        return error.TestUnexpectedToolError;
+    }
+    return result.object.get("structuredContent").?.object;
+}
+
+fn initCallPathHarness(h: *Harness, evidence_text: bool, extra_path: []const u8) !void {
+    try h.initNamed(evidence_text, extra_path, call_path_source);
+    h.server.options.call_path = .{ .max_candidates = 1_000 };
+}
+
+test "semidx_call_path and the snapshot token exist only with a call-path configuration" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    try h.initNamed(false, "extra.zig", call_path_source);
+    defer h.deinit();
+
+    const list = (try h.send(arena, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{" ++ modern_meta ++ "}}")).?;
+    for (list.object.get("result").?.object.get("tools").?.array.items) |tool| {
+        try testing.expect(!std.mem.eql(u8, "semidx_call_path", tool.object.get("name").?.string));
+    }
+    const refused = (try h.send(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{" ++ modern_meta ++
+        ",\"name\":\"semidx_call_path\",\"arguments\":{}}}")).?;
+    try testing.expectEqual(@as(i64, -32602), errorCode(refused));
+    const found = (try h.callTool(arena, "semidx_find_definitions", "{\"name\":\"alpha\"}")).object.get("structuredContent").?.object;
+    try testing.expect(found.get("snapshot").?.object.get("token") == null);
+
+    h.server.options.call_path = .{ .max_candidates = 1_000 };
+    const offered = (try h.send(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{" ++ modern_meta ++ "}}")).?;
+    var listed = false;
+    for (offered.object.get("result").?.object.get("tools").?.array.items) |tool| {
+        if (std.mem.eql(u8, "semidx_call_path", tool.object.get("name").?.string)) listed = true;
+    }
+    try testing.expect(listed);
+    const alpha = try lookupDefinition(&h, arena, "alpha");
+    try testing.expectEqual(@as(usize, tools.snapshot_token_len), alpha.token.len);
+}
+
+test "a found call path renders every hop's call site and producer and never source text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    // Evidence text is opted in, and this tool still renders none.
+    try initCallPathHarness(&h, true, "extra.zig");
+    defer h.deinit();
+
+    const alpha = try lookupDefinition(&h, arena, "alpha");
+    const beta = try lookupDefinition(&h, arena, "beta");
+    const gamma = try lookupDefinition(&h, arena, "gamma");
+    const result = try h.callTool(arena, "semidx_call_path", try callPathArguments(arena, alpha.id, gamma.id, alpha.token, ""));
+    try testing.expect(!result.object.get("isError").?.bool);
+    const text = result.object.get("content").?.array.items[0].object.get("text").?.string;
+    try testing.expect(std.mem.indexOf(u8, text, "source_text") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "gamma();") == null);
+
+    const structured = result.object.get("structuredContent").?.object;
+    try testing.expectEqualStrings(alpha.token, structured.get("snapshot").?.object.get("token").?.string);
+    try testing.expectEqualStrings("found", structured.get("outcome").?.string);
+    try testing.expect(structured.get("max_hops").? == .null);
+    try testing.expectEqual(@as(i64, 1_000), structured.get("candidate_budget").?.integer);
+    try testing.expect(structured.get("next_step") == null);
+    try testing.expect(structured.get("unresolved_example") == null);
+
+    const path = structured.get("path").?.object;
+    try testing.expectEqual(@as(i64, 2), path.get("hops").?.integer);
+    const definitions = path.get("definitions").?.array.items;
+    const steps = path.get("steps").?.array.items;
+    try testing.expectEqual(@as(usize, 3), definitions.len);
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    for ([_]i64{ alpha.id, beta.id, gamma.id }, [_][]const u8{ "alpha", "beta", "gamma" }, definitions) |id, name, definition| {
+        try testing.expectEqual(id, definition.object.get("id").?.integer);
+        try testing.expectEqualStrings(name, definition.object.get("name").?.string);
+        try testing.expectEqualStrings("extra.zig", definition.object.get("path").?.string);
+        try testing.expect(definition.object.get("range").?.object.get("start_line") != null);
+    }
+    // Each step joins the definitions on either side of it, and its call
+    // site is the line the call is written on.
+    for (steps, 0..) |step, i| {
+        try testing.expectEqual(definitions[i].object.get("id").?.integer, step.object.get("source_id").?.integer);
+        try testing.expectEqual(definitions[i + 1].object.get("id").?.integer, step.object.get("target_id").?.integer);
+        try testing.expectEqualStrings("calls", step.object.get("kind").?.string);
+        try testing.expectEqualStrings("fact", step.object.get("resolution").?.object.get("category").?.string);
+        try testing.expectEqualStrings("current", step.object.get("freshness").?.string);
+        try testing.expectEqualStrings("frontend.zig", step.object.get("producer").?.object.get("name").?.string);
+        try testing.expectEqualStrings("extra.zig", step.object.get("call_site").?.object.get("path").?.string);
+    }
+    try testing.expectEqual(@as(i64, 2), steps[0].object.get("call_site").?.object.get("range").?.object.get("start_line").?.integer);
+    try testing.expectEqual(@as(i64, 6), steps[1].object.get("call_site").?.object.get("range").?.object.get("start_line").?.integer);
+
+    // The same graph, asked for the same pair, is answered the same way.
+    const again = try callPathResult(&h, arena, try callPathArguments(arena, alpha.id, gamma.id, alpha.token, ""));
+    try testing.expectEqual(structured.get("inspected_candidates").?.integer, again.get("inspected_candidates").?.integer);
+    for (steps, again.get("path").?.object.get("steps").?.array.items) |first, second| {
+        try testing.expectEqual(first.object.get("assertion_id").?.integer, second.object.get("assertion_id").?.integer);
+    }
+}
+
+test "a negative call path is scoped, cites an unresolved call it reached, and says what to do next" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    try initCallPathHarness(&h, false, "extra.zig");
+    defer h.deinit();
+
+    const alpha = try lookupDefinition(&h, arena, "alpha");
+    const beta = try lookupDefinition(&h, arena, "beta");
+    const gamma = try lookupDefinition(&h, arena, "gamma");
+    const lonely = try lookupDefinition(&h, arena, "lonely");
+
+    // Through one hop: beta's calls are past the bound and not read.
+    const bounded = try callPathResult(&h, arena, try callPathArguments(arena, alpha.id, gamma.id, alpha.token, ",\"max_hops\":1"));
+    try testing.expectEqualStrings("no_path", bounded.get("outcome").?.string);
+    try testing.expectEqual(@as(i64, 1), bounded.get("max_hops").?.integer);
+    try testing.expectEqualStrings("retry_without_max_hops", bounded.get("next_step").?.object.get("action").?.string);
+    try testing.expect(bounded.get("unresolved_example") == null);
+
+    // Complete: no route, and the unresolved call met on the way in beta.
+    const none = try callPathResult(&h, arena, try callPathArguments(arena, alpha.id, lonely.id, alpha.token, ""));
+    try testing.expectEqualStrings("no_path", none.get("outcome").?.string);
+    try testing.expect(none.get("next_step") == null);
+    const example = none.get("unresolved_example").?.object;
+    const prefix = example.get("prefix").?.object;
+    try testing.expectEqual(@as(i64, 1), prefix.get("hops").?.integer);
+    try testing.expectEqual(beta.id, prefix.get("definitions").?.array.items[1].object.get("id").?.integer);
+    const call = example.get("call").?.object;
+    try testing.expectEqual(beta.id, call.get("source_id").?.integer);
+    try testing.expectEqualStrings("missing", call.get("designator").?.object.get("name").?.string);
+    try testing.expectEqualStrings("unresolved", call.get("resolution").?.object.get("category").?.string);
+    try testing.expect(call.get("resolution").?.object.get("explanation") != null);
+    try testing.expect(call.get("target_id") == null);
+
+    // The example is omitted whole when it does not fit, and the outcome stays.
+    const tiny = try callPathResult(&h, arena, try callPathArguments(arena, alpha.id, lonely.id, alpha.token, ",\"max_response_bytes\":1"));
+    try testing.expectEqualStrings("no_path", tiny.get("outcome").?.string);
+    try testing.expect(tiny.get("unresolved_example") == null);
+    try testing.expect(tiny.get("unresolved_example_omitted").?.bool);
+
+    // A work limit leaves reachability open and points at the target's callers.
+    h.server.options.call_path = .{ .max_candidates = 1 };
+    const limited = try callPathResult(&h, arena, try callPathArguments(arena, alpha.id, gamma.id, alpha.token, ""));
+    try testing.expectEqualStrings("search_limit_reached", limited.get("outcome").?.string);
+    try testing.expect(limited.get("path") == null and limited.get("unresolved_example") == null);
+    try testing.expectEqual(@as(i64, 1), limited.get("inspected_candidates").?.integer);
+    const step = limited.get("next_step").?.object;
+    try testing.expectEqualStrings("inspect_callers", step.get("action").?.string);
+    try testing.expectEqual(gamma.id, step.get("entity_id").?.integer);
+}
+
+test "the snapshot token binds endpoint ids to one publication of one server process" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    try initCallPathHarness(&h, false, "extra.zig");
+    defer h.deinit();
+
+    const alpha = try lookupDefinition(&h, arena, "alpha");
+    const gamma = try lookupDefinition(&h, arena, "gamma");
+    try testing.expectEqualStrings(alpha.token, gamma.token);
+
+    // An unchanged sync publishes nothing, so the token still holds.
+    _ = try h.callTool(arena, "semidx_sync", "{}");
+    try testing.expectEqualStrings("found", (try callPathResult(&h, arena, try callPathArguments(arena, alpha.id, gamma.id, alpha.token, ""))).get("outcome").?.string);
+
+    // An altered token is refused before either id is read, even ids that
+    // name nothing.
+    var altered = try arena.dupe(u8, alpha.token);
+    altered[0] = if (altered[0] == '0') '1' else '0';
+    const mismatch = try toolError(try h.callTool(arena, "semidx_call_path", try callPathArguments(arena, 999_999, 999_998, altered, "")));
+    try testing.expect(std.mem.startsWith(u8, mismatch, "semidx_snapshot_token_mismatch:"));
+    for ([_][]const u8{ "", "not-a-token", alpha.token[0 .. alpha.token.len - 1] }) |malformed| {
+        const refused = try toolError(try h.callTool(arena, "semidx_call_path", try callPathArguments(arena, alpha.id, gamma.id, malformed, "")));
+        try testing.expect(std.mem.startsWith(u8, refused, "semidx_snapshot_token_mismatch:"));
+    }
+
+    // Another process over the same files reaches the same revision and the
+    // same ids, and still refuses this process's token.
+    {
+        var other: Harness = undefined;
+        try initCallPathHarness(&other, false, "extra.zig");
+        defer other.deinit();
+        const other_alpha = try lookupDefinition(&other, arena, "alpha");
+        const other_gamma = try lookupDefinition(&other, arena, "gamma");
+        try testing.expectEqual(h.server.snapshot.revision, other.server.snapshot.revision);
+        try testing.expectEqual(alpha.id, other_alpha.id);
+        const foreign = try toolError(try other.callTool(arena, "semidx_call_path", try callPathArguments(arena, alpha.id, gamma.id, alpha.token, "")));
+        try testing.expect(std.mem.startsWith(u8, foreign, "semidx_snapshot_token_mismatch:"));
+        try testing.expectEqualStrings("found", (try callPathResult(&other, arena, try callPathArguments(arena, other_alpha.id, other_gamma.id, other_alpha.token, ""))).get("outcome").?.string);
+    }
+
+    // A changed sync publishes the next snapshot: the old token is refused
+    // for the very same ids, and fresh lookups work.
+    try h.tmp.dir.writeFile(test_io, .{ .sub_path = "extra.zig", .data = call_path_source ++ "\nfn added() void {}\n" });
+    // Before the sync, the edit fails the preflight closed, as for every
+    // graph-reading tool.
+    const unsynced = try toolError(try h.callTool(arena, "semidx_call_path", try callPathArguments(arena, alpha.id, gamma.id, alpha.token, "")));
+    try testing.expect(std.mem.startsWith(u8, unsynced, "semidx_preflight_out_of_date:"));
+    _ = try h.callTool(arena, "semidx_sync", "{}");
+    const old = try toolError(try h.callTool(arena, "semidx_call_path", try callPathArguments(arena, alpha.id, gamma.id, alpha.token, "")));
+    try testing.expect(std.mem.startsWith(u8, old, "semidx_snapshot_token_mismatch:"));
+    const new_alpha = try lookupDefinition(&h, arena, "alpha");
+    const new_gamma = try lookupDefinition(&h, arena, "gamma");
+    try testing.expect(!std.mem.eql(u8, alpha.token, new_alpha.token));
+    try testing.expectEqualStrings("found", (try callPathResult(&h, arena, try callPathArguments(arena, new_alpha.id, new_gamma.id, new_alpha.token, ""))).get("outcome").?.string);
+}
+
+test "call path endpoints are required, distinct, live definitions" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    try initCallPathHarness(&h, false, "extra.zig");
+    defer h.deinit();
+
+    const alpha = try lookupDefinition(&h, arena, "alpha");
+    const missing_token = try toolError(try h.callTool(arena, "semidx_call_path", try std.fmt.allocPrint(arena, "{{\"from_entity_id\":{d},\"to_entity_id\":{d}}}", .{ alpha.id, alpha.id })));
+    try testing.expect(std.mem.indexOf(u8, missing_token, "missing required argument \"snapshot_token\"") != null);
+    const missing_to = try toolError(try h.callTool(arena, "semidx_call_path", try std.fmt.allocPrint(arena, "{{\"from_entity_id\":{d},\"snapshot_token\":\"{s}\"}}", .{ alpha.id, alpha.token })));
+    try testing.expect(std.mem.indexOf(u8, missing_to, "missing required argument \"to_entity_id\"") != null);
+
+    const same = try toolError(try h.callTool(arena, "semidx_call_path", try callPathArguments(arena, alpha.id, alpha.id, alpha.token, "")));
+    try testing.expect(std.mem.indexOf(u8, same, "two distinct definitions") != null);
+
+    const absent = try toolError(try h.callTool(arena, "semidx_call_path", try callPathArguments(arena, alpha.id, 999_999, alpha.token, "")));
+    try testing.expect(std.mem.startsWith(u8, absent, "semidx_call_path_endpoint_unavailable: to_entity_id 999999 is not a live entity"));
+
+    const file = h.server.snapshot.unitByPath("extra.zig").?.entity;
+    const not_definition = try toolError(try h.callTool(arena, "semidx_call_path", try callPathArguments(arena, @backingInt(file), alpha.id, alpha.token, "")));
+    try testing.expect(std.mem.startsWith(u8, not_definition, "semidx_call_path_endpoint_unavailable: from_entity_id"));
+    try testing.expect(std.mem.indexOf(u8, not_definition, "is not a definition") != null);
+}
+
+test "a proof is emitted whole at its exact encoded size and refused one byte below it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    // A path that needs escaping and multibyte characters in every location.
+    const escaped_path = "d\u{fc}r \"q\" \\ \u{2603}.zig";
+    try initCallPathHarness(&h, false, escaped_path);
+    defer h.deinit();
+
+    const alpha = try lookupDefinition(&h, arena, "alpha");
+    const gamma = try lookupDefinition(&h, arena, "gamma");
+
+    const tiny = try callPathResult(&h, arena, try callPathArguments(arena, alpha.id, gamma.id, alpha.token, ",\"max_response_bytes\":1"));
+    try testing.expectEqualStrings("response_limit_reached", tiny.get("outcome").?.string);
+    try testing.expect(tiny.get("path") == null);
+    const required: i64 = tiny.get("required_path_bytes").?.integer;
+    const hint = tiny.get("next_step").?.object;
+    try testing.expectEqualStrings("increase_max_response_bytes", hint.get("action").?.string);
+    try testing.expectEqual(required, hint.get("max_response_bytes").?.integer);
+
+    const exact = try callPathResult(&h, arena, try callPathArguments(arena, alpha.id, gamma.id, alpha.token, try std.fmt.allocPrint(arena, ",\"max_response_bytes\":{d}", .{required})));
+    try testing.expectEqualStrings("found", exact.get("outcome").?.string);
+    const path = exact.get("path").?;
+    try testing.expectEqualStrings(escaped_path, path.object.get("definitions").?.array.items[0].object.get("path").?.string);
+    // Encoded independently from the parsed proof, the same bytes.
+    const encoded = try std.json.Stringify.valueAlloc(arena, path, .{});
+    try testing.expectEqual(@as(usize, @intCast(required)), encoded.len);
+    try testing.expect(std.mem.indexOf(u8, encoded, "\\\"q\\\" \\\\") != null);
+
+    const below = try callPathResult(&h, arena, try callPathArguments(arena, alpha.id, gamma.id, alpha.token, try std.fmt.allocPrint(arena, ",\"max_response_bytes\":{d}", .{required - 1})));
+    try testing.expectEqualStrings("response_limit_reached", below.get("outcome").?.string);
+    try testing.expectEqual(required, below.get("required_path_bytes").?.integer);
+}
+
+/// `"name":value,` for every pair but `skip`, for a call that must carry all
+/// of a tool's required arguments except the one under test.
+fn requiredExcept(arena: Allocator, pairs: []const [2][]const u8, skip: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (pairs) |pair| {
+        if (std.mem.eql(u8, pair[0], skip)) continue;
+        try out.print(arena, "\"{s}\":{s},", .{ pair[0], pair[1] });
+    }
+    return out.items;
 }
 
 test "the product version is reported in server identity and health, apart from the contract version" {
@@ -1769,7 +2125,7 @@ test "narrowing hints name declared arguments of a cut list and are absent from 
             try testing.expect(!result.object.get("isError").?.bool);
             const object = result.object.get("structuredContent").?.object;
             // Every argument a hint names is one the tool declares.
-            const definition = tools.definitions[@backingInt(tools.byName(tool, true).?)];
+            const definition = tools.definitions[@backingInt(tools.byName(tool, .{ .jev_ranking = true, .call_path = true }).?)];
             if (object.get("narrowing_hints")) |hints| {
                 try testing.expect(hints.array.items.len > 0);
                 for (hints.array.items) |hint| {

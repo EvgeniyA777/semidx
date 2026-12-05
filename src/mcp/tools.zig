@@ -25,6 +25,7 @@ const ObjectMap = std.json.ObjectMap;
 const semidx = @import("semidx");
 const protocol = @import("protocol.zig");
 pub const ranking = @import("ranking.zig");
+pub const call_path = @import("call_path.zig");
 
 const model = semidx.model;
 const Snapshot = semidx.Snapshot;
@@ -43,6 +44,9 @@ pub const Tool = enum {
     /// Advertised and callable only when the server was started with complete
     /// Jev ranking consent (ADR 013 D2); see `byName` and `writeToolList`.
     semidx_rank_context,
+    /// Advertised and callable only when the server was started with a
+    /// call-path configuration (Plan 032); see `byName` and `writeToolList`.
+    semidx_call_path,
 };
 
 pub const Definition = struct {
@@ -64,6 +68,10 @@ pub const Param = struct {
     name: []const u8,
     type: ParamType,
     description: ?[]const u8 = null,
+    /// Listed in the schema's `required`. A handler reads a required argument
+    /// as optional and refuses its absence after every given argument's type
+    /// has been checked.
+    required: bool = false,
 };
 
 pub const ParamType = union(enum) {
@@ -72,6 +80,9 @@ pub const ParamType = union(enum) {
     entity_id,
     /// A positive integer bounded by `maximum`.
     count: struct { default: u32, maximum: u32 },
+    /// A positive integer bounded by `maximum` that has no default: absent
+    /// means the caller set no bound.
+    bound: struct { maximum: u32 },
     /// One of an enum's tag names.
     choice: struct { values: []const []const u8, default: ?[]const u8 },
 };
@@ -142,6 +153,7 @@ fn inputSchema(comptime params: []const Param) []const u8 {
                 .string => "\"type\":\"string\"",
                 .entity_id => "\"type\":\"integer\",\"minimum\":0",
                 .count => |count| std.fmt.comptimePrint("\"type\":\"integer\",\"minimum\":1,\"maximum\":{d},\"default\":{d}", .{ count.maximum, count.default }),
+                .bound => |bound| std.fmt.comptimePrint("\"type\":\"integer\",\"minimum\":1,\"maximum\":{d}", .{bound.maximum}),
                 .choice => |choice| choice: {
                     comptime var values: []const u8 = "";
                     inline for (choice.values, 0..) |value, j| values = values ++ (if (j == 0) "" else ",") ++ jsonString(value);
@@ -153,6 +165,11 @@ fn inputSchema(comptime params: []const Param) []const u8 {
                 (if (param.description) |description| ",\"description\":" ++ jsonString(description) else "") ++ "}";
         }
         out = out ++ "}";
+        comptime var required: []const u8 = "";
+        inline for (params) |param| {
+            if (param.required) required = required ++ (if (required.len == 0) "" else ",") ++ jsonString(param.name);
+        }
+        if (required.len != 0) out = out ++ ",\"required\":[" ++ required ++ "]";
     }
     return out ++ "}";
 }
@@ -265,25 +282,61 @@ pub const definitions = [_]Definition{
         countParam("candidate_limit", ranking.default_candidates, ranking.max_candidates, "Maximum candidates selected and ranked."),
         shared_params.max_response_bytes,
     }),
+    define(.semidx_call_path, "Shortest call path", "Find one shortest chain of statically established calls from " ++
+        "from_entity_id to to_entity_id in the published snapshot, with the call site and producer of every hop. Order the " ++
+        "endpoints as the calls go: to ask whether a change in parseCurrency may affect handleInvoice, search from " ++
+        "handleInvoice to parseCurrency. Call semidx_sync, resolve both endpoints with semidx_find_definitions, and pass the " ++
+        "snapshot.token those lookups returned. Only current fact CALLS between current definitions are steps: unresolved, " ++
+        "approximate, stale, and non-call claims never are, and a path is static reachability, not runtime behavior. outcome " ++
+        "is found; no_path, complete within the searched facts and any max_hops, which may cite one unresolved call reached on " ++
+        "the way that names no target; search_limit_reached, which leaves reachability undetermined; or " ++
+        "response_limit_reached. Follow next_step when present. For open-ended exploration of callers use semidx_context " ++
+        "with direction incoming.", &.{
+        .{ .name = "from_entity_id", .type = .entity_id, .required = true, .description = "The calling definition the path starts at." },
+        .{ .name = "to_entity_id", .type = .entity_id, .required = true, .description = "The called definition the path ends at." },
+        .{ .name = "snapshot_token", .type = .string, .required = true, .description = "The snapshot.token returned by the " ++
+            "semidx_find_definitions calls that produced both ids. A token from another publication or server process is refused." },
+        .{ .name = "max_hops", .type = .{ .bound = .{ .maximum = std.math.maxInt(u32) } }, .description = "Most calls the " ++
+            "path may have, the bound included. Omit it to search for a path of any length, which is the recommended first call " ++
+            "when the question names no bound; 1 asks for a direct call and 2 allows one intermediate definition." },
+        countParam("max_response_bytes", 32_000, 2_000_000, "Most bytes of the encoded path or unresolved_example. A proof " ++
+            "that does not fit is never cut: it is omitted, and response_limit_reached reports its exact size."),
+    }),
 };
 
 /// The secret a server generates per process to authenticate its cursors.
 pub const CursorKey = Cursor.Key;
 
-/// `jev_ranking_enabled` gates `.semidx_rank_context` the same way for both
-/// this and `writeToolList`, so a tool omitted from discovery can never be
-/// invoked by name (ADR 013 A1): a disabled call gets exactly the same
-/// "unknown tool" answer as any name the process never recognized.
-pub fn byName(name: []const u8, jev_ranking_enabled: bool) ?Tool {
+/// Which gated tools this server offers.
+pub const Availability = struct {
+    /// Complete Jev ranking consent (ADR 013 D2).
+    jev_ranking: bool = false,
+    /// A call-path configuration (Plan 032).
+    call_path: bool = false,
+
+    fn offers(self: Availability, tool: Tool) bool {
+        return switch (tool) {
+            .semidx_rank_context => self.jev_ranking,
+            .semidx_call_path => self.call_path,
+            else => true,
+        };
+    }
+};
+
+/// `availability` gates a tool the same way for both this and
+/// `writeToolList`, so a tool omitted from discovery can never be invoked by
+/// name (ADR 013 A1): a disabled call gets exactly the same "unknown tool"
+/// answer as any name the process never recognized.
+pub fn byName(name: []const u8, availability: Availability) ?Tool {
     const tool = std.meta.stringToEnum(Tool, name) orelse return null;
-    if (tool == .semidx_rank_context and !jev_ranking_enabled) return null;
+    if (!availability.offers(tool)) return null;
     return tool;
 }
 
-pub fn writeToolList(s: *Stringify, jev_ranking_enabled: bool) Writer.Error!void {
+pub fn writeToolList(s: *Stringify, availability: Availability) Writer.Error!void {
     try s.beginArray();
     for (definitions) |definition| {
-        if (definition.tool == .semidx_rank_context and !jev_ranking_enabled) continue;
+        if (!availability.offers(definition.tool)) continue;
         try s.beginObject();
         try s.objectField("name");
         try s.write(@tagName(definition.tool));
@@ -403,6 +456,9 @@ pub const Context = struct {
     /// Entities added to `rendered` since the current item began, undone when
     /// the budget refuses the item.
     rendered_journal: std.ArrayList(model.EntityId) = .empty,
+    /// Set when the server offers `semidx_call_path`. Its results and those
+    /// of `semidx_find_definitions` then carry `snapshot.token`.
+    call_path: ?CallPathLimits = null,
 
     pub fn fail(self: *Context, comptime fmt: []const u8, args: anytype) Error {
         self.failure = try std.fmt.allocPrint(self.arena, fmt, args);
@@ -568,6 +624,26 @@ fn Args(comptime tool: Tool) type {
             };
             if (n < 1 or n > bounds.maximum) return self.ctx.fail("argument \"{s}\" must be between 1 and {d}", .{ name, bounds.maximum });
             return @intCast(n);
+        }
+
+        /// Null when the call did not give it: the caller set no bound.
+        fn bound(self: Self, comptime name: []const u8) Error!?u32 {
+            const most = comptime declared(name, .bound).type.bound.maximum;
+            const n = switch (self.value(name) orelse return null) {
+                .integer => |n| n,
+                else => return self.ctx.fail("argument \"{s}\" must be an integer", .{name}),
+            };
+            if (n < 1 or n > most) return self.ctx.fail("argument \"{s}\" must be between 1 and {d}", .{ name, most });
+            return @intCast(n);
+        }
+
+        /// A required argument read as optional, once every given argument
+        /// has been checked.
+        fn require(self: Self, comptime name: []const u8, given_value: anytype) Error!@typeInfo(@TypeOf(given_value)).optional.child {
+            comptime if (!for (params) |param| {
+                if (std.mem.eql(u8, param.name, name)) break param.required;
+            } else false) @compileError(@tagName(tool) ++ " does not declare a required argument \"" ++ name ++ "\"");
+            return given_value orelse self.ctx.fail("missing required argument \"{s}\"", .{name});
         }
 
         fn entityId(self: Self, comptime name: []const u8) Error!?model.EntityId {
@@ -784,7 +860,7 @@ fn canonicalArguments(comptime tool: Tool, map: ?ObjectMap, arena: Allocator) Al
                     try kind.writeString(&out, arena, default)
                 else
                     try out.append(arena, kind.absent),
-                .string, .entity_id => try out.append(arena, kind.absent),
+                .string, .entity_id, .bound => try out.append(arena, kind.absent),
             }
         }
     }
@@ -863,6 +939,11 @@ fn raisable(comptime tool: Tool, comptime name: []const u8, current: u32) []cons
 
 /// Opens a structured result with the fields every tool result carries.
 pub fn beginStructured(ctx: *Context, s: *Stringify) Error!void {
+    return beginSnapshotResult(ctx, s, false);
+}
+
+/// `beginStructured`, with `snapshot.token` when `with_token` is set.
+fn beginSnapshotResult(ctx: *Context, s: *Stringify, with_token: bool) Error!void {
     try s.beginObject();
     try s.objectField("snapshot");
     try s.beginObject();
@@ -870,6 +951,10 @@ pub fn beginStructured(ctx: *Context, s: *Stringify) Error!void {
     try s.write(ctx.snapshot.revision);
     try s.objectField("source_state_id");
     try protocol.writeString(s, ctx.source_state_id);
+    if (with_token) {
+        try s.objectField("token");
+        try s.write(&snapshotToken(&ctx.cursor_key, ctx.snapshot.revision));
+    }
     try s.endObject();
     // The preview publishes no semantic contract; saying so explicitly keeps a
     // client from assuming one.
@@ -1704,7 +1789,9 @@ pub fn findDefinitions(ctx: *Context, s: *Stringify, arguments: ?ObjectMap) Erro
     ctx.max_response_bytes = max_bytes;
     const position = try cursorPosition(ctx, .semidx_find_definitions, args);
 
-    try beginStructured(ctx, s);
+    // The token binds ids from this lookup to this snapshot and process for
+    // semidx_call_path, and is rendered only where that tool is offered.
+    try beginSnapshotResult(ctx, s, ctx.call_path != null);
     try s.objectField("definitions");
     try s.beginArray();
     var total: usize = 0;
@@ -2449,6 +2536,333 @@ pub fn rankContext(ctx: *Context, s: *Stringify, arguments: ?ObjectMap, config: 
     try s.endObject();
 }
 
+// -- semidx_call_path (Plan 032) ---------------------------------------------
+
+/// What a server that offers `semidx_call_path` allows one request.
+pub const CallPathLimits = struct {
+    /// Raw outgoing relationship candidates one search may inspect.
+    max_candidates: u64,
+};
+
+pub const snapshot_token_len = 2 * Cursor.Mac.mac_length;
+
+/// Separates token messages from cursor messages under the same key: a cursor
+/// body starts with a tool index, and this starts with a letter.
+const snapshot_token_domain = "semidx/call-path/snapshot-token/v1";
+
+/// The token binding endpoint ids to one published snapshot of this process:
+/// a tag over the domain and the revision, keyed by the per-process secret
+/// that authenticates cursors. A revision repeats across processes; the key
+/// does not, so a token from another process never verifies.
+pub fn snapshotToken(key: *const Cursor.Key, revision: u64) [snapshot_token_len]u8 {
+    var message: [snapshot_token_domain.len + 8]u8 = undefined;
+    @memcpy(message[0..snapshot_token_domain.len], snapshot_token_domain);
+    std.mem.writeInt(u64, message[snapshot_token_domain.len..], revision, .little);
+    var tag: [Cursor.Mac.mac_length]u8 = undefined;
+    Cursor.Mac.create(&tag, &message, key);
+    return std.fmt.bytesToHex(tag, .lower);
+}
+
+fn tokenMatches(ctx: *Context, text: []const u8) bool {
+    if (text.len != snapshot_token_len) return false;
+    const expected = snapshotToken(&ctx.cursor_key, ctx.snapshot.revision);
+    return std.crypto.timing_safe.eql([snapshot_token_len]u8, expected, text[0..snapshot_token_len].*);
+}
+
+/// A writer that keeps at most `storage.len` bytes of JSON and, past that,
+/// either counts what it is given without keeping it or refuses it. A small
+/// staging buffer feeds it, so no write, string escaping included, holds more
+/// than the budget at once.
+const BoundedSink = struct {
+    storage: []u8,
+    stored: usize = 0,
+    overflow: u64 = 0,
+    /// Keep counting past `storage` when an exact size is needed, or fail the
+    /// write at the first byte that does not fit.
+    count_overflow: bool,
+    writer: Writer,
+
+    fn init(storage: []u8, staging: []u8, count_overflow: bool) BoundedSink {
+        return .{
+            .storage = storage,
+            .count_overflow = count_overflow,
+            .writer = .{ .vtable = &.{ .drain = drain }, .buffer = staging },
+        };
+    }
+
+    fn put(self: *BoundedSink, bytes: []const u8) Writer.Error!void {
+        if (self.overflow == 0 and bytes.len <= self.storage.len - self.stored) {
+            @memcpy(self.storage[self.stored..][0..bytes.len], bytes);
+            self.stored += bytes.len;
+            return;
+        }
+        if (!self.count_overflow) return error.WriteFailed;
+        self.overflow += bytes.len;
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *BoundedSink = @alignCast(@fieldParentPtr("writer", w));
+        try self.put(w.buffer[0..w.end]);
+        w.end = 0;
+        var consumed: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.put(bytes);
+            consumed += bytes.len;
+        }
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| try self.put(pattern);
+        return consumed + pattern.len * splat;
+    }
+};
+
+/// One proof object rendered against the byte budget: its JSON when it fits
+/// whole, and its exact encoded size when that was counted.
+const BoundedValue = struct { json: ?[]const u8, size: ?u64 };
+
+fn renderBounded(ctx: *Context, max_bytes: usize, count_overflow: bool, comptime render: anytype, args: anytype) Error!BoundedValue {
+    const storage = try ctx.arena.alloc(u8, max_bytes);
+    var staging: [256]u8 = undefined;
+    var sink: BoundedSink = .init(storage, &staging, count_overflow);
+    var inner: Stringify = .{ .writer = &sink.writer };
+    const rendered: Writer.Error!void = rendered: {
+        @call(.auto, render, .{ ctx, &inner } ++ args) catch |err| switch (err) {
+            error.WriteFailed => break :rendered error.WriteFailed,
+            else => |e| return e,
+        };
+        break :rendered sink.writer.flush();
+    };
+    rendered catch return .{ .json = null, .size = null };
+    if (sink.overflow != 0) return .{ .json = null, .size = sink.stored + sink.overflow };
+    return .{ .json = sink.storage[0..sink.stored], .size = sink.stored };
+}
+
+/// Where a claim or a declaration was observed: unit path and lines.
+fn writeLocation(ctx: *Context, s: *Stringify, observed: model.SourceEvidence) Error!void {
+    try s.objectField("path");
+    if (ctx.snapshot.unit(observed.unit)) |view| try protocol.writeString(s, view.path) else try s.write(null);
+    try s.objectField("range");
+    try writeRange(s, observed.range, .compact);
+}
+
+fn writePath(ctx: *Context, s: *Stringify, path: call_path.Path) Error!void {
+    try s.beginObject();
+    try s.objectField("hops");
+    try s.write(path.hops());
+    try s.objectField("definitions");
+    try s.beginArray();
+    for (path.definitions) |definition| {
+        try s.beginObject();
+        try s.objectField("id");
+        try s.write(@backingInt(definition.id));
+        try s.objectField("name");
+        if (definition.identity.name) |name| try protocol.writeString(s, name) else try s.write(null);
+        // Every path definition passed `eligibleDefinition`, which requires
+        // source evidence.
+        try writeLocation(ctx, s, definition.evidence.?);
+        try s.endObject();
+    }
+    try s.endArray();
+    try s.objectField("steps");
+    try s.beginArray();
+    for (path.steps) |step| {
+        const relationship = step.relationship().?;
+        try s.beginObject();
+        try s.objectField("assertion_id");
+        try s.write(@backingInt(step.id));
+        try s.objectField("source_id");
+        try s.write(@backingInt(relationship.source));
+        try s.objectField("target_id");
+        try s.write(@backingInt(relationship.target.entity));
+        try writeClaimProvenance(ctx, s, step, false);
+        try s.endObject();
+    }
+    try s.endArray();
+    try s.endObject();
+}
+
+/// Kind, resolution, freshness, producer, and call site of one call claim.
+fn writeClaimProvenance(ctx: *Context, s: *Stringify, assertion: model.Assertion, explain: bool) Error!void {
+    try s.objectField("kind");
+    try s.write(@tagName(assertion.relationship().?.kind));
+    try s.objectField("resolution");
+    try writeResolutionExplained(s, assertion.resolution, explain);
+    try s.objectField("freshness");
+    try s.write(@tagName(ctx.snapshot.assertionFreshness(assertion)));
+    try s.objectField("producer");
+    try writeProducer(s, assertion.producer, .compact);
+    try s.objectField("call_site");
+    try s.beginObject();
+    // Both kinds of claim rendered here passed a check that requires evidence.
+    try writeLocation(ctx, s, assertion.evidence.?);
+    try s.endObject();
+}
+
+fn writeUnresolvedExample(ctx: *Context, s: *Stringify, example: call_path.UnresolvedExample) Error!void {
+    const relationship = example.call.relationship().?;
+    try s.beginObject();
+    try s.objectField("prefix");
+    try writePath(ctx, s, example.prefix);
+    try s.objectField("call");
+    try s.beginObject();
+    try s.objectField("assertion_id");
+    try s.write(@backingInt(example.call.id));
+    try s.objectField("source_id");
+    try s.write(@backingInt(relationship.source));
+    try writeDesignator(s, relationship.target.designator);
+    try writeClaimProvenance(ctx, s, example.call, true);
+    try s.endObject();
+    try s.endObject();
+}
+
+fn endpointUnavailable(ctx: *Context, comptime field: []const u8, id: model.EntityId, err: call_path.Ineligible) Error {
+    const reason: []const u8 = switch (err) {
+        error.Absent => "is not a live entity in this snapshot",
+        error.NotADefinition => "is not a definition",
+        error.NoSourceEvidence => "has no source evidence",
+        error.Stale => "is stale: its unit's contents changed after it was established",
+        error.UnitNotCurrent => "is in a source unit whose analysis is not current",
+    };
+    return ctx.fail("semidx_call_path_endpoint_unavailable: " ++ field ++ " {d} {s}; look it up again with " ++
+        "semidx_find_definitions, and check semidx_health for analysis that is unavailable", .{ @backingInt(id), reason });
+}
+
+/// What can address a proof that did not fit: a budget the argument can
+/// still express, or smaller segments when the proof is larger than any.
+fn responseLimitAction(required_bytes: u64) enum { increase_max_response_bytes, inspect_callers } {
+    return if (required_bytes <= Args(.semidx_call_path).maximum("max_response_bytes")) .increase_max_response_bytes else .inspect_callers;
+}
+
+const allocation_failure = "semidx_call_path_allocation_failed: the server could not allocate memory for this request; " ++
+    "retry with a smaller max_response_bytes or max_hops, or ask about a shorter segment";
+
+/// `semidx_call_path`. A failed allocation is a tool error like every other
+/// failure of this query, not a protocol error.
+pub fn callPath(ctx: *Context, s: *Stringify, arguments: ?ObjectMap) Error!void {
+    return callPathChecked(ctx, s, arguments) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => {
+            ctx.failure = allocation_failure;
+            return error.ToolFailed;
+        },
+        error.ToolFailed => return error.ToolFailed,
+    };
+}
+
+fn callPathChecked(ctx: *Context, s: *Stringify, arguments: ?ObjectMap) Error!void {
+    const limits = ctx.call_path orelse return ctx.fail("semidx_call_path is not offered by this server", .{});
+    const args = try Args(.semidx_call_path).init(ctx, arguments);
+    const from_arg = try args.entityId("from_entity_id");
+    const to_arg = try args.entityId("to_entity_id");
+    const token_arg = try args.string("snapshot_token");
+    const max_hops = try args.bound("max_hops");
+    const max_bytes = try args.count("max_response_bytes");
+    const from = try args.require("from_entity_id", from_arg);
+    const to = try args.require("to_entity_id", to_arg);
+    const token = try args.require("snapshot_token", token_arg);
+
+    // The token is checked before either id means anything: an id is only an
+    // id in the snapshot and process that issued it.
+    if (!tokenMatches(ctx, token)) {
+        return ctx.fail("semidx_snapshot_token_mismatch: snapshot_token was not issued for the snapshot this server process " ++
+            "has published (revision {d}); call semidx_sync, look both endpoints up again with semidx_find_definitions, and " ++
+            "pass the snapshot.token they return", .{ctx.snapshot.revision});
+    }
+    if (from == to) {
+        return ctx.fail("from_entity_id and to_entity_id are both {d}; a path needs two distinct definitions", .{@backingInt(from)});
+    }
+    _ = call_path.eligibleDefinition(ctx.snapshot, from) catch |err| return endpointUnavailable(ctx, "from_entity_id", from, err);
+    _ = call_path.eligibleDefinition(ctx.snapshot, to) catch |err| return endpointUnavailable(ctx, "to_entity_id", to, err);
+
+    const result = try call_path.search(ctx.arena, ctx.snapshot, from, to, .{
+        .max_hops = max_hops,
+        .max_candidates = limits.max_candidates,
+    });
+
+    // Proofs are rendered against the byte budget before the envelope, so
+    // what is emitted is either whole or absent.
+    const Outcome = enum { found, no_path, search_limit_reached, response_limit_reached };
+    var outcome: Outcome = undefined;
+    var path_json: ?[]const u8 = null;
+    var required_bytes: ?u64 = null;
+    var example_json: ?[]const u8 = null;
+    var example_omitted = false;
+    var unexamined_at_boundary = false;
+    switch (result.outcome) {
+        .found => |path| {
+            const rendered = try renderBounded(ctx, max_bytes, true, writePath, .{path});
+            if (rendered.json) |json| {
+                outcome = .found;
+                path_json = json;
+            } else {
+                outcome = .response_limit_reached;
+                required_bytes = rendered.size.?;
+            }
+        },
+        .no_path => |none| {
+            outcome = .no_path;
+            unexamined_at_boundary = none.unexamined_at_boundary;
+            if (none.example) |example| {
+                const rendered = try renderBounded(ctx, max_bytes, false, writeUnresolvedExample, .{example});
+                if (rendered.json) |json| example_json = json else example_omitted = true;
+            }
+        },
+        .search_limit_reached => outcome = .search_limit_reached,
+    }
+
+    try beginSnapshotResult(ctx, s, true);
+    try s.objectField("from_entity_id");
+    try s.write(@backingInt(from));
+    try s.objectField("to_entity_id");
+    try s.write(@backingInt(to));
+    try s.objectField("max_hops");
+    try s.write(max_hops);
+    try s.objectField("candidate_budget");
+    try s.write(limits.max_candidates);
+    try s.objectField("inspected_candidates");
+    try s.write(result.inspected);
+    try s.objectField("outcome");
+    try s.write(@tagName(outcome));
+    if (path_json) |json| {
+        try s.objectField("path");
+        try writeRaw(s, json);
+    }
+    if (example_json) |json| {
+        try s.objectField("unresolved_example");
+        try writeRaw(s, json);
+    }
+    if (example_omitted) {
+        try s.objectField("unresolved_example_omitted");
+        try s.write(true);
+    }
+    if (required_bytes) |bytes| {
+        try s.objectField("required_path_bytes");
+        try s.write(bytes);
+    }
+
+    // Guidance for a later request; it claims nothing about reachability.
+    const inspect_callers = .{ .action = "inspect_callers", .entity_id = @backingInt(to) };
+    switch (outcome) {
+        .found => {},
+        .no_path => if (max_hops != null and unexamined_at_boundary) {
+            try s.objectField("next_step");
+            try s.write(.{ .action = "retry_without_max_hops" });
+        },
+        .search_limit_reached => {
+            try s.objectField("next_step");
+            try s.write(inspect_callers);
+        },
+        .response_limit_reached => {
+            try s.objectField("next_step");
+            switch (responseLimitAction(required_bytes.?)) {
+                .increase_max_response_bytes => try s.write(.{ .action = "increase_max_response_bytes", .max_response_bytes = required_bytes.? }),
+                .inspect_callers => try s.write(inspect_callers),
+            }
+        },
+    }
+    try s.objectField("budget");
+    try s.write(.{ .max_response_bytes = max_bytes });
+    try s.endObject();
+}
+
 test "every tool schema is one line of valid JSON naming exactly the declared arguments" {
     for (definitions) |definition| {
         try std.testing.expect(std.mem.indexOfScalar(u8, definition.input_schema, '\n') == null);
@@ -2473,6 +2887,12 @@ test "every tool schema is one line of valid JSON naming exactly the declared ar
                     try std.testing.expectEqual(@as(i64, count.maximum), property.get("maximum").?.integer);
                     try std.testing.expectEqual(@as(i64, count.default), property.get("default").?.integer);
                 },
+                .bound => |bound| {
+                    try std.testing.expectEqualStrings("integer", property.get("type").?.string);
+                    try std.testing.expectEqual(@as(i64, 1), property.get("minimum").?.integer);
+                    try std.testing.expectEqual(@as(i64, bound.maximum), property.get("maximum").?.integer);
+                    try std.testing.expect(property.get("default") == null);
+                },
                 .choice => |choice| {
                     try std.testing.expectEqualStrings("string", property.get("type").?.string);
                     const values = property.get("enum").?.array.items;
@@ -2486,5 +2906,46 @@ test "every tool schema is one line of valid JSON naming exactly the declared ar
         }
     }
     try std.testing.expectEqual(std.enums.values(Tool).len, definitions.len);
+    for (definitions) |definition| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, definition.input_schema, .{});
+        defer parsed.deinit();
+        var required: usize = 0;
+        for (definition.params) |param| {
+            if (!param.required) continue;
+            required += 1;
+            const listed = parsed.value.object.get("required").?.array.items;
+            for (listed) |name| {
+                if (std.mem.eql(u8, name.string, param.name)) break;
+            } else return error.TestRequiredArgumentNotListed;
+        }
+        const listed: usize = if (parsed.value.object.get("required")) |value| value.array.items.len else 0;
+        try std.testing.expectEqual(required, listed);
+    }
     for (definitions, std.enums.values(Tool)) |definition, tool| try std.testing.expectEqual(tool, definition.tool);
+}
+
+test "a bounded sink keeps at most its storage and counts or refuses the rest" {
+    var storage: [10]u8 = undefined;
+    var staging: [4]u8 = undefined;
+    var counting: BoundedSink = .init(&storage, &staging, true);
+    try counting.writer.writeAll("0123456789");
+    try counting.writer.flush();
+    try std.testing.expectEqual(@as(u64, 0), counting.overflow);
+    try std.testing.expectEqualStrings("0123456789", storage[0..counting.stored]);
+    const ninety: [90]u8 = @splat('x');
+    try counting.writer.writeAll(&ninety);
+    try counting.writer.flush();
+    try std.testing.expectEqual(@as(usize, 10), counting.stored);
+    try std.testing.expectEqual(@as(u64, 90), counting.overflow);
+
+    var refusing: BoundedSink = .init(&storage, &staging, false);
+    const eleven: [11]u8 = @splat('x');
+    try std.testing.expectError(error.WriteFailed, refusing.writer.writeAll(&eleven));
+    try std.testing.expect(refusing.stored <= storage.len);
+}
+
+test "a proof too large for any response budget points at smaller segments" {
+    const most = Args(.semidx_call_path).maximum("max_response_bytes");
+    try std.testing.expect(responseLimitAction(most) == .increase_max_response_bytes);
+    try std.testing.expect(responseLimitAction(most + 1) == .inspect_callers);
 }

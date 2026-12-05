@@ -104,3 +104,49 @@ reading them".
   temporary failing probe test in `call_path.zig` failed in this lane,
   confirming the module's tests run there. The probe was removed.
 - `zig fmt --check build.zig src tests`: clean.
+
+## Stage 3: Qualify The Candidate Budget, 2026-12-05
+
+Status: in progress.
+
+### Wiring In The Isolated Development Build
+
+- `src/mcp/tools.zig` declares `semidx_call_path` with three required
+  arguments (`from_entity_id`, `to_entity_id`, `snapshot_token`), the optional
+  `max_hops` bound, and the shared `max_response_bytes` range and default. A
+  `Param.required` flag adds the schema's `required` list, and a `bound`
+  parameter type is a positive `u32` with no default. Every given argument's
+  type is checked before a missing required one is refused.
+- `snapshotToken` is the lowercase hex of a SipHash-128 tag, under the
+  per-process cursor key, over the domain `semidx/call-path/snapshot-token/v1`
+  and the little-endian revision. It is compared in constant time before
+  either id is read. `semidx_find_definitions` and `semidx_call_path` render it
+  as `snapshot.token` only when the server offers the tool.
+- `BoundedSink` stages through a 256-byte buffer into storage of exactly
+  `max_response_bytes`. A found path keeps counting past the storage, so
+  `required_path_bytes` is exact; an unresolved example stops at the first
+  byte that does not fit and is omitted whole. A failed allocation is the
+  tool error `semidx_call_path_allocation_failed`.
+- `src/mcp/root.zig` adds `Options.call_path` (`tools.CallPathLimits`). With it
+  null, which is all `src/mcp/main.zig` produces, the tool is neither listed
+  nor callable. The tool is in the fail-closed preflight set.
+
+Contract tests in `src/mcp/root.zig`: "semidx_call_path and the snapshot token
+exist only with a call-path configuration"; "a found call path renders every
+hop's call site and producer and never source text" (with evidence text opted
+in); "a negative call path is scoped, cites an unresolved call it reached, and
+says what to do next" (depth hint, unresolved example and its atomic omission,
+`inspect_callers` after a work-limit stop); "the snapshot token binds endpoint
+ids to one publication of one server process" (unchanged sync keeps it, altered
+and malformed tokens are refused before ids are read, preflight rejects an
+unsynced edit, a changed sync invalidates it, fresh lookups succeed, and a
+second process at the same revision with the same ids refuses the first
+process's token); "call path endpoints are required, distinct, live
+definitions"; "a proof is emitted whole at its exact encoded size and refused
+one byte below it" (escaped and multibyte unit path, compared with an
+independent re-encoding of the parsed proof). The schema sweep covers the new
+tool. Unit tests in `src/mcp/tools.zig` cover the sink's byte cap and both
+response-limit hints.
+
+Verification: `zig build test-mcp --summary all` passed 109 of 110 with one
+skipped; `zig fmt --check build.zig src tests` is clean.
