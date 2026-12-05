@@ -1112,7 +1112,9 @@ A name no higher level declares stays unresolved with the wildcard reason
 (`r2-neg-wildcard-import`). **This reading needs operator confirmation.** The
 stricter alternative rejects every call in a file with a wildcard import, and
 would turn the two `kotlin-simple-json` same-file facts below into unresolved
-claims.
+claims. The [Stage 3 review](#independent-stage-3-review-of-b66acc5-2026-12-04)
+confirmed the lookup-level reading, and
+[fix cycle 1](#stage-3-fix-cycle-1-2026-12-04) recorded it in ADR 023.
 
 ### Compiler oracle (`kotlinc-jvm 2.4.21`, `javap -c -p`)
 
@@ -1291,7 +1293,7 @@ resolution and reason, freshness, evidence position).
 unnecessary provider invalidation. Stage 4 remains pending. The fix-cycle count
 starts at zero.
 
-- **P1, confirmed, open. A same-package alias hides the original spelling.**
+- **P1, confirmed, fixed in [fix cycle 1](#stage-3-fix-cycle-1-2026-12-04). A same-package alias hides the original spelling.**
   [`ImportSet.binding`](../../src/frontends/kotlin.zig#L258) searches by visible
   name. [`resolveCall`](../../src/frontends/kotlin_types.zig#L179) then falls
   back to an unfiltered package lookup at line 202. In a closed root,
@@ -1319,7 +1321,7 @@ starts at zero.
   to `app.Token` on both the reviewed revision and its parent. Include a type
   control in the shared import correction.
 
-- **P2, confirmed, open. Rejected call sites create provider dependencies.**
+- **P2, confirmed, fixed in [fix cycle 1](#stage-3-fix-cycle-1-2026-12-04). Rejected call sites create provider dependencies.**
   [`topLevelCallQueries`](../../src/frontends/kotlin.zig#L1088) collects names
   under lambdas and other excluded shapes. The context resolves them and
   registers provider dependencies before the frontend applies its call-site
@@ -1362,3 +1364,159 @@ controls). Incremental equivalence **2** (fresh parity over the five fixture
 states and alias edit replay, with the extra work separately recorded under
 P2). Failure handling **2** (preview gate, 32 one-shot and 32 sticky recovery
 points, and the independent provider break/repair check).
+
+### Stage 3 fix cycle 1, 2026-12-04
+
+Fixes on top of `54eca78` for the review of `b66acc5`. Fix cycle count: 1.
+Toolchain: Zig 0.17.1 and `kotlinc-jvm 2.4.21`.
+
+- **P1: fixed.** The fix applies to rule 2, rule 1 and the rule 1 superclass
+  chain.
+  - **Change.** `kotlin.ImportSet.hides(package, name)` reports a renaming
+    import `import package.name as other`.
+    - `kotlin_types.Resolver.resolve` (rule 1) and `resolveCall` (rule 2)
+      check it after the explicit binding and before the package lookup. A
+      hidden name gets the new reason "a renaming Kotlin import hides the
+      package's declaration of this name, so a wildcard import or the
+      Kotlin/JVM library may supply it".
+    - `kotlin.extractChainData` takes the unit's package. It marks the
+      superclasses unknown when a renaming import hides an unbound superclass
+      name there. The reason reads "a superclass of the enclosing Kotlin
+      type is not a simple name its unit binds to an explicit import or a
+      package declaration". The flag is already part of the `top_type`
+      aspect, so an import edit in the superclass's unit wakes its readers.
+    - The alias spelling keeps its explicit binding.
+  - **Oracle.** `kotlinc-jvm 2.4.21` with `javap -c -p -s` gives:
+    - the review's `pick()` and `Token` resolve to `stars`, and `renamed()`
+      to `app.pick`;
+    - the same holds for a renamed function in the reader's own file;
+    - without the star import, `pick()` and `Token` are compile errors
+      (`unresolved reference`);
+    - a renaming import of `stars.pick` leaves the package's `app.pick`
+      visible;
+    - `class Derived : Base()` with `import app.Base as B` extends
+      `stars.Base`.
+
+    The [ADR 023 amendment](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md#rules-1-and-2-amendment-wildcard-scope-and-renaming-imports-2026-12-04)
+    records the probe table.
+  - **Fixture.** `compilation_a` gains `sample/stars/Stars.kt` and
+    `sample/app/RenamedCallers.kt`, compiled with the rest of the root
+    (`main` output unchanged). Seven labels in `labeled_queries.json` check
+    `javap` targets:
+    - `r1-neg-renamed-import-hides-package-type`: `PeerFinal` resolves to
+      `sample.stars.PeerFinal`;
+    - `r1-renamed-import-alias`: `RenamedPeer` resolves to
+      `sample.app.PeerFinal`;
+    - `r1-neg-renamed-import-hides-superclass`: `RenamedHolder extends
+      sample.stars.Shell`, and `Mark` resolves to `Shell$Mark`;
+    - `r2-neg-renamed-import-hides-package-function`: `peerTop()` resolves to
+      `StarsKt.peerTop`;
+    - `r2-renamed-import-alias`: `renamedTop()` resolves to `PeerKt.peerTop`;
+    - `r2-neg-renamed-import-hides-same-file-function`: `renamedLocal()`
+      resolves to `StarsKt.renamedLocal`;
+    - `r2-renamed-import-alias-same-file`: `localAlias()` resolves to the
+      same-file `renamedLocal`.
+  - **Tests.**
+    - The labeled-fixture tests now check 19 rule 1 and 19 rule 2 labels.
+      The isolation test expects 12 units and baseline + 23 call facts: the
+      two new alias positives join the earlier 21.
+    - The new `vertical_slice_test.zig` test "a Kotlin renaming import hides
+      its original name from the package level, as a fresh index does" walks
+      five states: no renaming import, adding it, moving the renamed
+      declarations into the reader, removing the import, and restoring the
+      provider with the import. In each state it checks the call and both
+      references of the original spelling, and the alias call and
+      references. It also requires call and reference parity with a fresh
+      index.
+    - On the pre-fix resolver, with only the fixture and tests changed, the
+      labeled tests fail on `r1-neg-renamed-import-hides-package-type` and
+      `r2-neg-renamed-import-hides-package-function`.
+  - **Origin.**
+    - The rule 2 false fact is new in `b66acc5`.
+    - The rule 1 package fallback was already wrong on its parent; the review
+      shows it on `a7ab87f`.
+    - The superclass variant is a previously unrecorded defect of the Stage 2
+      superclass chain. It was found while fixing P1, and mutant M2 below
+      restores it.
+- **P2: fixed.** `kotlin.topLevelCallQueries` now collects only the calls
+  that consult the context.
+  - **Change.**
+    - The walk skips what `recordCalls` leaves unresolved on its own: lambdas,
+      anonymous functions, local functions, class and object bodies,
+      annotations and type aliases.
+    - It treats a trailing-lambda fragment as part of its outer call.
+    - It admits a call only if the new shared `topLevelCallBlocker` passes
+      (type arguments, trailing lambda, value arguments) and no local binding
+      of the caller takes the name.
+    - `resolveTopLevelCall` uses the same blocker.
+    - Every remaining name still records its reader hints, including names
+      that do not resolve.
+  - **Tests.**
+    - The new `kotlin.zig` test "Kotlin top-level call queries name only the
+      calls rule 2 consults" pins the exact set: `work`, `maker`, `inner`,
+      `tagged` and `helper` out of every call its source writes. It then answers only those
+      names and requires that no covered call falls back to "did not
+      settle". That check guards against under-collection.
+    - The new `vertical_slice_test.zig` test "a Kotlin provider body edit
+      reanalyzes no reader that rule 2 leaves unresolved on its own" covers a
+      lambda reader, an object-literal reader, a local-binding reader and a
+      direct caller. Only the direct caller depends on the provider. A body
+      edit of the provider analyzes 2 units, and every call matches a fresh
+      index.
+  - **Live MCP** (`ReleaseSafe` `semidx-mcp`, the review's shape). One closed
+    root holds `Pick.kt`, 20 readers writing `run { pick() }` and 20 controls.
+    - A body-only edit of `pick()` reports `analyzed: 1, invalidated: 0`. The
+      review measured 21 before the fix.
+    - With a direct caller added, the same edit reports `analyzed: 2,
+      invalidated: 1`.
+    - Calls match a fresh process.
+  - **Origin.** New in `b66acc5`.
+- **Live MCP for P1.** The live server replays the review's `Reader.kt`
+  through alias, plain and alias again, and matches a fresh process for calls
+  and references at every step.
+  - With the alias, `viaOriginal -> ?pick` and both `read -> ?Token` carry the
+    renaming reason, and `viaAlias -> Local.kt pick` is a fact.
+  - Without it, all three are facts on `Local.kt`.
+- **`kotlin-simple-json`.** The live corpus run still yields exactly the seven
+  K01–K07 facts.
+- **Mutations.** Each mutant ran the full `zig build test`, and every one was
+  killed:
+  - M1, the old query walk: the query unit test and the provider-body test.
+  - M2, the superclass ignores renaming imports: the rule 1 labels.
+  - M3, rule 2 ignores renaming imports: the rule 2 labels, isolation and
+    renaming replay.
+  - M4, rule 1 ignores renaming imports: the rule 1 labels and renaming
+    replay.
+  - M5, queries ignore locals: the query unit test and the provider-body test.
+  - M6, queries enter annotations: the query unit test.
+  - M7, queries enter lambdas: the query unit test and the provider-body test.
+  - M8, queries skip the syntax guard: the query unit test.
+  - M10, the fragment is treated as a call: the query unit test.
+
+  The first draft also skipped the head of a trailing-lambda fragment, and
+  mutant M9, which visits it, survived. Adding `maker()() { }` to the unit
+  test showed that `recordCalls` does consult `maker`, so the skip itself
+  caused a "did not settle" fallback. The skip was removed, and the test now
+  expects `maker`.
+- **ADR 023.** Rules 1 and 2 now reject "a name only a wildcard import could
+  supply" and a name a renaming import hides. A dated amendment records the
+  wildcard decision of the review and the renaming-import probes. The fixture
+  README lists the new files and their compile command.
+- **Verification:**
+  - `./scripts/check-zig-version.sh`: 0.17.1. `zig fmt --check build.zig src
+    tests`: clean.
+  - `zig build test test-mcp preview-gate --summary all` (warm cache): exit
+    0, 38/38 steps.
+    - The summary counts 360/361 tests passed, 1 skipped, over the test steps
+      that ran. Three unchanged test binaries were reused from the cache and
+      are not counted.
+    - The two changed suites ran in full: frontends 110/110 and vertical
+      slice 154/154.
+    - `preview-gate`: 48 hard passes, no failures.
+    - Dogfood recovery over 120 units: 32 one-shot failure points with 28
+      rebuilds, and 32 sticky failure points with 28 rebuilds. There are two
+      more units than before, the new fixture files.
+  - `./scripts/check-plan-status.sh` and `./scripts/check-register-status.sh`:
+    no drift.
+- **Status:** awaiting an independent review of fix cycle 1. Stage 4 is not
+  started.

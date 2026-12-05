@@ -293,6 +293,53 @@
       "kotlinc_oracle": "descriptor (Lsample/app/PeerFinal;)Lsample/app/PeerFinal;"
     },
     {
+      "id": "r1-neg-renamed-import-hides-package-type",
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/RenamedCallers.kt",
+      "source_callable": "renamedOriginalType",
+      "source_line": 26,
+      "symbol_written": "PeerFinal",
+      "satisfies_closed_root": false,
+      "expected_category": "unresolved",
+      "expected_fallback_reason": "import sample.app.PeerFinal as RenamedPeer hides the same-package PeerFinal, so only the wildcard import sample.stars.* supplies it",
+      "kotlinc_oracle": "descriptor (Lsample/stars/PeerFinal;)Lsample/stars/PeerFinal;"
+    },
+    {
+      "id": "r1-renamed-import-alias",
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/RenamedCallers.kt",
+      "source_callable": "renamedAliasType",
+      "source_line": 28,
+      "symbol_written": "RenamedPeer",
+      "satisfies_closed_root": true,
+      "expected_category": "fact",
+      "expected_target": {
+        "path": "compilation_a/src/sample/app/Peer.kt",
+        "role": "class",
+        "name": "PeerFinal",
+        "line": 3
+      },
+      "kotlinc_oracle": "descriptor (Lsample/app/PeerFinal;)Lsample/app/PeerFinal;"
+    },
+    {
+      "id": "r1-neg-renamed-import-hides-superclass",
+      "root": "compilation_a",
+      "rule": "rule1_signature_type",
+      "relationship": "references",
+      "source_path": "compilation_a/src/sample/app/RenamedCallers.kt",
+      "source_callable": "RenamedHolder.take",
+      "source_line": 33,
+      "symbol_written": "Mark",
+      "satisfies_closed_root": false,
+      "expected_category": "unresolved",
+      "expected_fallback_reason": "import sample.app.Shell as AppShell hides the same-file Shell, so the superclass is the wildcard-imported sample.stars.Shell and its nested Mark shadows the same-file Mark",
+      "kotlinc_oracle": "class RenamedHolder extends sample.stars.Shell; descriptor (Lsample/stars/Shell$Mark;)Lsample/stars/Shell$Mark;"
+    },
+    {
       "id": "r2-comp-a-import-alias",
       "root": "compilation_a",
       "rule": "rule2_top_level_call",
@@ -531,6 +578,72 @@
       "expected_category": "unresolved",
       "expected_fallback_reason": "wildcard import rejected by ADR 023 rule 2",
       "kotlinc_oracle": "invokestatic sample/lib/LibraryKt.top, prints lib-a-top"
+    },
+    {
+      "id": "r2-neg-renamed-import-hides-package-function",
+      "root": "compilation_a",
+      "rule": "rule2_top_level_call",
+      "relationship": "calls",
+      "source_path": "compilation_a/src/sample/app/RenamedCallers.kt",
+      "source_callable": "renamedOriginalCall",
+      "source_line": 18,
+      "symbol_written": "peerTop",
+      "satisfies_closed_root": false,
+      "expected_category": "unresolved",
+      "expected_fallback_reason": "import sample.app.peerTop as renamedTop hides the same-package peerTop, so only the wildcard import sample.stars.* supplies it",
+      "kotlinc_oracle": "invokestatic sample/stars/StarsKt.peerTop"
+    },
+    {
+      "id": "r2-renamed-import-alias",
+      "root": "compilation_a",
+      "rule": "rule2_top_level_call",
+      "relationship": "calls",
+      "source_path": "compilation_a/src/sample/app/RenamedCallers.kt",
+      "source_callable": "renamedAliasCall",
+      "source_line": 20,
+      "symbol_written": "renamedTop",
+      "satisfies_closed_root": true,
+      "expected_category": "fact",
+      "expected_target": {
+        "path": "compilation_a/src/sample/app/Peer.kt",
+        "role": "function",
+        "name": "peerTop",
+        "line": 7
+      },
+      "kotlinc_oracle": "invokestatic sample/app/PeerKt.peerTop"
+    },
+    {
+      "id": "r2-neg-renamed-import-hides-same-file-function",
+      "root": "compilation_a",
+      "rule": "rule2_top_level_call",
+      "relationship": "calls",
+      "source_path": "compilation_a/src/sample/app/RenamedCallers.kt",
+      "source_callable": "renamedLocalOriginalCall",
+      "source_line": 22,
+      "symbol_written": "renamedLocal",
+      "satisfies_closed_root": false,
+      "expected_category": "unresolved",
+      "expected_fallback_reason": "import sample.app.renamedLocal as localAlias hides the same-file renamedLocal, so only the wildcard import sample.stars.* supplies it",
+      "kotlinc_oracle": "invokestatic sample/stars/StarsKt.renamedLocal"
+    },
+    {
+      "id": "r2-renamed-import-alias-same-file",
+      "root": "compilation_a",
+      "rule": "rule2_top_level_call",
+      "relationship": "calls",
+      "source_path": "compilation_a/src/sample/app/RenamedCallers.kt",
+      "source_callable": "renamedLocalAliasCall",
+      "source_line": 24,
+      "symbol_written": "localAlias",
+      "satisfies_closed_root": true,
+      "expected_category": "fact",
+      "expected_target": {
+        "path": "compilation_a/src/sample/app/RenamedCallers.kt",
+        "role": "function",
+        "name": "renamedLocal",
+        "line": 16
+      },
+      "kotlinc_oracle": "invokestatic sample/app/RenamedCallersKt.renamedLocal"
     },
     {
       "id": "r3-comp-a-alias-final-param",

@@ -264,6 +264,18 @@ pub const ImportSet = struct {
         }
         return found;
     }
+
+    /// Whether a renaming import `import package.name as other` hides the
+    /// declaration `name` of `package` from this file's package and
+    /// star-import levels. The Kotlin compiler passes such a declaration
+    /// over even when this file declares it, and selects a lower level.
+    pub fn hides(self: ImportSet, package: []const u8, name: []const u8) bool {
+        for (self.items) |item| {
+            if (eql(u8, item.visible, item.original)) continue;
+            if (eql(u8, item.package, package) and eql(u8, item.original, name)) return true;
+        }
+        return false;
+    }
 };
 
 /// The unit's file-level imports. `visible` and `original` borrow `source`;
@@ -375,6 +387,7 @@ fn extractChainData(
     node: ts.Node,
     type_kind: kotlin_scope.TypeKind,
     source: []const u8,
+    package: []const u8,
     imports: ImportSet,
 ) Allocator.Error!ChainData {
     var nested: std.ArrayList([]u8) = .empty;
@@ -443,6 +456,12 @@ fn extractChainData(
                 supers_known = false;
                 continue;
             };
+            // An unbound name is looked up in the package, unless a renaming
+            // import hides the package's declaration of it.
+            if (bound == null and imports.hides(package, head)) {
+                supers_known = false;
+                continue;
+            }
             try supers.ensureUnusedCapacity(gpa, 1);
             var super: kotlin_scope.SuperRef = .{ .name = try gpa.dupe(u8, head) };
             errdefer super.deinit(gpa);
@@ -844,7 +863,7 @@ pub fn extractUnitInventory(
 
             try types.ensureUnusedCapacity(gpa, 1);
             {
-                var chain = try extractChainData(gpa, node, tkind, source, imports);
+                var chain = try extractChainData(gpa, node, tkind, source, pkg_res.name, imports);
                 errdefer chain.deinit(gpa);
                 const type_name = try gpa.dupe(u8, name);
                 types.appendAssumeCapacity(.{
@@ -1082,13 +1101,18 @@ pub const Context = struct {
     }
 };
 
-/// The callee names of the bare calls written in the bodies of the unit's
-/// top-level non-extension functions. A superset: nested calls are included,
-/// and the frontend asks the context only about the calls rule 2 covers.
+/// The callee names of the bare calls in the bodies of the unit's top-level
+/// non-extension functions that consult the context: those `recordCalls`
+/// visits outside nested callables, declarations and annotations, whose
+/// syntax `topLevelCallBlocker` admits and whose name no local binding of
+/// the caller takes. Each name the context settles becomes a lookup and a
+/// possible provider dependency, so a call the frontend leaves unresolved
+/// on its own must not contribute one.
 pub fn topLevelCallQueries(gpa: Allocator, root: ts.Node, source: []const u8) ![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     errdefer names.deinit(gpa);
-    var stack: std.ArrayList(ts.Node) = .empty;
+    const Visit = struct { node: ts.Node, call_fragment: bool };
+    var stack: std.ArrayList(Visit) = .empty;
     defer stack.deinit(gpa);
     var forms = root.namedChildren();
     while (forms.next()) |node| {
@@ -1096,18 +1120,34 @@ pub fn topLevelCallQueries(gpa: Allocator, root: ts.Node, source: []const u8) ![
         const name_node = node.childByFieldName("name") orelse continue;
         if (isExtension(node, name_node)) continue;
         const body = child(node, "function_body") orelse continue;
+        var locals = try collectLocalBindings(gpa, node, source);
+        defer locals.deinit(gpa);
         stack.clearRetainingCapacity();
-        try stack.append(gpa, body);
-        while (stack.pop()) |item| {
-            if (kind(item, "call_expression")) {
-                const callee = Callee.of(trailingLambdaFragment(item) orelse item, source);
-                if (callee.shape == .bare) {
+        try stack.append(gpa, .{ .node = body, .call_fragment = false });
+        while (stack.pop()) |visit| {
+            const item = visit.node;
+            // `recordCalls` leaves every call in these unresolved without
+            // asking the context.
+            if (isComment(item) or isOpaqueBody(item) or kind(item, "lambda_literal") or
+                kind(item, "anonymous_function") or kind(item, "function_declaration") or
+                kind(item, "annotation") or kind(item, "type_alias")) continue;
+            var fragment: ?ts.Node = null;
+            if (kind(item, "call_expression") and !visit.call_fragment) {
+                fragment = trailingLambdaFragment(item);
+                const callee = Callee.of(fragment orelse item, source);
+                if (callee.shape == .bare and topLevelCallBlocker(item) == null and
+                    !locals.contains(callee.name))
+                {
                     for (names.items) |seen| {
                         if (eql(u8, seen, callee.name)) break;
                     } else try names.append(gpa, callee.name);
                 }
             }
-            try appendChildren(&stack, gpa, item);
+            var parts = item.namedChildren();
+            while (parts.next()) |part| {
+                const is_fragment = if (fragment) |inner| part.startByte() == inner.startByte() and kind(part, "call_expression") else false;
+                try stack.append(gpa, .{ .node = part, .call_fragment = is_fragment });
+            }
         }
     }
     return names.toOwnedSlice(gpa);
@@ -1846,11 +1886,7 @@ fn resolveCall(
 /// body: the call's own syntax and the caller's local bindings are settled
 /// here, and the explicit-import and package levels by the context.
 fn resolveTopLevelCall(call: ts.Node, callee: Callee, top: TopLevelCalls, locals: NameSet) CallDecision {
-    if (child(call, "type_arguments") != null) return .{ .unresolved = "Kotlin call passes explicit type arguments" };
-    if (child(call, "annotated_lambda") != null) return .{ .unresolved = "Kotlin call passes a trailing lambda" };
-    if (child(call, "value_arguments")) |args| {
-        if (child(args, "value_argument") != null) return .{ .unresolved = "Kotlin call passes value arguments whose types are unverified" };
-    }
+    if (topLevelCallBlocker(call)) |reason| return .{ .unresolved = reason };
     if (locals.contains(callee.name)) return .{ .unresolved = "a local Kotlin binding competes for this name" };
     const answer = top.context.callAnswer(callee.name) orelse
         return .{ .unresolved = "the analysis context did not settle this Kotlin call name" };
@@ -1862,6 +1898,18 @@ fn resolveTopLevelCall(call: ts.Node, callee: Callee, top: TopLevelCalls, locals
         .external => |target| .{ .top_level = .{ .external = target } },
         .unresolved => |reason| .{ .unresolved = reason },
     };
+}
+
+/// Why the syntax of the bare call `call` keeps it out of ADR 023 rule 2,
+/// or `null` when only its name is left to settle. `topLevelCallQueries`
+/// asks the context only about the calls this admits.
+fn topLevelCallBlocker(call: ts.Node) ?[]const u8 {
+    if (child(call, "type_arguments") != null) return "Kotlin call passes explicit type arguments";
+    if (child(call, "annotated_lambda") != null) return "Kotlin call passes a trailing lambda";
+    if (child(call, "value_arguments")) |args| {
+        if (child(args, "value_argument") != null) return "Kotlin call passes value arguments whose types are unverified";
+    }
+    return null;
 }
 
 const SafeLocals = struct {
@@ -3377,4 +3425,70 @@ test "Kotlin top-level calls take a context answer only for a bare zero-argument
         _ = try expectOneCall(plain, site[0], site[1], "no established member receiver");
     }
     try testing.expectEqual(@as(usize, 0), plain.dependencies.items.len);
+}
+
+test "Kotlin top-level call queries name only the calls rule 2 consults" {
+    // Each name the context settles is a lookup and may become a provider
+    // dependency (Plan 026 Stage 3 review P2), so a call the frontend
+    // leaves unresolved on its own syntax or scope contributes none.
+    const source =
+        \\package app
+        \\
+        \\fun direct() = work()
+        \\fun typed() = typedCall<Int>()
+        \\fun trailing() = trailingCall { }
+        \\fun fragment() = fragmentCall() { }
+        \\fun curried() = maker()() { }
+        \\fun argued() = arguedCall(inner())
+        \\fun nested() = run { lambdaCall() }
+        \\fun anonymous() = fun() = anonCall()
+        \\fun localFun(): String {
+        \\    fun shadowed() = "inner"
+        \\    return shadowed()
+        \\}
+        \\fun param(byParam: () -> String) = byParam()
+        \\fun obj() = object {
+        \\    fun m() = objectCall()
+        \\}
+        \\fun annotated() = @Tag(annotationCall()) tagged()
+        \\fun same() = helper()
+        \\fun helper() = "h"
+        \\fun String.ext() = extensionCall()
+        \\class Box {
+        \\    fun member() = memberCall()
+        \\}
+    ;
+    var parser = try ts.Parser.init(.kotlin);
+    defer parser.deinit();
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+    try testing.expect(!tree.root().hasError());
+    const names = try topLevelCallQueries(testing.allocator, tree.root(), source);
+    defer testing.allocator.free(names);
+    // `maker()()` with a trailing lambda: the frontend asks about `maker`.
+    const expected = [_][]const u8{ "work", "maker", "inner", "tagged", "helper" };
+    errdefer for (names) |name| std.debug.print("query: {s}\n", .{name});
+    try testing.expectEqual(expected.len, names.len);
+    for (expected) |name| {
+        for (names) |query| {
+            if (eql(u8, query, name)) break;
+        } else return error.TestUnexpectedResult;
+    }
+
+    // The frontend asks about exactly these: with an answer for each, no
+    // covered call falls back to "did not settle".
+    const work: contract.ExternalTarget = .{ .entity = @fromBackingInt(@intCast(41)), .provider = @fromBackingInt(@intCast(7)) };
+    var answers: [expected.len]CallResolution = undefined;
+    for (expected, &answers) |name, *answer| answer.* = .{ .name = name, .answer = .{ .external = work } };
+    var batch = try testScopedBatch(source, .{ .scoped = true, .calls = &answers });
+    defer batch.deinit();
+    for (batch.relationships.items) |relationship| {
+        if (relationship.kind != .calls or relationship.target != .designator) continue;
+        errdefer std.debug.print("unsettled: {s}\n", .{relationship.evidence.text});
+        try testing.expect(std.mem.indexOf(u8, relationship.resolution.unresolved.explanation, "did not settle") == null);
+    }
+    for ([_][2][]const u8{ .{ "direct", "work" }, .{ "argued", "inner" }, .{ "annotated", "tagged" } }) |site| {
+        const call = try expectOneCall(batch, site[0], site[1], null);
+        try testing.expect(call.target == .external);
+    }
 }

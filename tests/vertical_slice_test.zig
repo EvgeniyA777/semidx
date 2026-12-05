@@ -8677,7 +8677,7 @@ test "Kotlin closed roots isolate compilations, inventory declarations and block
 
     var found = try semidx.source.discovery.scan(testing.allocator, testing.io, cross_dir, .{});
     defer found.deinit();
-    try testing.expectEqual(@as(usize, 10), found.units.len);
+    try testing.expectEqual(@as(usize, 12), found.units.len);
 
     var scoped = try semidx.Index.initWithOptions(testing.allocator, cross_dir, .{
         .kotlin_closed_roots = &.{ "compilation_a", "compilation_b" },
@@ -8690,8 +8690,8 @@ test "Kotlin closed roots isolate compilations, inventory declarations and block
     _ = try baseline.applyScan(found);
 
     // ADR 017 member call facts are unchanged. Inside the declared roots, rule
-    // 1 adds signature references, and rule 2 settles 21 bare top-level calls
-    // that ADR 017 leaves unresolved: the 6 labeled positives and the 15
+    // 1 adds signature references, and rule 2 settles 23 bare top-level calls
+    // that ADR 017 leaves unresolved: the 8 labeled positives and the 15
     // zero-argument calls `main` makes to same-package functions, each
     // confirmed by `kotlinc-jvm 2.4.21` (`invokestatic sample/app/CallersKt`).
     var scoped_snap = try scoped.publish();
@@ -8699,7 +8699,7 @@ test "Kotlin closed roots isolate compilations, inventory declarations and block
     var baseline_snap = try baseline.publish();
     defer baseline_snap.deinit();
     try testing.expectEqual(
-        baseline_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }) + 21,
+        baseline_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }) + 23,
         scoped_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }),
     );
     try testing.expectEqual(
@@ -8902,7 +8902,7 @@ const KotlinLabel = struct {
     expected_targets: ?[]const KotlinLabelTarget = null,
 };
 
-/// The explanation each rule 1 negative of the fixture must carry.
+/// The explanation each rule 1 and rule 2 negative of the fixture must carry.
 const kotlin_label_reasons = [_][2][]const u8{
     .{ "r1-neg-type-param-shadow", "type parameter of this Kotlin callable" },
     .{ "r1-neg-type-param-shadow-nullable", "type parameter of this Kotlin callable" },
@@ -8912,6 +8912,8 @@ const kotlin_label_reasons = [_][2][]const u8{
     .{ "r1-neg-inherited-nested", "nested in a superclass" },
     .{ "r1-neg-inherited-nested-beats-import", "nested in a superclass" },
     .{ "r1-neg-outside-superclass", "outside the closed root and may declare a nested classifier" },
+    .{ "r1-neg-renamed-import-hides-package-type", "renaming Kotlin import hides" },
+    .{ "r1-neg-renamed-import-hides-superclass", "not a simple name its unit binds" },
     .{ "r2-neg-local-shadow", "local Kotlin binding competes" },
     .{ "r2-neg-default-param", "declares value parameters" },
     .{ "r2-neg-vararg-param", "declares value parameters" },
@@ -8921,6 +8923,8 @@ const kotlin_label_reasons = [_][2][]const u8{
     .{ "r2-neg-hidden-deprecated", "function is annotated" },
     .{ "r2-neg-nested-lambda", "inside a lambda" },
     .{ "r2-neg-wildcard-import", "wildcard import may supply" },
+    .{ "r2-neg-renamed-import-hides-package-function", "renaming Kotlin import hides" },
+    .{ "r2-neg-renamed-import-hides-same-file-function", "renaming Kotlin import hides" },
 };
 
 fn kotlinLabelReason(id: []const u8) ?[]const u8 {
@@ -8933,8 +8937,9 @@ fn kotlinLabelReason(id: []const u8) ?[]const u8 {
 test "Kotlin rule 1 signature references agree with every compiler-labeled fixture query" {
     var fixture = try KotlinLabeledFixture.init();
     defer fixture.deinit();
-    // 9 Stage 0 rule 1 queries and 7 added with the rule 1 amendment.
-    try testing.expectEqual(@as(usize, 16), try fixture.check("rule1_signature_type", .references));
+    // 9 Stage 0 rule 1 queries, 7 added with the rule 1 amendment, and 3
+    // renaming-import controls from the Stage 3 review.
+    try testing.expectEqual(@as(usize, 19), try fixture.check("rule1_signature_type", .references));
 
     // A fact reads its provider, so the reader depends on it.
     try testing.expect(dependsOn(&fixture.index, "compilation_a/src/sample/app/Callers.kt", "compilation_a/src/sample/lib/Library.kt"));
@@ -8945,8 +8950,9 @@ test "Kotlin rule 1 signature references agree with every compiler-labeled fixtu
 test "Kotlin rule 2 top-level calls agree with every compiler-labeled fixture query" {
     var fixture = try KotlinLabeledFixture.init();
     defer fixture.deinit();
-    // The 6 Stage 0 positives and 9 negatives of rule 2.
-    try testing.expectEqual(@as(usize, 15), try fixture.check("rule2_top_level_call", .calls));
+    // The 6 Stage 0 positives and 9 negatives of rule 2, and 4
+    // renaming-import controls from the Stage 3 review.
+    try testing.expectEqual(@as(usize, 19), try fixture.check("rule2_top_level_call", .calls));
 
     // Each compilation's caller reads its own `Peer.kt` and never the other's.
     try testing.expect(dependsOn(&fixture.index, "compilation_a/src/sample/app/Callers.kt", "compilation_a/src/sample/app/Peer.kt"));
@@ -9801,4 +9807,127 @@ test "a Kotlin import alias resolves a top-level call to the selected function i
         }
         try testing.expectEqual(@as(usize, 1), facts);
     }
+}
+
+test "a Kotlin renaming import hides its original name from the package level, as a fresh index does" {
+    // `kotlinc-jvm 2.4.21` (Plan 026 Stage 3 review P1): with
+    // `import app.pick as renamed` and `import stars.*`, `pick()` emits
+    // `invokestatic stars/StarsKt.pick` and `renamed()` the selected
+    // `app.pick`, from another file or the reader's own; `Token` reads as
+    // `stars.Token` and `Alias` as `app.Token`. Without the renaming import
+    // the package level wins over the wildcard import.
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const reader = "a/src/app/Reader.kt";
+    try tree.write("a/src/stars/Stars.kt", "package stars\n\nfun pick(): String = \"stars\"\n\nclass Token\n");
+    const provider = "package app\n\nfun pick(): String = \"app\"\n\nclass Token\n";
+    const renaming = "package app\n\nimport app.pick as renamed\nimport app.Token as Alias\nimport stars.*\n\n";
+    const plain = "package app\n\nimport stars.*\n\n";
+    const uses = "fun viaOriginal() = pick()\nfun read(t: Token): Token = t\n";
+    const alias_uses = "fun viaAlias() = renamed()\nfun readAlias(t: Alias): Alias = t\n";
+    const own = "fun pick(): String = \"own\"\nclass Token\n";
+
+    const State = struct {
+        provider: bool,
+        reader: []const u8,
+        /// Where `pick()` and `Token` land, or `null` for unresolved.
+        original: ?[]const u8,
+        /// Where `renamed()` and `Alias` land, when the reader writes them.
+        alias: ?[]const u8,
+    };
+    const states = [_]State{
+        .{ .provider = true, .reader = plain ++ uses, .original = "a/src/app/App.kt", .alias = null },
+        .{ .provider = true, .reader = renaming ++ uses ++ alias_uses, .original = null, .alias = "a/src/app/App.kt" },
+        // The renamed declaration moves into the reader: still hidden.
+        .{ .provider = false, .reader = renaming ++ own ++ uses ++ alias_uses, .original = null, .alias = reader },
+        .{ .provider = false, .reader = plain ++ own ++ uses, .original = reader, .alias = null },
+        .{ .provider = true, .reader = renaming ++ uses ++ alias_uses, .original = null, .alias = "a/src/app/App.kt" },
+    };
+    for (states, 0..) |state, number| {
+        errdefer std.debug.print("renaming state: {d}\n", .{number});
+        if (state.provider) {
+            try tree.write("a/src/app/App.kt", provider);
+        } else if (number == 2) {
+            try tree.remove("a/src/app/App.kt");
+        }
+        try tree.write(reader, state.reader);
+        var references = try expectKotlinParity(&tree);
+        defer freeLines(gpa, &references);
+        var calls = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &calls);
+
+        const Expect = struct { lines: []const []u8, from: []const u8, written: []const u8, count: usize, role: []const u8, name: []const u8 };
+        var expectations: std.ArrayList(Expect) = .empty;
+        defer expectations.deinit(gpa);
+        try expectations.append(gpa, .{ .lines = calls.items, .from = ".viaOriginal -> ", .written = "'pick'", .count = 1, .role = "function", .name = "pick" });
+        try expectations.append(gpa, .{ .lines = references.items, .from = ".read -> ", .written = "'Token'", .count = 2, .role = "class", .name = "Token" });
+        for (expectations.items) |want| {
+            var seen: usize = 0;
+            for (want.lines) |line| {
+                if (std.mem.indexOf(u8, line, want.from) == null) continue;
+                if (std.mem.indexOf(u8, line, want.written) == null) continue;
+                seen += 1;
+                errdefer std.debug.print("line: {s}\n", .{line});
+                if (state.original) |path| {
+                    const target = try std.fmt.allocPrint(gpa, " -> {s}:{s}:{s} [fact:", .{ path, want.role, want.name });
+                    defer gpa.free(target);
+                    try testing.expect(std.mem.indexOf(u8, line, target) != null);
+                } else {
+                    try testing.expect(std.mem.indexOf(u8, line, "[unresolved: a renaming Kotlin import hides") != null);
+                }
+            }
+            try testing.expectEqual(want.count, seen);
+        }
+        if (state.alias) |path| {
+            const call = try std.fmt.allocPrint(gpa, ".viaAlias -> {s}:function:pick [fact:", .{path});
+            defer gpa.free(call);
+            try testing.expect(hasLine(calls.items, &.{call}));
+            const reference = try std.fmt.allocPrint(gpa, ".readAlias -> {s}:class:Token [fact:", .{path});
+            defer gpa.free(reference);
+            var aliased: usize = 0;
+            for (references.items) |line| {
+                if (std.mem.indexOf(u8, line, reference) != null) aliased += 1;
+            }
+            try testing.expectEqual(@as(usize, 2), aliased);
+        }
+    }
+}
+
+test "a Kotlin provider body edit reanalyzes no reader that rule 2 leaves unresolved on its own" {
+    // Plan 026 Stage 3 review P2: a call in a lambda, an object literal or
+    // under a local binding never consults the context, so it reads no
+    // provider. Only the direct caller is reanalyzed with the provider.
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const excluded = [_][2][]const u8{
+        .{ "a/src/app/Lambda.kt", "package app\n\nfun viaLambda(): String = run { pick() }\n" },
+        .{ "a/src/app/Object.kt", "package app\n\nfun viaObject(): Any = object {\n    fun m() = pick()\n}\n" },
+        .{ "a/src/app/Shadow.kt", "package app\n\nfun viaShadow(): String {\n    val pick = { \"local\" }\n    return pick()\n}\n" },
+    };
+    const direct = "a/src/app/Direct.kt";
+    const provider = "a/src/app/Pick.kt";
+    try tree.write(provider, "package app\n\nfun pick(): String = \"one\"\n");
+    try tree.write(direct, "package app\n\nfun direct(): String = pick()\n");
+    for (excluded) |file| try tree.write(file[0], file[1]);
+    var lines = try expectKotlinCallParity(&tree);
+    freeLines(gpa, &lines);
+
+    try testing.expect(dependsOn(&tree.index, direct, provider));
+    for (excluded) |file| {
+        errdefer std.debug.print("reader: {s}\n", .{file[0]});
+        try testing.expect(!dependsOn(&tree.index, file[0], provider));
+    }
+
+    const before = tree.invocations();
+    try tree.write(provider, "package app\n\nfun pick(): String = \"two\"\n");
+    lines = try expectKotlinCallParity(&tree);
+    defer freeLines(gpa, &lines);
+    // `expectKotlinCallParity` rescans `tree` once: the provider and its
+    // direct caller.
+    try testing.expectEqual(@as(usize, 2), tree.invocations() - before);
+    try testing.expect(hasLine(lines.items, &.{ "Direct.kt:.direct -> a/src/app/Pick.kt:function:pick [fact:", "'pick'" }));
+    try testing.expect(hasLine(lines.items, &.{ "Lambda.kt:.viaLambda -> ?pick [unresolved: Kotlin call is inside a lambda", "'pick'" }));
+    try testing.expect(hasLine(lines.items, &.{ "Shadow.kt:.viaShadow -> ?pick [unresolved: a local Kotlin binding competes", "'pick'" }));
 }

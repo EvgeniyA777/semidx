@@ -24,6 +24,9 @@ const Scope = kotlin_scope.Scope;
 
 const provider_reason = "Kotlin signature type provider in the explicit closed JVM root (ADR 023 rule 1)";
 const call_provider_reason = "Kotlin top-level function provider in the explicit closed JVM root (ADR 023 rule 2)";
+/// A renaming import `import p.N as M` hides `p.N` from the package level,
+/// so whatever the written `N` selects comes from a lower level.
+const renamed_reason = "a renaming Kotlin import hides the package's declaration of this name, so a wildcard import or the Kotlin/JVM library may supply it";
 
 /// How many superclass declarations one chain walk reads before giving up.
 const max_chain_steps = 32;
@@ -117,6 +120,7 @@ pub const Resolver = struct {
         const bound = self.imports.binding(name) catch
             return .{ .unresolved = "more than one explicit Kotlin import introduces this type name" };
         if (bound) |binding| return self.resolveImported(binding);
+        if (self.imports.hides(self.reader_inventory.package, name)) return .{ .unresolved = renamed_reason };
 
         const found = try self.lookup(self.reader_inventory.package, name);
         return switch (found) {
@@ -171,7 +175,8 @@ pub const Resolver = struct {
     /// top-level function of the reader selects, once the frontend has ruled
     /// out the call's syntax and the caller's local bindings. An explicit
     /// import of the written name is the only level consulted when there is
-    /// one; otherwise the reader's package is. Lower levels (wildcard imports,
+    /// one; otherwise the reader's package is, unless a renaming import hides
+    /// the package's declaration of the name. Lower levels (wildcard imports,
     /// the Kotlin/JVM library and the JDK) are never selected.
     pub fn resolveCall(self: *Resolver, name: []const u8) !kotlin.CallAnswer {
         if (self.closure != .closed) return .{ .unresolved = closureReason(self.closure) };
@@ -198,6 +203,7 @@ pub const Resolver = struct {
                 else => self.admitCall(found),
             };
         }
+        if (self.imports.hides(self.reader_inventory.package, name)) return .{ .unresolved = renamed_reason };
 
         const found = try self.lookupCallable(self.reader_inventory.package, name);
         return switch (found) {
@@ -279,7 +285,7 @@ pub const Resolver = struct {
                 return "a classifier nested in a superclass of the enclosing Kotlin type shadows the written type name";
             }
             if (!step.type.superclasses_known) {
-                return "a superclass of the enclosing Kotlin type is not a simple name its unit binds";
+                return "a superclass of the enclosing Kotlin type is not a simple name its unit binds to an explicit import or a package declaration";
             }
             for (step.type.superclasses) |super| {
                 const package = super.import_package orelse step.package;

@@ -97,8 +97,11 @@ paths to the scope-local declarations under the source ownership premise above.
    guards, the relationship targets the declaration of `T`, and the evidence
    keeps the written text, `T?` included. Admit an explicit
    import, including an alias, or a same-package declaration. Reject a
-   competing import, wildcard imports, type parameters or nested classifiers
-   of the same name, type aliases, and incomplete visibility evidence.
+   competing import, a name only a wildcard import could supply, type
+   parameters or nested classifiers of the same name, type aliases, and
+   incomplete visibility evidence. A renaming import `import p.N as M` hides
+   `p.N` from its file's package level, even when the file declares `N`
+   itself, so a written `N` in a file of package `p` is then unresolved.
    Nested classifiers include those the enclosing type declares, those its
    companion object declares, and those any class in its superclass chain
    declares, whatever their visibility. An inherited one takes precedence
@@ -108,7 +111,8 @@ paths to the scope-local declarations under the source ownership premise above.
    is settled only by a declaration rule 1 could admit as a target: an
    annotation such as `@Deprecated(level = HIDDEN)` or a hiding visibility can
    make the compiler pass it over, so any other declaration also leaves the
-   lookup unresolved. Interface
+   lookup unresolved. A superclass name that a renaming import hides from its
+   unit's package level is not settled either. Interface
    supertypes and a superclass's companion object contribute none.
    The `REFERENCES` source is the callable and its evidence is the type use.
 2. **Top-level calls.** In an ordinary covered top-level function, admit bare
@@ -116,8 +120,10 @@ paths to the scope-local declarations under the source ownership premise above.
    top-level non-extension function. The callee has no parameters or type
    parameters, annotations, context clause, or `suspend`. Reject explicit
    type arguments, trailing lambdas, local bindings of the same name,
-   calls inside nested callable scopes, wildcard imports, and competing
-   declarations in the selected or a higher-priority lookup level.
+   calls inside nested callable scopes, a name only a wildcard import could
+   supply, a name a renaming import hides from the package level as in
+   rule 1, and competing declarations in the selected or a higher-priority
+   lookup level.
    Same-name properties, constructors, extensions and uncovered overloads
    enter the blocker inventory as applicable to their lookup level.
 3. **Calls on explicitly typed parameters.** In the same caller subset,
@@ -240,3 +246,40 @@ checked the lookup order rule 1 relies on. The results are below.
 Rule 1 above records the resulting precedence. The Plan 026 fixture keeps a
 compiled twin for the nullable, type-parameter, inherited, import-precedence
 and out-of-root-superclass cases in `labeled_queries.json`.
+
+### Rules 1 and 2 amendment: wildcard scope and renaming imports, 2026-12-04
+
+Rules 1 and 2 listed "wildcard imports" among their rejections without saying
+whether a star import blocks a whole file or only the names it could supply.
+The Stage 2 resolver read it at the lookup level, and the
+[Stage 3 review](../reports/026_kotlin_cross_file_symbols_within_explicit_jvm_roots_progress.md#independent-stage-3-review-of-b66acc5-2026-12-04)
+confirmed that reading: an explicitly imported or same-package declaration is
+admitted beside a star import, and a name only a star import could supply stays
+unresolved. The [Kotlin lookup order](https://kotlinlang.org/spec/overload-resolution.html#call-without-an-explicit-receiver)
+ranks explicit imports and the package above star imports.
+
+The same review found the case the package level must leave out. Under the
+[renaming import rule](https://kotlinlang.org/spec/packages-and-imports.html#importing),
+`import p.N as M` makes `p.N` reachable as `M` and hides the original name `N`
+of that declaration from the file's package and star-import levels. The probes
+below used `kotlinc-jvm 2.4.21` with `javap -c -p -s`. In each, the reader is
+in package `app`, `stars` declares the same names, and the reader imports
+`stars.*`.
+
+| Reader writes | Renaming import | Compiler-selected target |
+| --- | --- | --- |
+| `pick()` | `import app.pick as renamed` | `stars/StarsKt.pick` |
+| `renamed()` | `import app.pick as renamed` | `app/LocalKt.pick` |
+| `pick()` in package `same`, with `fun pick()` in the reader's own file | `import same.pick as mine` | `stars/StarsKt.pick` |
+| `pick()`, without `import stars.*` | `import app.pick as renamed` | none: `unresolved reference 'pick'` |
+| `pick()` | `import stars.pick as starPick` | `app/LocalKt.pick`: only the renamed declaration is hidden |
+| `t: Token` | `import app.Token as Alias` | `(Lstars/Token;)`; `Alias` reads as `app.Token` |
+| `t: Token`, without `import stars.*` | `import app.Token as Alias` | none: `unresolved reference 'Token'` |
+| `class Derived : Base()` | `import app.Base as B` | `Derived extends stars.Base` |
+| `m: Mark` in a subclass of `Shell` | `import app.Shell as AppShell` | `stars/Shell$Mark`, nested in the star-imported superclass |
+
+A name hidden this way can reach only a star import or the default imports,
+which these rules never select, so it stays unresolved. The written alias keeps
+its explicit binding. The Plan 026 fixture keeps compiled controls for the
+hidden function, type, same-file function and superclass, and for both aliases
+in `labeled_queries.json`.

@@ -10,7 +10,10 @@ and recorded in
 - `compilation_a/` — primary independent Kotlin/JVM compilation containing
   `sample.lib` and `sample.app` declarations, explicit imports, import aliases,
   wildcard-import file isolation, extension/visibility/applicability
-  counterexamples, and parameter-refinement probes.
+  counterexamples, and parameter-refinement probes. `sample/stars/` and
+  `sample/app/RenamedCallers.kt` add the renaming-import controls of the
+  Stage 3 review: `import p.N as M` hides `p.N` from the file's package
+  level, so the original spelling reaches the `sample.stars.*` star import.
 - `compilation_b/` — second independent Kotlin/JVM compilation reusing the same
   packages (`sample.lib`, `sample.app`) and symbol names (`Token`, `top`,
   `value`, `PeerFinal`, `peerTop`) with distinct runtime values to test
@@ -35,10 +38,13 @@ kotlinc \
   fixtures/kotlin-cross-file/compilation_a/src/sample/app/Peer.kt \
   fixtures/kotlin-cross-file/compilation_a/src/sample/app/Callers.kt \
   fixtures/kotlin-cross-file/compilation_a/src/sample/app/WildcardCallers.kt \
+  fixtures/kotlin-cross-file/compilation_a/src/sample/app/RenamedCallers.kt \
+  fixtures/kotlin-cross-file/compilation_a/src/sample/stars/Stars.kt \
   fixtures/kotlin-cross-file/compilation_a/src/sample/app/Main.kt \
   -include-runtime -d /tmp/comp_a.jar
 java -cp /tmp/comp_a.jar sample.app.MainKt
-javap -c -p -cp /tmp/comp_a.jar sample.app.CallersKt sample.app.WildcardCallersKt
+javap -c -p -s -cp /tmp/comp_a.jar sample.app.CallersKt sample.app.WildcardCallersKt \
+  sample.app.RenamedCallersKt sample.app.RenamedHolder
 
 kotlinc \
   fixtures/kotlin-cross-file/compilation_b/src/sample/lib/Library.kt \
