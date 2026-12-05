@@ -56,9 +56,9 @@ consistent graph state per query (section 5).
   `@sizeOf(Entity) == 208`. `Producer` alone is 32 bytes (two slices).
 
 Graph frameworks, query engines (Datalog, Cypher), and dominator or cycle
-algorithms are also absent. That is deliberate and not a candidate: the only
-traversal is a bounded neighborhood, and a query engine would be a consumer,
-not part of the model.
+algorithms are outside the physical optimizations below.
+[Idea 009](009_when_scc_pagerank_and_simd_pay_off.md) records the workloads that
+could justify SCC, PageRank, or manual SIMD.
 
 ## Candidates
 
