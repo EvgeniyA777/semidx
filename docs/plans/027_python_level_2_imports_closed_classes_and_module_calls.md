@@ -1,13 +1,15 @@
 ---
 title: "Plan 027: Python Level 2 — Cross-Unit Imports, Closed-Class Calls, and Module-Level Calls"
 doc_type: "plan"
-lifecycle: "active"
-status: "active"
-agent_action: "execute_when_authorized"
-updated: "2026-12-02"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
+updated: "2026-12-04"
 ---
 
 # Plan 027: Python Level 2 — Cross-Unit Imports, Closed-Class Calls, and Module-Level Calls
+
+[Progress log](../reports/027_python_level_2_imports_closed_classes_and_module_calls_progress.md)
 
 Implements [ADR 024](../adr/024_python_cross_unit_imports_closed_classes_and_module_calls.md)
 and addresses the Level 2 portion of

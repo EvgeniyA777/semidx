@@ -1,13 +1,15 @@
 ---
 title: "Plan 028: Python Level 3 — C3 MRO, super(), Typed Receivers, Re-exports, and Stdlib Decorators"
 doc_type: "plan"
-lifecycle: "active"
-status: "active"
-agent_action: "execute_when_authorized"
-updated: "2026-12-02"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
+updated: "2026-12-04"
 ---
 
 # Plan 028: Python Level 3 — C3 MRO, `super()`, Typed Receivers, Re-exports, and Stdlib Decorators
+
+[Progress log](../reports/028_python_level_3_mro_super_typed_receivers_and_reexports_progress.md)
 
 Implements [ADR 025](../adr/025_python_mro_super_typed_receivers_and_reexports.md).
 
