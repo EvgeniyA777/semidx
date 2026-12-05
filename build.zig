@@ -295,6 +295,29 @@ pub fn build(b: *std.Build) void {
     const method_eval_step = b.step("method-eval", "Measure same-name navigation effort for Python methods (see src/method_candidate_eval.zig)");
     method_eval_step.dependOn(&run_method_eval.step);
 
+    // Developer-only measurement command for Plan 032 Stage 3, on the same
+    // terms: no lane depends on it.
+    const call_path_measure = b.addExecutable(.{
+        .name = "semidx-call-path-measure",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/call_path_measure.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "semidx", .module = semidx },
+                .{ .name = "semidx_mcp", .module = mcp },
+            },
+        }),
+    });
+    b.installArtifact(call_path_measure);
+
+    const run_call_path_measure = b.addRunArtifact(call_path_measure);
+    run_call_path_measure.step.dependOn(b.getInstallStep());
+    run_call_path_measure.addPassthruArgs();
+    const call_path_measure_step = b.step("call-path-measure", "Measure semidx_call_path under candidate budgets (see src/call_path_measure.zig)");
+    call_path_measure_step.dependOn(&run_call_path_measure.step);
+
     const mcp_tests = b.addTest(.{ .root_module = mcp });
     const run_mcp_tests = b.addRunArtifact(mcp_tests);
     test_step.dependOn(&run_mcp_tests.step);
