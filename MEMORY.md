@@ -312,6 +312,8 @@ documents that own history, rationale, and evidence.
   `zig build claim-sample` (`src/claim_sample.zig`) and `zig build designator-shape`
   (`src/designator_shape.zig`), written in Zig ([tooling.md](docs/agent-policy/tooling.md);
   [017](docs/followups/017_plan_012_external_evidence_reproducibility.md)).
+  `zig build call-path-measure` (`src/call_path_measure.zig`) measures
+  `semidx_call_path` budgets in process ([Plan 032 Stage 3](docs/reports/032_bounded_call_paths_for_impact_analysis_progress.md#stage-3-qualify-the-candidate-budget-2026-12-05)).
   External baseline on apache/dubbo `df9c5e1`: 92,637 facts, 138,222 unresolved
   ([Plan 013 Stage 0](docs/reports/013_unresolved_mentions_from_the_callee_anchor_progress.md)).
 - Known implementation risks live in progress-log residual-risk sections and

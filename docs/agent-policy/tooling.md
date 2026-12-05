@@ -4,7 +4,7 @@ doc_type: "policy"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-12-04"
+updated: "2026-12-05"
 ---
 
 # Tooling Policy
@@ -64,8 +64,11 @@ which is an open requirement owned by [SPEC.md](../../SPEC.md).
 - The configured server is `semidx` and exposes:
   `semidx_sync` (the recommended first call), `semidx_health`,
   `semidx_outline`, `semidx_repo_map`, `semidx_find_definitions`,
-  `semidx_references`, `semidx_context`, and `semidx_refresh` (a
-  compatibility alias sharing `semidx_sync`'s coordinator and result shape).
+  `semidx_references`, `semidx_context`, `semidx_refresh` (a
+  compatibility alias sharing `semidx_sync`'s coordinator and result shape), and
+  `semidx_call_path` (one shortest chain of established calls between two
+  definitions looked up in the same snapshot;
+  [Call Paths](../mcp/local_preview.md#call-paths)).
 - The server indexes one root at startup. In this repository `.mcp.json` passes
   the repository root explicitly. For other repositories, register
   `/Users/ae/workspaces/semidx/scripts/semidx-mcp.sh` with that repository's
@@ -167,7 +170,7 @@ Network access is limited to explicit dependency setup.
 | --- | --- | --- |
 | Guards and launchers | Run by git hooks, by build lanes, or in the daily loop — `check-*.sh`, `semidx-mcp.sh`, `install-git-hooks.sh` | POSIX `sh`. A hook that cannot start is a hook that is not there |
 | Environment setup | Run once to prepare a machine — `setup-*.sh` | External tools and the network, named in the script and failing loudly when absent |
-| Developer tools | Inspection and measurement commands — `semidx-dev`, `semidx-claim-sample`, `semidx-designator-shape`, `semidx-java-coverage`, `semidx-method-eval` | Zig, built by `zig build` as its own step that no lane depends on |
+| Developer tools | Inspection and measurement commands — `semidx-dev`, `semidx-claim-sample`, `semidx-designator-shape`, `semidx-java-coverage`, `semidx-method-eval`, `semidx-call-path-measure` | Zig, built by `zig build` as its own step that no lane depends on |
 
 **A developer tool is written in Zig.** The toolchain is already required, the
 formatter and compiler check it like any other source, and it can read the graph

@@ -290,3 +290,31 @@ before closure.
 
 Several runs were served partly from the build cache of an earlier run at the
 same source, so their summaries count only the tests rerun.
+
+## Executor Review, 2026-12-05
+
+Self-review by the executor of the Stage 1-4 diff from `168492a` to `b591b32`
+plus the documentation fix below. It is not the independent review the plan's
+closure needs; the plan stays `in_progress` until the operator accepts.
+
+### Findings
+
+| # | Severity | Finding | Disposition |
+| --- | --- | --- | --- |
+| 1 | Low | `docs/agent-policy/tooling.md` listed the MCP tools and the developer-tool inventory without `semidx_call_path` and `semidx-call-path-measure`, and `MEMORY.md` did not name the new measurement command. | Fixed in this commit: both lists and `MEMORY.md` updated. |
+| 2 | Open question | The qualification rule yields a 1000-candidate default because the labeled Dubbo requests needed at most 73 candidates; larger budgets measured cheap (23 ms traversal at 1,000,000). | Recorded as residual risk in Stage 3 for the operator; not changed, because the plan's rule is explicit. |
+| 3 | Rejected | The root README habit loop does not name the new tool. | README stewardship limits the README to positioning and onboarding; `docs/mcp/local_preview.md` owns the client workflow and now carries it. |
+
+No defect was found in the traversal, token, argument, or rendering code.
+
+### Review Quality Rubric
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | Shortest-route, tie, duplicate, cycle, eligibility, and unresolved-example traversal tests in `src/mcp/call_path.zig`; the stdio path with every call site checked against its file line |
+| Supported coverage | 2 | Same-file Zig (`src/mcp/root.zig` contract tests), cross-file Zig through import aliases (`tests/mcp_call_path_test.zig`), and Java on Dubbo (Stage 3 labeled requests matching an independent oracle) |
+| Incremental equivalence | 2 | "semidx_call_path over stdio follows edits and agrees with a fresh index after each sync": live and fresh signatures equal after the first query, the break, and the restore |
+| Failure handling | 2 | "search releases everything when any allocation fails"; token, preflight, endpoint, and argument errors are tool errors with no partial result; the bounded sink never holds more than the budget |
+| Fix criteria | N/A | Finding 1 is a documentation omission with no runtime reproduction |
+
+Decision: no blocking finding from this review. Acceptance is the operator's.
