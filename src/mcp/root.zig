@@ -28,12 +28,10 @@ pub const call_path = @import("call_path.zig");
 
 const model = semidx.model;
 
-/// The candidate budget `semidx_call_path` runs under unless an operator
-/// lowers it: the smallest budget Plan 032 Stage 3 tested that completes its
-/// labeled Apache Dubbo requests and finds its synthetic long proof within the
-/// Plan 017 graph-read latency and memory limits
-/// ([evidence](../../docs/reports/032_bounded_call_paths_for_impact_analysis_progress.md#stage-3-qualify-the-candidate-budget-2026-12-05)).
-pub const qualified_call_path_max_candidates: u64 = 1_000;
+/// The preview ceiling for `semidx_call_path`, qualified against the labeled
+/// Dubbo, wide-frontier, and long-proof requests within the Plan 017 limits
+/// ([evidence](../../docs/reports/032_bounded_call_paths_for_impact_analysis_progress.md#default-budget-qualification)).
+pub const qualified_call_path_max_candidates: u64 = 100_000;
 
 pub const Options = struct {
     /// The source tree to index. Unit paths in results are relative to it.

@@ -298,7 +298,7 @@ test "the candidate budget can be lowered at startup and never raised" {
     const default = try Server.start(gpa, root, &.{});
     const default_budget = (try default.route(begin, arrive)).get("candidate_budget").?.integer;
     default.stop(gpa);
-    try testing.expect(default_budget > 1);
+    try testing.expectEqual(@as(i64, 100_000), default_budget);
 
     const lowered = try Server.start(gpa, root, &.{ "--call-path-max-candidates", "1" });
     defer lowered.stop(gpa);

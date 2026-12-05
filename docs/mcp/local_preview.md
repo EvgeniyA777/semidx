@@ -105,7 +105,7 @@ zig build mcp -- --root .                  # same, through the build system
 | --- | --- |
 | `--root <dir>` | Directory to index. Default: the current directory. Result paths are relative to it and `/`-separated. |
 | `--allow-evidence-text` | Opt-in: include the source text producers recorded as evidence for each claim, at most 400 bytes per claim. Off by default. See [Source Text](#source-text). |
-| `--call-path-max-candidates <n>` | Lower the [call path](#call-paths) candidate budget from its qualified default of 1000 to `n`, at least 1. A larger value is a usage error. |
+| `--call-path-max-candidates <n>` | Lower the [call path](#call-paths) candidate budget from its qualified default of 100,000 to `n`, at least 1. A larger value is a usage error. |
 | `--version` | Print `semidx-mcp <product version>` to stdout and exit. |
 | `--help` | Print usage to stderr and exit. |
 | `--enable-jev-ranking` | Opt-in: accept complete outbound consent for the experimental Jev ranking projection ([ADR 013](../adr/013_optional_jev_ranking_projection.md), [Plan 015](../plans/015_optional_jev_ranking_projection.md)). Off by default; requires the three flags below and `TYPESAFE_API_KEY` together. |
@@ -656,7 +656,7 @@ recommended first call when the question names no bound. Use `1` for a direct
 call and `2` for at most one intermediate definition. The bound is inclusive.
 
 **Work.** The search reads at most a candidate budget of outgoing relationships,
-counting every one it reads, eligible or not. The qualified default is 1000;
+counting every one it reads, eligible or not. The qualified default is 100,000.
 `--call-path-max-candidates` can lower it. The result reports
 `candidate_budget` and `inspected_candidates`.
 

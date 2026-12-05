@@ -107,7 +107,8 @@ reading them".
 
 ## Stage 3: Qualify The Candidate Budget, 2026-12-05
 
-Status: complete. The qualified default is **1000 candidates**.
+The original qualification selected 1,000 candidates. The acceptance replay
+below supplies the final setting.
 
 ### Wiring In The Isolated Development Build
 
@@ -191,9 +192,10 @@ before the sweep started.
 
 ### Results
 
-Every run matched its expected outcome, and every request answered identically
-across its 20 repetitions. Two blocks per budget and root, five warmups and 15
-measured repetitions each, as in Plan 017's canonical replay. Times are
+Every run matched its expected outcome. Each request retained the same outcome
+and inspected count across its 20 repetitions. Two blocks per budget and root,
+five warmups and 15 measured repetitions each, as in Plan 017's canonical
+replay. Times are
 p50 / p95 over 15 measured repetitions; ranges cover both blocks.
 
 | Root, request | Budget | Inspected | Traversal ms | End-to-end ms |
@@ -225,12 +227,12 @@ under H. Resident size around a request's 20 repetitions did not grow, except
 budget. The repeated oversized proof (`chain_response_limited`) stayed at 8 MiB
 before and after.
 
-### Qualification
+### Initial Qualification
 
 The smallest tested budget, 1000, completes the three labeled Dubbo requests
 (at most 73 candidates), finds the synthetic proof (600 candidates), and keeps
-every case far inside the 1 s graph-read p95 and the 4 GiB ceiling. It is the
-preview default, `qualified_call_path_max_candidates` in `src/mcp/root.zig`.
+every case far inside the 1 s graph-read p95 and the 4 GiB ceiling. This was the
+initial setting in Stages 3–4. See the acceptance decision below.
 
 Residual risk, for the operator: the rule selects the smallest qualifying
 budget, and the labeled Dubbo requests needed few candidates, so the default is
@@ -242,8 +244,7 @@ a different reading of this rule.
 
 ## Stage 4: Expose And Verify The Preview, 2026-12-05
 
-Status: implemented and verified; awaiting review and operator acceptance
-before closure.
+The initial preview was implemented and verified before independent review.
 
 ### Changes
 
@@ -327,10 +328,70 @@ below.
 
 | Severity | Finding | Disposition |
 | --- | --- | --- |
-| P2 | The Stage 3 driver compares only `outcome` and `inspected_candidates` across repetitions in `src/call_path_measure.zig`. The recorded consistency flag cannot detect a changed proof, scope hint, or exact byte count with the same two fields. Its expected-result flag also omits the independent byte comparison. | The driver now fingerprints the complete structured result within each block, outside the timed call, and requires the independent proof size to match when requested. Requalification pending. |
-| P3 | `renderBounded` in `src/mcp/tools.zig` adds an independent 256-byte JSON staging buffer to storage already sized at `max_response_bytes`. ADR 027 requires temporary proof storage within that budget. | Fixed. Sink writes go directly into capped storage. The focused invariant failed before the change (4 extra writable bytes in the test) and passed after it, alongside exact-size and unresolved-example controls in `test-mcp`. |
-| Decision | The original Dubbo labels need at most 73 candidates and the chain needs 600. The capped fanout request stops at every tested budget. The sweep measures cost but leaves the useful effect of a larger default unproven. | Qualify a known reachable path beyond the 10,000-candidate check and a capped frontier of distinct definitions under the amended Stage 3 rule. |
+| P2 | The Stage 3 driver compares only `outcome` and `inspected_candidates` across repetitions in `src/call_path_measure.zig`. The recorded consistency flag cannot detect a changed proof, scope hint, or exact byte count with the same two fields. Its expected-result flag also omits the independent byte comparison. | Fixed in `1e406f4`. The driver fingerprints the complete structured result within each block, outside the timed call, and requires the independent proof size to match when requested. The acceptance replay verifies both. |
+| P3 | `renderBounded` in `src/mcp/tools.zig` adds an independent 256-byte JSON staging buffer to storage already sized at `max_response_bytes`. ADR 027 requires temporary proof storage within that budget. | Fixed in `1e406f4`. Sink writes go directly into capped storage. The focused invariant failed before the change (4 extra writable bytes in the test) and passed after it, alongside exact-size and unresolved-example controls in `test-mcp`. |
+| Decision | The original Dubbo labels need at most 73 candidates and the chain needs 600. The capped fanout request stops at every tested budget. The sweep measures cost but leaves the useful effect of a larger default unproven. | Resolved by the acceptance replay under the amended Stage 3 rule. |
 
 `zig build test-mcp --summary all` passed 112 of 113 cases (dogfood skipped)
 after the sink fix. The optimized measurement driver compiled with
 `zig build call-path-measure -Doptimize=fast -- synth --kind chain --hops 600 --out <chain>`.
+
+### Default Budget Qualification
+
+Select **100,000 candidates**. ADR 027 and Stage 3 now require a positive
+large-frontier result as well as capped work and oversize-proof evidence.
+100,000 is the smallest tested budget that meets the revised rule.
+`--call-path-max-candidates` continues to accept values from 1 through the
+default. The stdio test fixes the exact default and checks a lower override
+and rejection above it.
+
+Two sequential blocks per root and budget used five warmups and 15 timed
+requests each on the same 16 GiB Apple M4 and pinned Zig 0.17.1 toolchain.
+The [replay inputs, generation procedure and block data](032_bounded_call_paths_evidence/README.md#acceptance-replay)
+record the executable hash, outcomes, comparisons, and control timings.
+All accepted blocks matched their labels and repeated the complete structured
+results within each process.
+
+| Case | Budget | Inspected candidates | Result | Traversal p95 (ms) | End-to-end p95 (ms) |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Wide frontier with a reachable end | 1,000 | 1,000 | Search limit | 0.02–0.03 | 2.48–2.65 |
+| Wide frontier with a reachable end | 10,000 | 10,000 | Search limit | 0.26 | 2.81–2.88 |
+| Wide frontier with a reachable end | 100,000 | 16,403 | Found, 3 hops | 0.53–0.55 | 3.06–3.16 |
+| Distinct-definition frontier, isolated target | 100,000 | 100,000 | Search limit | 3.05–3.16 | 5.60–5.76 |
+| Original synthetic fanout, isolated target | 100,000 | 100,000 | Search limit | 1.91–1.93 | 11.12–16.36 |
+| Original 600-hop proof, default byte budget | 100,000 | 600 | Response limit, exactly 333,593 bytes | 0.03–0.04 | 0.66–0.70 |
+| Exact 100,000-hop chain, default byte budget | 100,000 | 100,000 | Response limit, 33,715,450 bytes reported | 8.42–9.05 | 67.46–68.03 |
+| Three original Dubbo labels | 100,000 | 4, 73, 2 | Found (1 and 3 hops), no path | <0.01 | 98.83–115.62 |
+
+The original fanout process peaked at 1,237 MiB, below the 4 GiB ceiling.
+The long-chain process was about 245 MiB before and 326 MiB after its
+repetitions. That increase is observable allocator retention at the tested
+budget. The 600-hop response-limit proof stayed within 0.07 MiB of its initial
+resident size and its independent encoding matched the reported byte count.
+The exact-budget chain reaches the target even though a complete proof does
+not fit; it returns `inspect_callers` with the response limit.
+
+An exploratory chain used names such as `f16` that the pinned Zig grammar
+treats as builtin types. This stopped the path after 16 candidates.
+The canonical deep-chain fixture uses `step_N` names, with 100,000 established
+calls. The rejected input is excluded from qualification. The synthetic
+frontiers establish useful headroom at 100,000. Real task samples are still
+needed to measure how often that headroom helps application workflows.
+
+### Acceptance Verification
+
+- `./scripts/check-zig-version.sh` and `zig fmt --check build.zig src tests`
+  passed.
+- `zig build test-mcp --summary all` passed 112 of 113 cases with the
+  repository-copy recovery test skipped in this lane.
+- `zig build test-core -Dgrammars-dir=/nonexistent -Dtree-sitter-prefix=/nonexistent
+  --cache-dir <empty-core-cache> --summary all` passed 115 of 116 cases, with
+  the Debug external-scale test skipped.
+- `zig build test test-mcp preview-gate --cache-dir <empty-full-cache> -j5
+  --summary all` exited 0. It passed 41 build steps and 510 of 512 cases,
+  with the two expected skips above. All three preview profiles and the
+  repository-copy failure-injection cases passed.
+- The driver byte-verification control required a size comparison on an
+  otherwise successful 600-hop proof without a reported overflow size.
+  `matches_expected` was false despite the matching outcome and hop count.
+  The positive 600-hop overflow control matched the independent encoding.

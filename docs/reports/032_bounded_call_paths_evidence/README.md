@@ -37,3 +37,49 @@ block 1 or 2. Absolute roots are replaced by placeholders.
 
 RSS is the measuring process's own, which holds the server in process; macOS
 reports both values in bytes.
+
+## Acceptance Replay
+
+[`acceptance_blocks.json`](acceptance_blocks.json) records the two independent
+blocks per root and budget at review. It carries the driver revision, executable
+hash, block numbers, control measurements, request outcomes, p50/p95 timings
+with the first and last five durations, and peak and resident memory. The
+driver compares complete structured results within each block and requires an
+independently encoded size match when requested.
+
+Build with `zig build call-path-measure -Doptimize=fast -- synth --kind chain
+--hops 600 --out <chain>`. Use the installed `semidx-call-path-measure`
+executable for each block. Create the original fanout with `synth --kind fanout
+--files 12 --functions 3000 --calls 40 --out <fanout>`. Replay the pinned
+Dubbo, original chain, and original fanout at 100,000 candidates using their
+committed requests.
+
+Reconstruct the two supplemental Zig roots as follows.
+
+- **Frontier.** Write `branch000.zig` through `branch101.zig`. Each file has
+  one `pub fn branch() void` whose body calls `leaf0()` through
+  `leaf1023()` in order, then 1,024 empty top-level `fn leafN() void {}`
+  declarations. In `entry.zig`, import all files as `b0` through `b101`.
+  `pub fn startSmall() void` calls the first 16 branches and then
+  `hop()`. `pub fn startWide() void` calls all 102 branches and then
+  `hop()`. Define `hop -> bridge -> finish` and an isolated `island` as
+  local functions in `entry.zig`. Use `startSmall` as the Impact control.
+  Query `startSmall -> finish` with expected outcome `search_limit_reached`
+  at 1,000 and 10,000, and `found` in three hops at 100,000. Query
+  `startWide -> island` with expected outcome `search_limit_reached` at
+  all three budgets. The reachable path costs 17 candidates at the start,
+  16,384 from the branch bodies, and one each from `hop` and `bridge`.
+- **Deep chain.** Write `chain000.zig` through `chain099.zig`, each with
+  `pub fn step_0() void` through `pub fn step_999() void`. Each step calls
+  the next local step. The last step in each file calls the first step in
+  the next file through the import alias `next`. The last file imports
+  `finish.zig` instead and calls its empty `pub fn finish() void {}`.
+  Use `chain000.zig:step_0` as the control. Query the first step to
+  `finish.zig:finish` at 100,000 candidates. Expect
+  `response_limit_reached` with the default proof budget and
+  `next_step.action = "inspect_callers"`.
+
+Build the request JSON using the structure of [`chain_requests.json`](chain_requests.json)
+and the selectors and outcomes above. Run `replay --root <root>
+--requests <request-file> --budget <budget> --warmups 5 --repetitions 15`
+twice in separate processes per root and budget. Run one block at a time.

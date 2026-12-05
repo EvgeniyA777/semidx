@@ -208,7 +208,7 @@ documents that own history, rationale, and evidence.
   proof size; `next_step` guides the retry. Endpoint ids need the
   `snapshot.token` that `semidx_find_definitions` returns: a per-process MAC of
   the revision, refused after a publication or restart. The qualified candidate
-  budget is 1000; `--call-path-max-candidates` can only lower it. No result
+  budget is 100,000. `--call-path-max-candidates` can only lower it. No result
   carries source text.
 - MCP results return graph values only by default: ids, paths, ranges, kinds,
   relationships, and per-claim resolution, freshness, and producer
