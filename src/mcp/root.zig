@@ -24,6 +24,7 @@ pub const tools = @import("tools.zig");
 pub const jev_consent = @import("jev_consent.zig");
 pub const jev = @import("jev.zig");
 pub const sync = @import("sync.zig");
+pub const call_path = @import("call_path.zig");
 
 const model = semidx.model;
 
@@ -2868,6 +2869,7 @@ test {
     _ = protocol;
     _ = stdio;
     _ = tools;
+    _ = call_path;
 }
 
 /// The value of one extension label on a serialized definition.
