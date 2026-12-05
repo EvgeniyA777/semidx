@@ -29,10 +29,11 @@ Execution order, runtime dispatch and the observed effect of a change require
 other evidence.
 
 Use the synchronization boundary from [ADR 014](014_distinguish_snapshot_analysis_from_working_copy_sync.md).
-Bound search by hops and by inspected candidates. Distinguish a completed
-search with no path in scope from one stopped by its work limit. A negative
-answer is scoped to eligible recorded facts and the requested depth. A path
-that exceeds the response budget has an explicit outcome and no partial proof.
+Bound search by inspected candidates using a qualified server budget. Accept an
+optional hop bound from the caller. Distinguish a completed search with no path
+in scope from one stopped by its work limit. A negative answer is scoped to
+eligible recorded facts and any requested depth. A path that exceeds the
+response budget has an explicit outcome and no partial proof.
 
 One-to-many navigation remains available through `semidx_context`. The path
 projection depends on the existing snapshot query surface. It carries no
@@ -44,9 +45,10 @@ in [Plan 032](../plans/032_bounded_call_paths_for_impact_analysis.md).
 
 Each eligible step costs one hop, so a FIFO frontier and one predecessor per
 discovered definition suffice. The existing outgoing relationship index gives
-access local to the frontier. Fixed work and response bounds keep this query
-suitable for interactive use when callers have many outgoing assertions. The
-strength and coverage of the result depend on the indexed frontends.
+access local to the frontier. A measured work budget and the response bound
+keep this query suitable for interactive use when callers have many outgoing
+assertions. The strength and coverage of the result depend on the indexed
+frontends.
 
 ## Constitutional Decision Test
 
