@@ -24,7 +24,9 @@ pub const capabilities: contract.Capabilities = .{
         "and their direct non-extension methods; body calls resolve only to an applicable " ++
         "zero-parameter member in the same type and unit when receiver and name are established; " ++
         "inside an explicit closed JVM root, simple written signature types resolve to " ++
-        "top-level classifiers of the root (ADR 023 rule 1)",
+        "top-level classifiers of the root (ADR 023 rule 1), and a bare zero-argument call " ++
+        "in a top-level function resolves to the one eligible zero-parameter top-level " ++
+        "function its explicit import or package selects (ADR 023 rule 2)",
 };
 
 const eql = std.mem.eql;
@@ -1036,12 +1038,30 @@ pub const TypeResolution = struct {
     answer: TypeAnswer,
 };
 
+/// What the analysis context settled for a bare call `name()` written in a
+/// top-level function, after the frontend has ruled out the call's own
+/// syntax and the caller's local bindings (ADR 023 rule 2).
+pub const CallAnswer = union(enum) {
+    /// The name of the top-level function, declared in the analyzed unit,
+    /// that the lookup selected. An import alias is written under another
+    /// name, so the target is found by this name and never by the spelling.
+    local: []const u8,
+    external: contract.ExternalTarget,
+    unresolved: []const u8,
+};
+
+pub const CallResolution = struct {
+    name: []const u8,
+    answer: CallAnswer,
+};
+
 /// Repository context for one Kotlin unit. Only a unit of an explicit closed
-/// JVM root is `scoped`; any other unit keeps ADR 017 behavior and records no
-/// signature type claim.
+/// JVM root is `scoped`; any other unit keeps ADR 017 behavior and records
+/// neither signature type claims nor top-level call targets.
 pub const Context = struct {
     scoped: bool = false,
     types: []const TypeResolution = &.{},
+    calls: []const CallResolution = &.{},
     /// Units the answers read: every external target's provider.
     dependencies: []const contract.DraftDependency = &.{},
 
@@ -1053,7 +1073,45 @@ pub const Context = struct {
         }
         return null;
     }
+
+    fn callAnswer(self: Context, name: []const u8) ?CallAnswer {
+        for (self.calls) |entry| {
+            if (eql(u8, entry.name, name)) return entry.answer;
+        }
+        return null;
+    }
 };
+
+/// The callee names of the bare calls written in the bodies of the unit's
+/// top-level non-extension functions. A superset: nested calls are included,
+/// and the frontend asks the context only about the calls rule 2 covers.
+pub fn topLevelCallQueries(gpa: Allocator, root: ts.Node, source: []const u8) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer names.deinit(gpa);
+    var stack: std.ArrayList(ts.Node) = .empty;
+    defer stack.deinit(gpa);
+    var forms = root.namedChildren();
+    while (forms.next()) |node| {
+        if (!kind(node, "function_declaration")) continue;
+        const name_node = node.childByFieldName("name") orelse continue;
+        if (isExtension(node, name_node)) continue;
+        const body = child(node, "function_body") orelse continue;
+        stack.clearRetainingCapacity();
+        try stack.append(gpa, body);
+        while (stack.pop()) |item| {
+            if (kind(item, "call_expression")) {
+                const callee = Callee.of(trailingLambdaFragment(item) orelse item, source);
+                if (callee.shape == .bare) {
+                    for (names.items) |seen| {
+                        if (eql(u8, seen, callee.name)) break;
+                    } else try names.append(gpa, callee.name);
+                }
+            }
+            try appendChildren(&stack, gpa, item);
+        }
+    }
+    return names.toOwnedSlice(gpa);
+}
 
 /// A parameter or return type written as one simple name, `T` or `T?`.
 const WrittenType = struct {
@@ -1326,10 +1384,10 @@ pub fn analyze(
         try type_indices.put(builder.gpa, name, index);
         if (child(node, "primary_constructor") != null) try unsupported.note(builder, "primary_constructor");
         if (child(node, "class_body")) |body| {
-            try analyzeScope(builder, body, .{ .name = name, .index = index, .node = node }, package, source, &unsupported, &bindings, &sites);
+            try analyzeScope(builder, body, .{ .name = name, .index = index, .node = node }, package, source, &unsupported, &bindings, &sites, context);
         }
     }
-    try analyzeScope(builder, root, null, package, source, &unsupported, &bindings, &sites);
+    try analyzeScope(builder, root, null, package, source, &unsupported, &bindings, &sites, context);
 
     // Signatures are read once every covered type has its index, so a
     // method can reference a type the unit declares further down.
@@ -1363,6 +1421,7 @@ fn analyzeScope(
     unsupported: *Unsupported,
     bindings: *const UnitBindings,
     sites: *std.ArrayList(SignatureSite),
+    context: Context,
 ) !void {
     var keys: std.StringHashMapUnmanaged(usize) = .empty;
     defer keys.deinit(builder.gpa);
@@ -1401,10 +1460,24 @@ fn analyzeScope(
     var scope_calls: ScopeCalls = .{};
     defer scope_calls.deinit(builder.gpa);
     if (container) |owner| try scope_calls.collect(builder.gpa, owner.node, scope, callables.items, source);
+
+    // A bare call in a top-level function of a closed root reads the context
+    // (ADR 023 rule 2); a local answer names one of these functions. A name
+    // two of them share has no single target.
+    var functions: std.StringHashMapUnmanaged(?u32) = .empty;
+    defer functions.deinit(builder.gpa);
+    const top_level: ?TopLevelCalls = if (container == null and context.scoped) blk: {
+        for (callables.items) |callable| {
+            const entry = try functions.getOrPut(builder.gpa, callable.name);
+            entry.value_ptr.* = if (entry.found_existing) null else callable.index;
+        }
+        break :blk .{ .context = context, .functions = &functions };
+    } else null;
+
     for (callables.items) |callable| {
         if (callable.index == null) continue;
         try sites.append(builder.gpa, .{ .callable = callable, .owner = container });
-        try recordCalls(builder, callable, container != null, &scope_calls, bindings, source, unsupported);
+        try recordCalls(builder, callable, container != null, top_level, &scope_calls, bindings, source, unsupported);
     }
 }
 
@@ -1709,13 +1782,27 @@ const Callee = struct {
 
 const CallDecision = union(enum) {
     local: struct { index: u32, may_have_contract: bool },
+    /// A top-level function the context selected (ADR 023 rule 2).
+    top_level: contract.DraftTarget,
     unresolved: []const u8,
 };
+
+/// What a bare call in a covered top-level function of an explicit closed
+/// JVM root reads (ADR 023 rule 2).
+const TopLevelCalls = struct {
+    context: Context,
+    /// The unit's top-level non-extension functions by name, with the index
+    /// of the covered one, or `null` when the name has no single definition.
+    functions: *const std.StringHashMapUnmanaged(?u32),
+};
+
+const top_level_call_fact = "the bare call names the one eligible top-level Kotlin function its explicit import or package selects in the explicit closed JVM root (ADR 023 rule 2)";
 
 fn resolveCall(
     call: ts.Node,
     callee: Callee,
     member_context: bool,
+    top_level: ?TopLevelCalls,
     nested_callable: bool,
     this_unrefined: bool,
     scope: *const ScopeCalls,
@@ -1729,7 +1816,11 @@ fn resolveCall(
         .bare, .self => {},
     }
     if (nested_callable) return .{ .unresolved = "Kotlin call is inside a lambda, anonymous function, or local function declaration" };
-    if (!member_context) return .{ .unresolved = "Kotlin call in a top-level function has no established member receiver" };
+    if (!member_context) {
+        const top = top_level orelse return .{ .unresolved = "Kotlin call in a top-level function has no established member receiver" };
+        if (callee.shape != .bare) return .{ .unresolved = "Kotlin call in a top-level function has no established member receiver" };
+        return resolveTopLevelCall(call, callee, top, locals);
+    }
     if (child(call, "type_arguments") != null) return .{ .unresolved = "Kotlin call passes explicit type arguments" };
     if (child(call, "annotated_lambda") != null) return .{ .unresolved = "Kotlin call passes a trailing lambda" };
     if (child(call, "value_arguments")) |args| {
@@ -1749,6 +1840,28 @@ fn resolveCall(
     if (member.ineligible) |reason| return .{ .unresolved = reason };
     if (!this_unrefined) return .{ .unresolved = "the Kotlin receiver this may be refined before this call" };
     return .{ .local = .{ .index = index, .may_have_contract = member.may_have_contract } };
+}
+
+/// ADR 023 rule 2 for bare `f()` directly in a covered top-level function's
+/// body: the call's own syntax and the caller's local bindings are settled
+/// here, and the explicit-import and package levels by the context.
+fn resolveTopLevelCall(call: ts.Node, callee: Callee, top: TopLevelCalls, locals: NameSet) CallDecision {
+    if (child(call, "type_arguments") != null) return .{ .unresolved = "Kotlin call passes explicit type arguments" };
+    if (child(call, "annotated_lambda") != null) return .{ .unresolved = "Kotlin call passes a trailing lambda" };
+    if (child(call, "value_arguments")) |args| {
+        if (child(args, "value_argument") != null) return .{ .unresolved = "Kotlin call passes value arguments whose types are unverified" };
+    }
+    if (locals.contains(callee.name)) return .{ .unresolved = "a local Kotlin binding competes for this name" };
+    const answer = top.context.callAnswer(callee.name) orelse
+        return .{ .unresolved = "the analysis context did not settle this Kotlin call name" };
+    return switch (answer) {
+        .local => |declared| if (top.functions.get(declared)) |found|
+            if (found) |index| .{ .top_level = .{ .local = index } } else .{ .unresolved = "the Kotlin function this unit declares under the name is outside the covered declaration slice" }
+        else
+            .{ .unresolved = "the Kotlin function this unit declares under the name is outside the covered declaration slice" },
+        .external => |target| .{ .top_level = .{ .external = target } },
+        .unresolved => |reason| .{ .unresolved = reason },
+    };
 }
 
 const SafeLocals = struct {
@@ -1814,6 +1927,10 @@ fn emitCall(
             relationship.target = .{ .local = target.index };
             relationship.resolution = .{ .fact = .{ .method = "applicable zero-parameter member in the enclosing Kotlin type" } };
         },
+        .top_level => |target| {
+            relationship.target = target;
+            relationship.resolution = .{ .fact = .{ .method = top_level_call_fact } };
+        },
         .unresolved => |reason| {
             relationship.target = .{ .designator = .{ .name = try builder.dupe(callee.name) } };
             relationship.resolution = .{ .unresolved = .{ .missing = .target_entity, .explanation = reason } };
@@ -1826,13 +1943,14 @@ fn recordCalls(
     builder: *contract.BatchBuilder,
     from: Callable,
     member_context: bool,
+    top_level: ?TopLevelCalls,
     scope: *const ScopeCalls,
     unit: *const UnitBindings,
     source: []const u8,
     unsupported: *Unsupported,
 ) !void {
     const body = child(from.node, "function_body") orelse return;
-    var locals = if (member_context) try collectLocalBindings(builder.gpa, from.node, source) else NameSet.empty;
+    var locals = if (member_context or top_level != null) try collectLocalBindings(builder.gpa, from.node, source) else NameSet.empty;
     defer locals.deinit(builder.gpa);
     var safe_locals: SafeLocals = .{};
     defer safe_locals.deinit(builder.gpa);
@@ -1976,7 +2094,7 @@ fn recordCalls(
                     if (kind(node, "call_expression") and !frame.call_fragment) {
                         call_fragment = trailingLambdaFragment(node);
                         const callee = Callee.of(call_fragment orelse node, source);
-                        const decision = resolveCall(node, callee, member_context, frame.nested_callable, false, scope, unit, locals);
+                        const decision = resolveCall(node, callee, member_context, null, frame.nested_callable, false, scope, unit, locals);
                         try emitCall(builder, from.index.?, node, callee, decision);
                     }
                     var i = node.namedChildCount();
@@ -1999,7 +2117,7 @@ fn recordCalls(
                     if (kind(node, "call_expression") and !frame.call_fragment) {
                         call_fragment = trailingLambdaFragment(node);
                         const callee = Callee.of(call_fragment orelse node, source);
-                        const decision = resolveCall(node, callee, member_context, true, false, scope, unit, locals);
+                        const decision = resolveCall(node, callee, member_context, null, true, false, scope, unit, locals);
                         try emitCall(builder, from.index.?, node, callee, decision);
                     }
                     var i = node.namedChildCount();
@@ -2021,13 +2139,17 @@ fn recordCalls(
                     if (!frame.call_fragment) {
                         const call_fragment = trailingLambdaFragment(node);
                         const callee = Callee.of(call_fragment orelse node, source);
-                        const decision = resolveCall(node, callee, member_context, false, this_unrefined, scope, unit, locals);
+                        const decision = resolveCall(node, callee, member_context, top_level, false, this_unrefined, scope, unit, locals);
                         try emitCall(builder, from.index.?, node, callee, decision);
                         switch (decision) {
                             .local => |target| {
                                 if (target.may_have_contract) this_unrefined = false;
                                 continue;
                             },
+                            // A zero-argument call without a lambda has
+                            // nothing left to visit, and a top-level
+                            // function has no `this` to refine.
+                            .top_level => continue,
                             .unresolved => {
                                 if (callee.shape == .bare or callee.shape == .self) {
                                     this_unrefined = false;
@@ -3164,4 +3286,95 @@ test "Kotlin records a same-unit alias target by the selected declaration, not b
         try testing.expect(relationship.resolution.isFact());
         try testing.expectEqual(pixel.?, relationship.target.local);
     }
+}
+
+/// The `CALLS` drafts from the definition named `from` whose evidence text is
+/// `written`.
+fn callsWritten(builder: contract.BatchBuilder, from: []const u8, written: []const u8, out: *std.ArrayList(contract.DraftRelationship)) !void {
+    for (builder.relationships.items) |relationship| {
+        if (relationship.kind != .calls) continue;
+        if (!eql(u8, relationship.evidence.text, written)) continue;
+        const source = builder.entities.items[relationship.source.entity];
+        if (eql(u8, source.identity.name.?, from)) try out.append(testing.allocator, relationship);
+    }
+}
+
+fn expectOneCall(builder: contract.BatchBuilder, from: []const u8, written: []const u8, reason: ?[]const u8) !contract.DraftRelationship {
+    var found: std.ArrayList(contract.DraftRelationship) = .empty;
+    defer found.deinit(testing.allocator);
+    try callsWritten(builder, from, written, &found);
+    errdefer std.debug.print("call {s} in {s}\n", .{ written, from });
+    try testing.expectEqual(@as(usize, 1), found.items.len);
+    const relationship = found.items[0];
+    if (reason) |fragment| {
+        try testing.expect(relationship.target == .designator);
+        const explanation = relationship.resolution.unresolved.explanation;
+        if (std.mem.indexOf(u8, explanation, fragment) == null) {
+            std.debug.print("reason: {s}\n", .{explanation});
+            return error.TestUnexpectedResult;
+        }
+    }
+    return relationship;
+}
+
+test "Kotlin top-level calls take a context answer only for a bare zero-argument call in the function body" {
+    const source =
+        \\package app
+        \\
+        \\fun direct() = work()
+        \\fun typed() = work<Int>()
+        \\fun trailing() = work { }
+        \\fun argued() = work(1)
+        \\fun nested() = run { work() }
+        \\fun localFun(): String {
+        \\    fun work() = "inner"
+        \\    return work()
+        \\}
+        \\fun param(work: () -> String) = work()
+        \\fun same() = helper()
+        \\fun helper() = "h"
+        \\fun unsettled() = other()
+        \\class Box {
+        \\    fun member() = work()
+        \\}
+    ;
+    const work: contract.ExternalTarget = .{ .entity = @fromBackingInt(@intCast(41)), .provider = @fromBackingInt(@intCast(7)) };
+    const answers = [_]CallResolution{
+        .{ .name = "work", .answer = .{ .external = work } },
+        .{ .name = "helper", .answer = .{ .local = "helper" } },
+        .{ .name = "run", .answer = .{ .unresolved = "test: the library may supply run" } },
+    };
+    var batch = try testScopedBatch(source, .{
+        .scoped = true,
+        .calls = &answers,
+        .dependencies = &.{.{ .provider = @fromBackingInt(@intCast(7)), .reason = "test provider" }},
+    });
+    defer batch.deinit();
+
+    const direct = try expectOneCall(batch, "direct", "work", null);
+    try testing.expectEqual(work.entity, direct.target.external.entity);
+    try testing.expect(std.mem.indexOf(u8, direct.resolution.fact.method, "ADR 023 rule 2") != null);
+    _ = try expectOneCall(batch, "typed", "work", "explicit type arguments");
+    _ = try expectOneCall(batch, "trailing", "work", "trailing lambda");
+    _ = try expectOneCall(batch, "argued", "work", "value arguments");
+    _ = try expectOneCall(batch, "nested", "work", "inside a lambda");
+    // The call's own syntax is checked before any context answer.
+    _ = try expectOneCall(batch, "nested", "run", "trailing lambda");
+    _ = try expectOneCall(batch, "localFun", "work", "local Kotlin binding competes");
+    _ = try expectOneCall(batch, "param", "work", "local Kotlin binding competes");
+    const same = try expectOneCall(batch, "same", "helper", null);
+    try testing.expect(same.target == .local);
+    try testing.expectEqualStrings("helper", batch.entities.items[same.target.local].identity.name.?);
+    _ = try expectOneCall(batch, "unsettled", "other", "did not settle");
+    // A method keeps the ADR 017 member rule.
+    const member = try expectOneCall(batch, "member", "work", null);
+    try testing.expect(member.target == .designator);
+
+    // Outside a closed root every top-level call keeps the ADR 017 reason.
+    var plain = try testScopedBatch(source, Context.empty);
+    defer plain.deinit();
+    for ([_][2][]const u8{ .{ "direct", "work" }, .{ "typed", "work" }, .{ "same", "helper" }, .{ "localFun", "work" } }) |site| {
+        _ = try expectOneCall(plain, site[0], site[1], "no established member receiver");
+    }
+    try testing.expectEqual(@as(usize, 0), plain.dependencies.items.len);
 }

@@ -1044,3 +1044,243 @@ Fixes for the review of fix cycle 1 (`c30789a`). Completed fix cycles: 2.
 - Stage 3 is the next implementation stage. `gameboy-lib` validates rule 1;
   rule 2 still needs its own real-project sample or an explicit decision to
   use the labeled fixtures for positive admission evidence.
+
+## Stage 3: Top-Level Calls, 2026-12-04
+
+Status: implemented on `dev` and awaiting independent review. Base `9efeee9`.
+The concurrent commits `7e4fdeb`, `5ff7672` and `a7ab87f` touch only Plan 032,
+ADR 027 and the ADR register. Toolchain: Zig 0.17.1 (`.zigversion`),
+`kotlinc-jvm 2.4.21` (`./scripts/check-kotlin-release.sh`: pinned and local
+2.4.21).
+
+### What changed
+
+- **Rule 2 resolver.** `kotlin_types.Resolver.resolveCall` answers each bare
+  call name written in a top-level function of a unit in an explicit closed
+  root, before the frontend runs. It runs in this order:
+  1. **Root closure.** The rule 1 verdict applies.
+  2. **Explicit import.** If an import binds the written name, only that
+     import is consulted, at its package and original name. An ambiguous import,
+     a package the root does not declare, or a path whose parent is a top-level
+     type of the root (a possible member import) stays unresolved.
+  3. **Same package.** Otherwise the reader's package is consulted. No match
+     gives the wildcard reason or the library reason.
+
+  `Scope.lookupCallable` counts every top-level declaration a bare call can
+  reach: functions, properties, extensions, unclassified declarations, and the
+  constructor or `invoke` entry each classifier and type alias already records
+  in the inventory. Exactly one eligible function is admitted: public or
+  internal, unannotated, no value or type parameters, not `suspend`, `expect`,
+  `actual` or `external`. Every other match keeps a specific reason. A reader
+  unit gets `.local` with the selected function's name. Any other unit gets
+  `.external` on its current `frontend.kotlin` definition, with a provider
+  dependency.
+- **Hints.** Every call lookup records a name hint (`scope/package/name`).
+  A unit with any top-level call query registers as a reader of its root, even
+  without a signature type. The existing `top_callable`, `top_type` and
+  `package_surface` aspects wake those readers. No new aspect kind was needed.
+- **Frontend.** `Context` gains `calls`. In a covered top-level function of a
+  scoped unit, `resolveTopLevelCall` admits only a bare call directly in the
+  body. Explicit type arguments, a trailing lambda, value arguments, a local
+  binding of the name (parameters and local functions included) and nested
+  callables keep their own reasons. The context is consulted only after those
+  checks. A local answer is found by the selected name, never the spelling, so
+  an alias of a same-file function cannot pick the function named like the
+  alias. Outside a root, every top-level call keeps the ADR 017 reason.
+  `capabilities` describes rule 2.
+
+Files: `src/frontends/{kotlin,kotlin_scope,kotlin_types,root}.zig`,
+`src/mcp/root.zig`, `tests/vertical_slice_test.zig`, `MEMORY.md`.
+
+### Wildcard imports: interpretation
+
+ADR 023 rule 2 lists wildcard imports among the rejections, in the same terms
+rule 1 uses. The accepted Stage 2 resolver rejects a name only a wildcard
+import could supply, and admits a same-package or explicitly imported
+declaration beside a wildcard import (G02). Stage 3 applies the same reading
+to calls. Star imports rank below the package level, and a package level with
+an applicable candidate ends resolution. Compiler evidence:
+
+- the probe `fun viaWildcard() = pick()` in package `app` with
+  `import other.*`, where both `app` and `other` declare `pick()`, compiles to
+  `invokestatic app/PickKt.pick`;
+- in `kotlin-simple-json`, `JsonBooleanParser.kt` imports `parser.base.*` and
+  its same-file calls compile to `invokestatic jsonTrueParser` and
+  `jsonFalseParser`.
+
+A name no higher level declares stays unresolved with the wildcard reason
+(`r2-neg-wildcard-import`). **This reading needs operator confirmation.** The
+stricter alternative rejects every call in a file with a wildcard import, and
+would turn the two `kotlin-simple-json` same-file facts below into unresolved
+claims.
+
+### Compiler oracle (`kotlinc-jvm 2.4.21`, `javap -c -p`)
+
+- Both fixture compilations compile with exit 0. The only warning is the
+  existing `this cast can never succeed` at `Callers.kt:134`. All 15 rule 2
+  labels reproduce their Stage 0 bytecode: six `invokestatic` positives, and
+  nine negatives that compile to `Function0.invoke`, `$default`, a vararg
+  `([I)`, the zero-parameter overload, the function beside a same-name
+  property, `CompCtor.<init>`, the same-package fallback past `HIDDEN`, a call
+  inside a lambda, and the wildcard-imported `top`.
+- `main` in each compilation makes 13 (A) and 2 (B) zero-argument calls to
+  same-package functions. All compile to `invokestatic sample/app/CallersKt.*`
+  or `WildcardCallersKt.*`, and all 15 are rule 2 facts.
+- Additional Stage 3 probes:
+  - same-package beats wildcard (above);
+  - a same-file callee and recursion (`invokestatic helper`, `recurse`);
+  - a same-package `println()` beats `kotlin.io.println`;
+  - a same-package `object invoked` with `operator fun invoke()` takes
+    `invoked()` (`invokevirtual app/invoked.invoke`), which is why
+    classifiers stay blockers;
+  - a default-package cross-file call (`invokestatic AKt.defaultTop`);
+  - `import app.helper as h` in a file that also declares `fun h()` selects
+    `helper`, both with and without `fun h()` (`invokestatic helper`).
+
+### Tests
+
+- `vertical_slice_test.zig`:
+  - "Kotlin rule 2 top-level calls agree with every compiler-labeled fixture
+    query" checks all 15 rule 2 labels: target path, role, name and line, or
+    the designator and the reason fragment. It also checks each root's provider
+    dependency, isolation from the other root, and the incoming `CALLS` of
+    `top` per compilation. The rule 1 label check now shares the
+    `KotlinLabeledFixture` helper.
+  - "Kotlin top-level calls match a fresh index across provider, competitor,
+    closure, import and root edits" compares every current Kotlin `CALLS` and
+    `REFERENCES` claim with a fresh index after each step. The reader writes no
+    signature type, so only rule 2 registers it. The steps are:
+    - a provider body edit, with the provider's identity preserved;
+    - three competitors added and removed: a property in another file, an
+      overload beside the provider, and an `object` of the name;
+    - three provider shapes, each restored: a parameter, `HIDDEN`, and
+      `private`;
+    - a provider that does not parse, then its repair;
+    - a provider renamed away and back, which only the name hint can wake;
+    - removal and re-addition;
+    - a move to the other root and back;
+    - the same-file target moved to another file and back;
+    - a local binding over the import, a wildcard-only name, and a
+      same-package name beside a wildcard import;
+    - an unscoped caller.
+  - "a Kotlin provider edit in one closed root reanalyzes no top-level caller
+    of the other" counts frontend invocations. The positive control is 2 in
+    root `a`; the same change in `b` is also 2, with `a`'s caller untouched.
+  - "a Kotlin import alias resolves a top-level call to the selected function
+    in the reader's file or another, as a fresh index does" covers the four
+    alias states probed above.
+  - "Kotlin closed roots isolate compilations…" now expects the baseline's
+    call facts plus 21 and an unchanged call count.
+  - `expectKotlinParity` compares both relationship kinds, current claims
+    only. An incremental index keeps the claims of a unit whose new contents
+    fail to parse and marks them stale; a fresh index never saw them. Each
+    stale claim must belong to a unit whose analysis is not current. A rule 1
+    `REFERENCES` claim of a broken provider showed this difference first.
+- `kotlin.zig` "Kotlin top-level calls take a context answer only for a bare
+  zero-argument call in the function body" covers explicit type arguments, a
+  trailing lambda, value arguments, a lambda, a local function, a function-typed
+  parameter, a same-unit target, an unsettled name, and a method under ADR 017.
+  Without a context, every case keeps the ADR 017 reason.
+- `frontends/root.zig`: the `checkAllAllocationFailures` probe now also runs
+  two call lookups, one imported and one same-file.
+- `mcp/root.zig`: `KotlinRootsTree` gains `comp_a/src/Caller.kt`, whose rule 2
+  fact the change withdraws, in both recovery modes. A new positive control
+  checks that the tree starts with the rule 1 and rule 2 cross-file facts.
+- Mutation checks, each run and reverted:
+
+  | Mutation | Failing tests |
+  | --- | --- |
+  | no call name hint | parity |
+  | scope reader only with type queries | parity, fixture count |
+  | package level before the explicit import | labels, fixture count |
+  | eligibility ignored | labels, parity, isolation, fixture count |
+  | local bindings ignored | labels, parity, fixture count |
+  | local answer looked up by the spelling | alias |
+
+### Live MCP on the fixture
+
+ReleaseSafe `semidx-mcp --root <copy of fixtures/kotlin-cross-file>
+--kotlin-closed-root compilation_a --kotlin-closed-root compilation_b`, driven
+over stdio. A fresh process on the same files is compared at every state by
+every Kotlin definition's outgoing `CALLS` (target path, name and line,
+resolution and reason, freshness, evidence position).
+
+- **Options omitted vs enabled.** Both report the same
+  `source_state_id = 49712fa56f0c6156…`, 10/10 units `current`, 119
+  definitions and 130 calls. Without the option: 259 facts, 130 unresolved,
+  0 call facts. With it: 396 facts, 214 unresolved, 21 call facts.
+- **Outgoing.** In both compilations `rule2ImportAlias -> Library.kt:top`
+  (A line 65, B line 7) and `rule2SamePackage -> Peer.kt:peerTop` (line 7).
+- **Incoming.** `top` and `peerTop` each have one incoming fact per
+  compilation, from that compilation's `Callers.kt`. `rule2SamePackage` has one
+  from `Main.kt:main`.
+- **Competing declaration.** `val top: () -> String` added to
+  `compilation_a/src/sample/lib/Compete.kt`:
+  - `work()` becomes `unresolved: more than one top-level Kotlin declaration in
+    the package uses this name`;
+  - incoming `top` in A drops to none, and B keeps its fact;
+  - removing it restores 21 facts.
+- **Broken provider.** `compilation_a/.../Peer.kt` no longer parses:
+  - root A opens, and every A call is `unresolved: a unit of the explicit
+    Kotlin closed root is pending or stale…`;
+  - B keeps its 4 facts;
+  - the repair restores 21.
+- All five states matched the fresh process. Each process exited 0 with no
+  trailing stdout.
+
+### Real project: `y9san9/kotlin-simple-json` (rule 2)
+
+- **Pin and audit.** Commit `bc25b4548c9da0d655fe8ac1001321aa85bf1ad2`, MIT,
+  35 `.kt` and 0 `.java` files. Closed root `src/main/kotlin`, packages
+  `parser`, `parser.base`, `parser.dsl`, `ast` and the default package
+  (`Main.kt`). `build.gradle.kts` applies `kotlin("jvm") 1.8.21` and
+  `application` and declares no dependency. Neither plugin is a compiler
+  plugin. No third-party file was added to this workspace.
+- **Evidence compilation.** `kotlinc-jvm -no-reflect -d <out> @<all 35 files>`
+  with 2.4.21 exits 0, without warnings, and writes 54 classes.
+- **MCP.** The option omitted and enabled give the same `source_state_id
+  6ae0f4aa…`, 35/35 units `current`, no `analysis_failed`, 50 definitions and
+  166 calls. Call facts go from 0 to 7. The first sync analyzes 58 times for
+  35 units with the option and 35 times without it.
+- **Labels.** These cover every bare zero-argument call naming one of the
+  project's own top-level functions. Paths are relative to `src/main/kotlin`.
+
+  | ID | Caller (`path:line`) | Callee | Outcome | Oracle |
+  | --- | --- | --- | --- | --- |
+  | K01–K02 | `parser/JsonBooleanParser.kt:8` `jsonBooleanParser` | `jsonTrueParser`, `jsonFalseParser` (same file, beside `import parser.base.*`) | `fact` -> lines 10, 11 | `invokestatic jsonTrueParser`, `jsonFalseParser` |
+  | K03–K07 | `parser/JsonPrimitiveParser.kt:7` `jsonPrimitiveParser` | `jsonNullParser`, `jsonBooleanParser`, `jsonFloatParser`, `jsonIntegerParser`, `jsonStringParser` (same package) | `fact` -> each provider file | `invokestatic parser/Json*ParserKt.*` |
+  | K08 | `Main.kt:12` `main` | `jsonNodeParser()` | `unresolved`: declares value parameters | `jsonNodeParser$default` |
+  | K09–K15 | `JsonArrayParser`, `JsonObjectParser`, `JsonStringParser` | `commaConsumer` ×2, `pairParser`, `specialCharacters`, `unescapedString`, `unicodeCharacter`, `jsonNodeParser` | `unresolved`: inside a lambda | (not needed for a fallback) |
+
+  Rule 2 admits 7 of 7 occurrences in its scope with no incorrect target:
+  2 same-file and 5 cross-file. Six eligible callees are reached only from
+  lambdas (`parser { … }`), which rule 2 excludes. They are recorded as a
+  coverage gap for Stage 5.
+- With the option, 21 trailing-lambda calls and 13 value-argument calls also
+  change their reason from ADR 017's member-receiver wording to the rule 2
+  guard, still unresolved.
+
+### Verification
+
+- `./scripts/check-zig-version.sh`: Zig 0.17.1 matches.
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test --summary all` before the change: 23/23 steps.
+- `zig build test test-mcp preview-gate --summary all` with a cold
+  `ZIG_LOCAL_CACHE_DIR`: exit 0, 38/38 steps, 483/485 tests passed (2
+  skipped).
+  - `preview-gate`: 48 hard passes, no failures.
+  - Dogfood recovery over 118 units: 32 one-shot failure points with 28
+    rebuilds, and 32 sticky failure points with 28 rebuilds.
+- `./scripts/check-plan-status.sh`: no drift. `./scripts/check-register-status.sh`:
+  no drift.
+
+### Residual scope and risk
+
+- **Conservative outcomes.** These remain unresolved:
+  - a private same-file callee;
+  - a call inside a lambda, local function or annotation;
+  - a callee with default or vararg parameters;
+  - any name shared with a property, classifier, type alias or extension of
+    the selected level.
+- **Wildcard reading.** It awaits operator confirmation; see above.
+- **Not started:** Stage 4.

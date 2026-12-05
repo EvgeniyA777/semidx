@@ -732,6 +732,55 @@ pub const Scope = struct {
         return if (found) |match| .{ .unique = match } else .none;
     }
 
+    pub const CallableMatch = struct {
+        unit: model.SourceUnitId,
+        callable: *const TopLevelCallable,
+        package: []const u8,
+    };
+
+    pub const CallableLookup = union(enum) {
+        unique: CallableMatch,
+        none,
+        /// More than one top-level declaration a bare call of the name can
+        /// reach: functions, properties, classifiers, type aliases, extensions
+        /// or unclassified declarations.
+        competing,
+        /// A unit of the package cannot establish all of its declarations.
+        package_open: model.SourceUnitId,
+    };
+
+    /// The top-level declarations of `name` in `package` within one root that
+    /// a bare call `name()` can reach (ADR 023 rule 2). Every classifier and
+    /// type alias also has an entry here, for its constructor or `invoke`
+    /// operator. The caller establishes the root's closure first.
+    pub fn lookupCallable(
+        self: *const Scope,
+        graph: *const Graph,
+        scope_id: ScopeId,
+        package: []const u8,
+        name: []const u8,
+    ) CallableLookup {
+        if (scope_id >= self.scope_units.len) return .none;
+        var found: ?CallableMatch = null;
+        var count: usize = 0;
+        var opener: ?model.SourceUnitId = null;
+        for (self.scope_units[scope_id].items) |uid| {
+            const rec = graph.unit(uid) orelse continue;
+            if (!rec.isLive() or rec.language != .kotlin) continue;
+            const inv = self.inventories.getPtr(uid) orelse continue;
+            if (!std.mem.eql(u8, inv.package, package)) continue;
+            if (inv.opens_package and lessOptionalUnit(uid, opener)) opener = uid;
+            for (inv.callables) |*c| {
+                if (!std.mem.eql(u8, c.name, name)) continue;
+                count += 1;
+                found = .{ .unit = uid, .callable = c, .package = inv.package };
+            }
+        }
+        if (opener) |uid| return .{ .package_open = uid };
+        if (count > 1) return .competing;
+        return if (found) |match| .{ .unique = match } else .none;
+    }
+
     /// Whether any live Kotlin unit of the root declares `package`.
     pub fn declaresPackage(
         self: *const Scope,

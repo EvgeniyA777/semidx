@@ -5963,13 +5963,25 @@ fn kotlinScopeOomProbe(
     try testing.expectEqual(@as(usize, 1), member_aspects);
     try testing.expectEqual(@as(usize, 3), chain_aspects);
 
-    // The rule 1 lookups a reader's analysis makes, hints included.
+    // The rule 1 and rule 2 lookups a reader's analysis makes, hints
+    // included. The graph holds no definition, so the imported function is
+    // found and then refused as no current graph definition.
     {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const context = try kotlin_types.Resolver.context(&scope, graph, 0, units[1], trees[1].root(), sources[1], scratch.allocator());
         try testing.expect(context.scoped);
         try testing.expectEqual(@as(usize, 4), context.types.len);
+        try testing.expectEqual(@as(usize, 2), context.calls.len);
+        for (context.calls) |call| {
+            if (std.mem.eql(u8, call.name, "helper")) {
+                try testing.expectEqualStrings("helper", call.answer.local);
+            } else {
+                try testing.expectEqualStrings("go", call.name);
+                try testing.expect(std.mem.indexOf(u8, call.answer.unresolved, "not a current graph definition") != null);
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), (try scope.readersOfName(0, "sample", "top", gpa)).len);
     }
 
     try scope.moveUnit(units[1], .kotlin, "mod_b/Reader.kt");
@@ -5994,10 +6006,14 @@ test "Kotlin closed-root bookkeeping that fails at any allocation leaks nothing"
         ,
         \\package sample
         \\import sample.Token as Alias
+        \\import sample.top as go
         \\fun read(t: Alias, p: Token?): Token = p!!
         \\class Sub : Token() {
         \\    fun keep(x: Alias): Nested? = null
         \\}
+        \\fun call() = go()
+        \\fun local() = helper()
+        \\fun helper() = 1
         \\
         ,
     };

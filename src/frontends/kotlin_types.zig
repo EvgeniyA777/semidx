@@ -1,12 +1,13 @@
-//! ADR 023 rule 1: settles the simple written signature types of one Kotlin
-//! unit of an explicit closed JVM root against the root's declaration
-//! projection and current graph definitions.
+//! ADR 023 rules 1 and 2: settles the simple written signature types and the
+//! bare top-level call names of one Kotlin unit of an explicit closed JVM
+//! root against the root's declaration projection and current graph
+//! definitions.
 //!
-//! The frontend settles what its own syntax shadows (type parameters, and the
-//! classifiers a type and its companion declare); everything else is answered
-//! here, before the frontend runs. Every lookup is recorded as a reader hint
-//! first, because the reader that most needs waking is the one whose lookup
-//! finds nothing today.
+//! The frontend settles what its own syntax shadows (type parameters, the
+//! classifiers a type and its companion declare, and a caller's local
+//! bindings); everything else is answered here, before the frontend runs.
+//! Every lookup is recorded as a reader hint first, because the reader that
+//! most needs waking is the one whose lookup finds nothing today.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -22,6 +23,7 @@ const kotlin_scope = @import("kotlin_scope.zig");
 const Scope = kotlin_scope.Scope;
 
 const provider_reason = "Kotlin signature type provider in the explicit closed JVM root (ADR 023 rule 1)";
+const call_provider_reason = "Kotlin top-level function provider in the explicit closed JVM root (ADR 023 rule 2)";
 
 /// How many superclass declarations one chain walk reads before giving up.
 const max_chain_steps = 32;
@@ -51,7 +53,8 @@ pub const Resolver = struct {
         const inventory = scope.inventoryOf(reader) orelse return .empty;
         if (!inventory.parse_clean or root.hasError()) return .empty;
         const queries = try kotlin.signatureTypeQueries(allocator, root, source);
-        if (queries.len == 0) return .{ .scoped = true };
+        const call_queries = try kotlin.topLevelCallQueries(allocator, root, source);
+        if (queries.len == 0 and call_queries.len == 0) return .{ .scoped = true };
         // Any change to the root's closure or membership can change an
         // answer, so the reader is woken for every one of them.
         try scope.noteScopeReader(scope_id, reader);
@@ -75,9 +78,14 @@ pub const Resolver = struct {
                 .answer = try resolver.resolve(query.owner, query.name),
             };
         }
+        const call_answers = try allocator.alloc(kotlin.CallResolution, call_queries.len);
+        for (call_queries, call_answers) |name, *answer| {
+            answer.* = .{ .name = name, .answer = try resolver.resolveCall(name) };
+        }
         return .{
             .scoped = true,
             .types = answers,
+            .calls = call_answers,
             .dependencies = resolver.dependencies.items,
         };
     }
@@ -151,7 +159,7 @@ pub const Resolver = struct {
                 // Keep the declaration the lookup selected: the written name
                 // may be an alias that another type of the unit also bears.
                 if (match.unit == self.reader) return .{ .local = try self.allocator.dupe(u8, match.type.name) };
-                const entity = try self.graphDefinition(match.unit, match.type) orelse
+                const entity = try self.graphDefinition(match.unit, @tagName(match.type.kind), match.type.name) orelse
                     return .{ .unresolved = "the Kotlin provider declaration is not a current graph definition" };
                 try self.depend(match.unit, provider_reason);
                 return .{ .external = .{ .entity = entity, .provider = match.unit } };
@@ -159,12 +167,76 @@ pub const Resolver = struct {
         }
     }
 
+    /// ADR 023 rule 2: the top-level function a bare call `name()` in a
+    /// top-level function of the reader selects, once the frontend has ruled
+    /// out the call's syntax and the caller's local bindings. An explicit
+    /// import of the written name is the only level consulted when there is
+    /// one; otherwise the reader's package is. Lower levels (wildcard imports,
+    /// the Kotlin/JVM library and the JDK) are never selected.
+    pub fn resolveCall(self: *Resolver, name: []const u8) !kotlin.CallAnswer {
+        if (self.closure != .closed) return .{ .unresolved = closureReason(self.closure) };
+
+        const bound = self.imports.binding(name) catch
+            return .{ .unresolved = "more than one explicit Kotlin import introduces this name" };
+        if (bound) |binding| {
+            const found = try self.lookupCallable(binding.package, binding.original);
+            if (!self.scope.declaresPackage(self.graph, self.scope_id, binding.package)) {
+                return .{ .unresolved = "the explicit Kotlin import names a declaration outside the closed root" };
+            }
+            // `a.Obj.f` reads as package `a.Obj`, so an import path whose
+            // parent is a top-level type of the root may name a member.
+            if (binding.package.len > 0) {
+                const dot = std.mem.lastIndexOfScalar(u8, binding.package, '.');
+                const parent_package = if (dot) |at| binding.package[0..at] else "";
+                const parent_name = if (dot) |at| binding.package[at + 1 ..] else binding.package;
+                if (try self.lookup(parent_package, parent_name) != .none) {
+                    return .{ .unresolved = "the explicit Kotlin import may name a member of a top-level type" };
+                }
+            }
+            return switch (found) {
+                .none => .{ .unresolved = "the explicitly imported Kotlin package declares no top-level function of this name in the closed root" },
+                else => self.admitCall(found),
+            };
+        }
+
+        const found = try self.lookupCallable(self.reader_inventory.package, name);
+        return switch (found) {
+            .none => .{ .unresolved = if (self.imports.wildcard)
+                "a Kotlin wildcard import may supply this name"
+            else
+                "no top-level Kotlin function of this name in the closed root's package; the Kotlin/JVM library or the JDK may supply it" },
+            else => self.admitCall(found),
+        };
+    }
+
+    fn lookupCallable(self: *Resolver, package: []const u8, name: []const u8) !Scope.CallableLookup {
+        try self.hint(package, name);
+        return self.scope.lookupCallable(self.graph, self.scope_id, package, name);
+    }
+
+    fn admitCall(self: *Resolver, found: Scope.CallableLookup) !kotlin.CallAnswer {
+        switch (found) {
+            .none => unreachable,
+            .competing => return .{ .unresolved = "more than one top-level Kotlin declaration in the package uses this name" },
+            .package_open => return .{ .unresolved = "a unit of the Kotlin package has a declaration whose name could not be recovered" },
+            .unique => |match| {
+                if (!match.callable.eligible) return .{ .unresolved = ineligibleCallReason(match.callable) };
+                if (match.unit == self.reader) return .{ .local = try self.allocator.dupe(u8, match.callable.name) };
+                const entity = try self.graphDefinition(match.unit, "function", match.callable.name) orelse
+                    return .{ .unresolved = "the Kotlin provider declaration is not a current graph definition" };
+                try self.depend(match.unit, call_provider_reason);
+                return .{ .external = .{ .entity = entity, .provider = match.unit } };
+            },
+        }
+    }
+
     /// The live, current top-level definition the Kotlin frontend recorded
-    /// for `declared` in `unit`.
+    /// with `role` and `declared` name in `unit`.
     fn graphDefinition(
         self: *Resolver,
         unit: model.SourceUnitId,
-        declared: *const kotlin_scope.TopLevelType,
+        role: []const u8,
+        declared: []const u8,
     ) !?model.EntityId {
         var definitions: std.ArrayList(model.EntityId) = .empty;
         try self.graph.definitionsInUnit(unit, &definitions, self.allocator);
@@ -173,9 +245,9 @@ pub const Resolver = struct {
             const entity = self.graph.entity(id).?;
             if (entity.identity.language != .kotlin) continue;
             if (entity.identity.container_path.len != 0) continue;
-            if (!std.mem.eql(u8, entity.identity.role, @tagName(declared.kind))) continue;
+            if (!std.mem.eql(u8, entity.identity.role, role)) continue;
             const name = entity.identity.name orelse continue;
-            if (!std.mem.eql(u8, name, declared.name)) continue;
+            if (!std.mem.eql(u8, name, declared)) continue;
             const fact = self.graph.currentDefinitionFact(id) orelse continue;
             if (!std.mem.eql(u8, fact.producer.name, kotlin.capabilities.producer.name)) continue;
             if (found != null) return null;
@@ -260,6 +332,29 @@ fn closureReason(blocker: kotlin_scope.ClosureBlocker) []const u8 {
         .java_input => "Java source inside the explicit Kotlin closed root may declare this name",
         .pending_or_stale_unit => "a unit of the explicit Kotlin closed root is pending or stale and may conceal a declaration",
         .unclosed_unit => "a unit of the explicit Kotlin closed root has an incomplete declaration inventory",
+    };
+}
+
+fn ineligibleCallReason(declared: *const kotlin_scope.TopLevelCallable) []const u8 {
+    return switch (declared.kind) {
+        .property => "a top-level Kotlin property of this name competes, and its value may be invoked",
+        .constructor => "the Kotlin name is a classifier, whose constructor or invoke operator rule 2 does not cover",
+        .type_alias => "the Kotlin name is a type alias, which rule 2 does not follow",
+        .extension => "the Kotlin name is a top-level extension, which rule 2 does not cover",
+        .unclassified => "the Kotlin name is declared by a construct outside the covered declaration slice",
+        .function => if (declared.has_value_params)
+            "the Kotlin top-level function declares value parameters"
+        else if (declared.has_type_params)
+            "the Kotlin top-level function declares type parameters"
+        else if (declared.is_suspend)
+            "the Kotlin top-level function is suspend"
+        else switch (declared.visibility) {
+            .private, .protected => "the Kotlin top-level function is not public or internal",
+            .public, .internal => if (declared.annotated)
+                "the Kotlin top-level function is annotated"
+            else
+                "the Kotlin top-level function is outside the covered declaration slice",
+        },
     };
 }
 

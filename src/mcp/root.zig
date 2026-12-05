@@ -2467,7 +2467,9 @@ const SmallTree = struct {
 /// Two disjoint Kotlin closed roots and units outside them, changed by every
 /// kind of mutation a refresh performs inside the roots: a provider edit, a
 /// reader moved to the other root, a removal, a broken addition, and a Java
-/// input.
+/// input. Before the change, `Reader.kt` has a cross-file rule 1 type fact and
+/// `Caller.kt` a cross-file rule 2 call fact on `work`; the change withdraws
+/// both.
 ///
 /// The Java package `demo` exists before the change, in `outside/`. A refresh
 /// that introduces a new Java package crashes the rebuild after an allocation
@@ -2484,6 +2486,7 @@ const KotlinRootsTree = struct {
         .{ "comp_a/src/Provider.kt", "package demo\nclass Token {\n    fun value(): String = \"a\"\n}\nfun work() {}\n" },
         .{ "comp_a/src/Reader.kt", "package demo\nfun read(t: Token): String = t.value()\n" },
         .{ "comp_a/src/Gone.kt", "package demo\nfun gone() {}\n" },
+        .{ "comp_a/src/Caller.kt", "package demo\nfun call() = work()\n" },
         .{ "comp_b/src/Other.kt", "package demo\nclass Token\nfun work() {}\n" },
         .{ "outside/Plain.kt", "fun plain() {}\n" },
         .{ "outside/Legacy.java", "package demo;\nclass Legacy {}\n" },
@@ -2491,11 +2494,12 @@ const KotlinRootsTree = struct {
     const after = [_][2][]const u8{
         .{ "comp_a/src/Provider.kt", "package demo\nclass Token {\n    fun value(): String = \"a\"\n    fun extra() {}\n}\nfun work(x: Int) {}\n" },
         .{ "comp_b/src/Reader.kt", before[1][1] },
-        .{ "comp_b/src/Other.kt", before[3][1] },
+        .{ "comp_a/src/Caller.kt", before[3][1] },
+        .{ "comp_b/src/Other.kt", before[4][1] },
         .{ "comp_b/src/Broken.kt", "package demo\nclass Broken {\n" },
         .{ "comp_a/src/Interop.java", "package demo;\nclass Interop {}\n" },
-        .{ "outside/Plain.kt", before[4][1] },
-        .{ "outside/Legacy.java", before[5][1] },
+        .{ "outside/Plain.kt", before[5][1] },
+        .{ "outside/Legacy.java", before[6][1] },
     };
 
     fn write(_: KotlinRootsTree, dir: std.Io.Dir, version: TreeVersion) !void {
@@ -2761,6 +2765,33 @@ test "with Kotlin closed roots, a refresh that fails at any allocation publishes
 
 test "with Kotlin closed roots, when rebuilding after a failed refresh also fails, the next refresh rebuilds and converges" {
     _ = try expectRecovery(KotlinRootsTree{}, .every, true);
+}
+
+test "the Kotlin closed-root recovery tree starts with a cross-file rule 1 type fact and rule 2 call fact" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(test_io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try (KotlinRootsTree{}).write(tmp.dir, .before);
+    var log: Writer.Allocating = .init(testing.allocator);
+    defer log.deinit();
+    var server = try Server.init(testing.allocator, test_io, treeOptions(KotlinRootsTree{}, root), &log.writer, null);
+    defer server.deinit();
+    const snapshot = &server.snapshot;
+
+    const expectations = [_]struct { path: []const u8, from: []const u8, kind: model.RelationshipKind, target: []const u8 }{
+        .{ .path = "comp_a/src/Reader.kt", .from = "read", .kind = .references, .target = "Token" },
+        .{ .path = "comp_a/src/Caller.kt", .from = "call", .kind = .calls, .target = "work" },
+    };
+    for (expectations) |expected| {
+        const from = snapshot.findDefinition(expected.path, expected.from).?;
+        var claims = snapshot.relationships(.{ .kind = expected.kind, .source = from.id, .resolution = .fact });
+        const claim = claims.next().?;
+        const target = snapshot.entityById(claim.relationship().?.target.entity).?;
+        try testing.expectEqualStrings(expected.target, target.identity.name.?);
+        try testing.expectEqualStrings("comp_a/src/Provider.kt", snapshot.unit(target.identity.scope.unit).?.path);
+        try testing.expect(claims.next() == null);
+    }
 }
 
 /// A copy of the source units a scan of this repository finds, byte for byte,
