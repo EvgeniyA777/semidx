@@ -170,12 +170,16 @@ documents that own history, rationale, and evidence.
   ([matrix](docs/spec/capability_matrix.md#kotlin);
   [P1 closure](docs/reports/020_minimal_kotlin_frontend_progress.md#receiver-refinement-p1-closure-2026-12-03)).
   With the opt-in `--kotlin-closed-root` ([Plan 026](docs/plans/026_kotlin_cross_file_symbols_within_explicit_jvm_roots.md),
-  Stage 3 accepted), `T` and `T?` signature types of covered callables
-  also gain `REFERENCES` to top-level classifiers of the same root under
+  Stage 3 accepted, Stage 4 awaiting review), `T` and `T?` signature types of
+  covered callables also gain `REFERENCES` to top-level classifiers of the same
+  root under
   [ADR 023](docs/adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md)
-  rule 1, and a bare zero-argument `f()` in a top-level function gains `CALLS`
+  rule 1, a bare zero-argument `f()` in a top-level function gains `CALLS`
   to the one eligible top-level function its explicit import or package selects
-  (rule 2); calls on typed parameters (rule 3) are not enabled yet.
+  (rule 2), and a zero-argument `r.m()` on a parameter written with a simple
+  non-null type gains `CALLS` to the one eligible member of the ordinary final
+  class that type selects (rule 3), only while no read of a parameter and no
+  call precedes it on any path.
 - Swift covers top-level types, protocols, and functions plus direct methods; a
   call is a fact only inside a closed `private`/`fileprivate` class or struct
   with no possible macro attribute on any member, under ADR 018's six

@@ -1740,3 +1740,186 @@ scale case. All three preview profiles and the separate 32 one-shot plus
 
 **Decision: Stage 3 accepted at `6658a4f` after two fix cycles.** No blocking
 finding remains. Stage 4 is the next stage of Plan 026.
+
+## Stage 4: Calls On Explicitly Typed Parameters, 2026-12-05
+
+Status: implemented on `dev` and awaiting independent review. Base `fe63831`.
+The concurrent commit `b338d28` touches only `README.md`. Toolchain: Zig
+0.17.1 (`.zigversion`), `kotlinc-jvm 2.4.21`
+(`./scripts/check-kotlin-release.sh`: pinned and local 2.4.21).
+
+### What changed
+
+- **Rule 3 resolver.** `kotlin_types.Resolver.resolveReceiverCall` answers a
+  query `(type name, member)` for a call `r.m()`:
+  1. The written type is looked up exactly as rule 1 does for a top-level
+     function, through `select` and `admit`. `resolve` now delegates to the
+     same two steps, so the two rules cannot drift. Any rule 1 reason is
+     returned unchanged.
+  2. The reader is recorded under the member key `scope/package/type/member`
+     (`noteMemberReader`) before any shape check.
+  3. The type must be a class whose inventory marks it an ordinary final
+     class: complete member surface, no supertypes, companion or nested
+     classifier, and none of `open`, `abstract`, `sealed`, `data`, `value`,
+     `inline`, `inner`, `expect`, `actual` or `external`. Each refusal names
+     its cause.
+  4. Exactly one direct member may use the name, and it must be an eligible
+     method: public or internal, unannotated, no value or type parameters, not
+     `suspend`. A property, member extension, unclassified member or second
+     declaration of the name keeps the call unresolved.
+  5. A class in the reader's unit gives `.local` with the declared class and
+     member names. Any other unit gives `.external` on the member's current
+     `frontend.kotlin` definition (`container_path = [type]`, role `method`),
+     with a provider dependency.
+- **Frontend.**
+  - `ReceiverParams` admits a parameter of a covered top-level function as a
+    receiver when its type is a non-null `user_type` with one simple name. The
+    parameter also needs no modifier or annotation (so no `vararg`), must not
+    be a type parameter of the function, and no other binding in the
+    declaration may use its name. A function with any default parameter value
+    admits none, because the default is evaluated before the body.
+  - `Callee` keeps the receiver name of `r.m` written with a plain `.`. A
+    receiver call is considered only directly in the body: not nested, not in
+    an annotation, and not with type arguments, a trailing lambda or value
+    arguments.
+  - The ADR 017 flow walk that proves `this` unrefined now also proves the
+    parameters unrefined in such a function. In a top-level function the
+    parameters are not safe locals, so any read of a parameter ends the proof:
+    `r == other`, `r as T`, `f(r)` and the receiver of an earlier `r.m()`. So
+    does every bare call, including one rule 2 settled, and every construct
+    the walk already treats as refining. A refined call keeps "the Kotlin
+    parameter receiver may be refined or read before this call".
+  - `receiverCallQueries` runs the same walk in a collecting mode. A scratch
+    batch is discarded, and a query is recorded exactly where the emitting
+    walk reads an answer. The walk's control flow never depends on an answer,
+    because a settled rule 2 call ends the proof as an unresolved one does and
+    a settled receiver call is walked as the unresolved navigation it replaces.
+    So the query set is exactly the set of consulted calls.
+  - `MethodIndex` maps the covered methods of the unit's own types to their
+    indexes for `.local` answers. The types are analyzed before the file
+    scope.
+  - `capabilities.coverage_note` describes rule 3.
+
+Files: `src/frontends/{kotlin,kotlin_types,root}.zig`,
+`tests/vertical_slice_test.zig`, `MEMORY.md`.
+
+### Compiler oracle (`kotlinc-jvm 2.4.21`, `javap -c -p`)
+
+- The 24 Stage 0 rule 3 labels are unchanged. Their bytecode was recorded in
+  the [oracle table](#compiler-oracle-table-kotlinc-jvm-2421--javap--c--p).
+- An additional probe compiled `t.value()` on a parameter of another file's
+  final `lib.Token` to `invokevirtual lib/Token.value`, and `l.ping()` on a
+  final class declared in the caller's own file to `invokevirtual
+  app/Local.ping`.
+- The same probe also compiles `t.first() + t.second()` and `helper(); return
+  t.value()` to `invokevirtual` of the written `Token` members. Rule 3 leaves
+  the second call and the call after `helper()` unresolved. Both are
+  conservative outcomes of the proof above, not compiler disagreements.
+
+### Tests
+
+- `vertical_slice_test.zig`:
+  - "Kotlin rule 3 calls on typed parameters agree with every compiler-labeled
+    fixture query" checks all 24 labels. The fixture check now also compares
+    a member target's container. It checks the target path, role, container,
+    name and line of the 6 positives, and the designator and reason fragment
+    of the 18 negatives. It also checks each compilation's provider dependency
+    and isolation, and the single incoming typed-parameter call of each
+    compilation's `Token.value`.
+  - "Kotlin calls on typed parameters match a fresh index across member,
+    class, closure and root edits" compares every current Kotlin `CALLS` claim
+    with a fresh index after each step:
+    - a member body edit, which preserves the member's identity;
+    - ten same-file provider edits, each undone: a competing property, an
+      overload, `private`, `HIDDEN`, a default parameter, a rename, `open`, a
+      companion, a supertype, and the class turned into an interface;
+    - the reader's own class losing its member;
+    - the reader refining its parameter;
+    - a provider parse break and repair;
+    - removal and re-addition;
+    - a move into the other root, where it competes, and back.
+  - "a Kotlin member edit in one closed root reanalyzes no typed-parameter
+    caller of the other" counts 2 frontend invocations for a member-only edit
+    in root `b` and checks that root `a`'s reader keeps its fact.
+  - "Kotlin closed roots isolate compilations…" now expects the baseline's
+    call facts plus 29 (23 rule 2, 6 rule 3), with the total call count
+    unchanged.
+- `kotlin.zig` "Kotlin rule 3 asks about and settles a call only on an
+  unrefined typed parameter":
+  - It pins the query set to `Token.value`, `Local.ping`, `Token.first` and
+    `Token.safe` out of 20 cases: nullable, shadowed, generic, `vararg`,
+    annotated and defaulted parameters; cast, equality, second-call,
+    after-call, branch-condition and loop refinement; lambda, type arguments,
+    trailing lambda and value arguments; and an unrefined branch join.
+  - It then answers only those queries, with `helper()` settled under rule 2,
+    and requires that no call on a parameter falls back to "did not settle".
+    It checks the external, local and unresolved answers and every other
+    case's reason.
+  - Without a closed root, the calls keep the ADR 017 reason.
+- `frontends/root.zig`: the `checkAllAllocationFailures` probe now also runs
+  two receiver lookups: one refused at the receiver type, and one settled
+  `.local` with its member hint.
+- Mutation checks, each run with the full `zig build test` and reverted:
+
+  | Mutation | Failing tests |
+  | --- | --- |
+  | parameter reads do not end the proof | rule 3 unit, labels, fixture count |
+  | a rule 2 answer keeps the proof | rule 3 unit |
+  | refinement check removed | rule 3 unit, labels, parity, fixture count |
+  | member eligibility ignored | labels, parity, fixture count |
+  | class shape ignored | labels, parity, fixture count |
+  | competing members ignored | labels, parity |
+  | default values ignored | rule 3 unit |
+  | shadowing ignored | rule 3 unit, labels |
+  | no member hint | **none (survives)** |
+
+  The member hint survives because it is recorded only after rule 1 admitted
+  the receiver type. That type is then the reader's own unit or an external
+  provider with a dependency, so any member or class change already wakes the
+  reader. ADR 023 asks for the owner/member key, so it is kept. No test can
+  currently tell it apart.
+
+### Live MCP on the fixture
+
+ReleaseSafe `semidx-mcp --root <copy of fixtures/kotlin-cross-file>
+--kotlin-closed-root compilation_a --kotlin-closed-root compilation_b`, driven
+over stdio. At every state a fresh process on the same files is compared by
+every Kotlin definition's outgoing `CALLS`, with ids and byte offsets removed.
+
+- **Options omitted vs enabled.** Both report 135 definitions. Without the
+  option there are 0 rule 2 and 0 rule 3 call facts. With it there are 23 rule
+  2 and 6 rule 3 facts out of 134 calls.
+- **Outgoing.** `rule3AliasFinalParam -> Library.kt:value` (line 4) in each
+  compilation, on that compilation's `Library.kt`.
+- **Same-file member edits of `compilation_a/.../Library.kt`.** Each sync
+  analyzed 3 units and invalidated 2:
+  - a body edit of `Token.value` keeps all 6 facts;
+  - adding `fun value(n: Int)` turns A's call into `unresolved: more than one
+    member of the Kotlin receiver class uses this name` while B keeps its fact;
+  - `open class Token` gives the ordinary-final-class reason in A only;
+  - each restore brings back 6 facts.
+- All six states matched the fresh process, and every process exited 0 with
+  no trailing stdout.
+
+### Verification
+
+- `./scripts/check-zig-version.sh`: Zig 0.17.1 matches.
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test test-mcp preview-gate --cache-dir <empty-cache> -j5
+  --summary all`: exit 0, 41/41 steps, 516/518 tests passed. The 2 skips are
+  the expected Debug external-scale and repository-only dogfood cases.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6 steps.
+
+### Residual scope and risk
+
+- **Conservative outcomes.** These remain unresolved although the compiler
+  selects the written member:
+  - a second call on any parameter after the first;
+  - a call after any other call, or after any read of a parameter;
+  - a call in a function with a default parameter value;
+  - a call inside a lambda or local function. Such a call keeps ADR 017's
+    navigation reason, because nested walks carry no rule 3 context.
+- **Unchanged neighbor.** `receiverCallQueries` asks nothing for a unit that
+  `analyze` rejects for a context clause. The older type and call collectors
+  were not changed for that case and were not re-examined here.
+- **Not started:** Stage 5.

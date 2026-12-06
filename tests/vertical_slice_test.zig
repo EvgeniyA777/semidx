@@ -8690,16 +8690,18 @@ test "Kotlin closed roots isolate compilations, inventory declarations and block
     _ = try baseline.applyScan(found);
 
     // ADR 017 member call facts are unchanged. Inside the declared roots, rule
-    // 1 adds signature references, and rule 2 settles 23 bare top-level calls
+    // 1 adds signature references, rule 2 settles 23 bare top-level calls
     // that ADR 017 leaves unresolved: the 8 labeled positives and the 15
     // zero-argument calls `main` makes to same-package functions, each
-    // confirmed by `kotlinc-jvm 2.4.21` (`invokestatic sample/app/CallersKt`).
+    // confirmed by `kotlinc-jvm 2.4.21` (`invokestatic sample/app/CallersKt`),
+    // and rule 3 settles its 6 labeled calls on typed parameters
+    // (`invokevirtual` of the selected member).
     var scoped_snap = try scoped.publish();
     defer scoped_snap.deinit();
     var baseline_snap = try baseline.publish();
     defer baseline_snap.deinit();
     try testing.expectEqual(
-        baseline_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }) + 23,
+        baseline_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }) + 29,
         scoped_snap.countRelationships(.{ .kind = .calls, .resolution = .fact }),
     );
     try testing.expectEqual(
@@ -8887,6 +8889,8 @@ test "a Kotlin reader moved to another closed root is no longer reanalyzed for i
 const KotlinLabelTarget = struct {
     path: []const u8,
     role: []const u8,
+    /// The top-level type that declares a member target.
+    container: ?[]const u8 = null,
     name: []const u8,
     line: u32,
 };
@@ -8925,6 +8929,24 @@ const kotlin_label_reasons = [_][2][]const u8{
     .{ "r2-neg-wildcard-import", "wildcard import may supply" },
     .{ "r2-neg-renamed-import-hides-package-function", "renaming Kotlin import hides" },
     .{ "r2-neg-renamed-import-hides-same-file-function", "renaming Kotlin import hides" },
+    .{ "r3-neg-extension-beats-member", "passes value arguments" },
+    .{ "r3-neg-private-member-lost-to-ext", "member is not public or internal" },
+    .{ "r3-neg-type-arg-lost-to-ext", "passes explicit type arguments" },
+    .{ "r3-neg-trailing-lambda-lost-to-ext", "passes a trailing lambda" },
+    .{ "r3-neg-hidden-member-lost-to-ext", "member is annotated" },
+    .{ "r3-neg-open-class", "not an ordinary final class" },
+    .{ "r3-neg-interface", "receiver type is not a class" },
+    .{ "r3-neg-data-class", "not an ordinary final class" },
+    .{ "r3-neg-supertypes", "declares supertypes" },
+    .{ "r3-neg-companion", "declares a companion object" },
+    .{ "r3-neg-nested-type", "declares a nested classifier" },
+    .{ "r3-neg-nullable-safe-call", "unestablished receiver" },
+    .{ "r3-neg-shadowed-param", "unestablished receiver" },
+    .{ "r3-neg-overloaded-member", "more than one member of the Kotlin receiver class" },
+    .{ "r3-neg-param-cast-refinement", "may be refined or read before this call" },
+    .{ "r3-neg-param-contract-refinement", "may be refined or read before this call" },
+    .{ "r3-neg-param-equality-refinement", "may be refined or read before this call" },
+    .{ "r3-neg-wildcard-param", "wildcard import may supply" },
 };
 
 fn kotlinLabelReason(id: []const u8) ?[]const u8 {
@@ -8972,6 +8994,35 @@ test "Kotlin rule 2 top-level calls agree with every compiler-labeled fixture qu
             const source = fixture.snapshot.entityById(claim.relationship().?.source).?;
             try testing.expectEqualStrings(pair[1], fixture.snapshot.unit(source.identity.scope.unit).?.path);
             try testing.expectEqualStrings("rule2ImportAlias", source.identity.name.?);
+            count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), count);
+    }
+}
+
+test "Kotlin rule 3 calls on typed parameters agree with every compiler-labeled fixture query" {
+    var fixture = try KotlinLabeledFixture.init();
+    defer fixture.deinit();
+    // The 6 Stage 0 positives and 18 negatives of rule 3.
+    try testing.expectEqual(@as(usize, 24), try fixture.check("rule3_typed_param_call", .calls));
+
+    // The member's unit is the provider, in each compilation separately.
+    try testing.expect(dependsOn(&fixture.index, "compilation_a/src/sample/app/Callers.kt", "compilation_a/src/sample/lib/Library.kt"));
+    try testing.expect(!dependsOn(&fixture.index, "compilation_b/src/sample/app/Callers.kt", "compilation_a/src/sample/lib/Library.kt"));
+
+    // Each compilation's `Token.value` is called on a typed parameter from
+    // its own `Callers.kt` only.
+    for ([_][2][]const u8{
+        .{ "compilation_a/src/sample/lib/Library.kt", "compilation_a/src/sample/app/Callers.kt" },
+        .{ "compilation_b/src/sample/lib/Library.kt", "compilation_b/src/sample/app/Callers.kt" },
+    }) |pair| {
+        const value = definitionIn(&fixture.snapshot, pair[0], "Token", "value").?;
+        var incoming = fixture.snapshot.relationships(.{ .kind = .calls, .target = value.id });
+        var count: usize = 0;
+        while (incoming.next()) |claim| {
+            const source = fixture.snapshot.entityById(claim.relationship().?.source).?;
+            try testing.expectEqualStrings(pair[1], fixture.snapshot.unit(source.identity.scope.unit).?.path);
+            try testing.expectEqualStrings("rule3AliasFinalParam", source.identity.name.?);
             count += 1;
         }
         try testing.expectEqual(@as(usize, 1), count);
@@ -9061,6 +9112,10 @@ const KotlinLabeledFixture = struct {
                         try testing.expectEqualStrings(expected.role, entity.identity.role);
                         try testing.expectEqualStrings(expected.path, snapshot.unit(entity.identity.scope.unit).?.path);
                         try testing.expectEqual(expected.line, entity.evidence.?.range.start_row + 1);
+                        if (expected.container) |container_name| {
+                            try testing.expectEqual(@as(usize, 1), entity.identity.container_path.len);
+                            try testing.expectEqualStrings(container_name, entity.identity.container_path[0]);
+                        }
                     } else {
                         try testing.expect(target == .designator);
                         try testing.expect(claim.resolution.category() == .unresolved);
@@ -9997,4 +10052,187 @@ test "a Kotlin provider body edit reanalyzes no unit whose only callers and sign
     // covered direct caller.
     try testing.expectEqual(@as(usize, 2), tree.invocations() - before);
     try testing.expect(hasLine(lines.items, &.{ "Mixed.kt:.direct -> a/src/app/Pick.kt:function:pick [fact:", "'pick'" }));
+}
+
+test "Kotlin calls on typed parameters match a fresh index across member, class, closure and root edits" {
+    // ADR 023 rule 3. `kotlinc-jvm 2.4.21` selects `invokevirtual
+    // lib/Token.value` for `t.value()` on a final class parameter (Plan 026
+    // Stage 0, `rule3AliasFinalParam`); each edit below changes one guard.
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+
+    const provider = "a/src/lib/Token.kt";
+    const token_source = "package lib\n\nclass Token {\n    fun value(): String = \"v\"\n}\n";
+    const reader_source =
+        \\package app
+        \\
+        \\import lib.Token
+        \\
+        \\fun viaParam(t: Token): String = t.value()
+        \\
+        \\fun viaLocal(l: Local): String = l.ping()
+        \\
+        \\class Local {
+        \\    fun ping(): String = "p"
+        \\}
+        \\
+    ;
+    try tree.write(provider, token_source);
+    try tree.write("a/src/app/Reader.kt", reader_source);
+    // A second compilation reusing every name.
+    try tree.write("b/src/lib/Token.kt", token_source);
+    try tree.write("b/src/app/Reader.kt", "package app\n\nimport lib.Token\n\nfun viaParam(t: Token): String = t.value()\n");
+
+    const param_fact = [_][]const u8{ "a/src/app/Reader.kt:.viaParam -> a/src/lib/Token.kt:method:value [fact", "ADR 023 rule 3", "'value'" };
+    const local_fact = [_][]const u8{ "a/src/app/Reader.kt:.viaLocal -> a/src/app/Reader.kt:method:ping [fact", "'ping'" };
+    const b_fact = [_][]const u8{"b/src/app/Reader.kt:.viaParam -> b/src/lib/Token.kt:method:value [fact"};
+    const all_facts = [_][]const []const u8{ &param_fact, &local_fact, &b_fact };
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        for (all_facts) |fact| try testing.expect(hasLine(lines.items, fact));
+    }
+
+    // A body edit keeps the member's identity and the reader's target.
+    var before = try tree.index.publish();
+    const value_id = definitionIn(&before, provider, "Token", "value").?.id;
+    before.deinit();
+    try tree.write(provider, "package lib\n\nclass Token {\n    fun value(): String = \"edited\"\n}\n");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &param_fact));
+        var after = try tree.index.publish();
+        defer after.deinit();
+        try testing.expectEqual(value_id, definitionIn(&after, provider, "Token", "value").?.id);
+    }
+
+    // Same-file edits of the provider class's members and shape, each
+    // undone. The class keeps its identity throughout.
+    const edits = [_][2][]const u8{
+        .{ "package lib\n\nclass Token {\n    fun value(): String = \"v\"\n    val value: () -> String = { \"p\" }\n}\n", "more than one member of the Kotlin receiver class" },
+        .{ "package lib\n\nclass Token {\n    fun value(): String = \"v\"\n    fun value(x: Int): String = \"v$x\"\n}\n", "more than one member of the Kotlin receiver class" },
+        .{ "package lib\n\nclass Token {\n    private fun value(): String = \"v\"\n}\n", "member is not public or internal" },
+        .{ "package lib\n\nclass Token {\n    @Deprecated(\"hidden\", level = DeprecationLevel.HIDDEN)\n    fun value(): String = \"v\"\n}\n", "member is annotated" },
+        .{ "package lib\n\nclass Token {\n    fun value(x: Int = 1): String = \"v$x\"\n}\n", "member declares value parameters" },
+        .{ "package lib\n\nclass Token {\n    fun valued(): String = \"v\"\n}\n", "declares no member of this name" },
+        .{ "package lib\n\nopen class Token {\n    fun value(): String = \"v\"\n}\n", "not an ordinary final class" },
+        .{ "package lib\n\nclass Token {\n    companion object\n    fun value(): String = \"v\"\n}\n", "declares a companion object" },
+        .{ "package lib\n\ninterface Marker\n\nclass Token : Marker {\n    fun value(): String = \"v\"\n}\n", "declares supertypes" },
+        .{ "package lib\n\ninterface Token {\n    fun value(): String\n}\n", "receiver type is not a class" },
+    };
+    for (edits, 0..) |edit, number| {
+        errdefer std.debug.print("edit: {d}\n", .{number});
+        try tree.write(provider, edit[0]);
+        {
+            var lines = try expectKotlinCallParity(&tree);
+            defer freeLines(gpa, &lines);
+            try testing.expect(hasLine(lines.items, &.{ ".viaParam -> ?value [unresolved", edit[1] }));
+            try testing.expect(hasLine(lines.items, &b_fact));
+        }
+        try tree.write(provider, token_source);
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &param_fact));
+    }
+
+    // The reader's own class: a member that loses eligibility, then returns.
+    const private_ping = try std.mem.replaceOwned(u8, gpa, reader_source, "fun ping()", "private fun ping()");
+    defer gpa.free(private_ping);
+    try tree.write("a/src/app/Reader.kt", private_ping);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".viaLocal -> ?ping [unresolved", "member is not public or internal" }));
+        try testing.expect(hasLine(lines.items, &param_fact));
+    }
+    try tree.write("a/src/app/Reader.kt", reader_source);
+
+    // The reader refines its parameter first.
+    const refined = try std.mem.replaceOwned(u8, gpa, reader_source, "fun viaParam(t: Token): String = t.value()", "fun viaParam(t: Token): String {\n    t as Any\n    return t.value()\n}");
+    defer gpa.free(refined);
+    try tree.write("a/src/app/Reader.kt", refined);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".viaParam -> ?value [unresolved", "may be refined or read before this call" }));
+    }
+    try tree.write("a/src/app/Reader.kt", reader_source);
+
+    // A provider that does not parse opens root `a` alone; repairing it
+    // closes it again.
+    try tree.write(provider, "package lib\n\nclass Token {\n");
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &.{ ".viaParam -> ?value [unresolved", "pending or stale" }));
+        try testing.expect(hasLine(lines.items, &b_fact));
+    }
+    try tree.write(provider, token_source);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        for (all_facts) |fact| try testing.expect(hasLine(lines.items, fact));
+    }
+
+    // Removal and re-addition, then a move into the other root, where a
+    // second `lib.Token` competes, and back.
+    try tree.remove(provider);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(!hasLine(lines.items, &param_fact));
+        try testing.expect(hasLine(lines.items, &.{".viaParam -> ?value [unresolved"}));
+    }
+    try tree.write(provider, token_source);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(hasLine(lines.items, &param_fact));
+    }
+    try tree.remove(provider);
+    try tree.write("b/src/lib/Moved.kt", token_source);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        try testing.expect(!hasLine(lines.items, &param_fact));
+        try testing.expect(hasLine(lines.items, &.{ "b/src/app/Reader.kt:.viaParam -> ?value [unresolved", "more than one top-level Kotlin declaration" }));
+    }
+    try tree.remove("b/src/lib/Moved.kt");
+    try tree.write(provider, token_source);
+    {
+        var lines = try expectKotlinCallParity(&tree);
+        defer freeLines(gpa, &lines);
+        for (all_facts) |fact| try testing.expect(hasLine(lines.items, fact));
+    }
+}
+
+test "a Kotlin member edit in one closed root reanalyzes no typed-parameter caller of the other" {
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const token_source = "package lib\n\nclass Token {\n    fun value(): String = \"v\"\n}\n";
+    const reader_source = "package app\n\nimport lib.Token\n\nfun viaParam(t: Token): String = t.value()\n";
+    for ([_][]const u8{ "a", "b" }) |root| {
+        const token = try std.fmt.allocPrint(gpa, "{s}/src/lib/Token.kt", .{root});
+        defer gpa.free(token);
+        const reader = try std.fmt.allocPrint(gpa, "{s}/src/app/Reader.kt", .{root});
+        defer gpa.free(reader);
+        try tree.write(token, token_source);
+        try tree.write(reader, reader_source);
+    }
+    var lines = try expectKotlinCallParity(&tree);
+    freeLines(gpa, &lines);
+    try testing.expect(dependsOn(&tree.index, "a/src/app/Reader.kt", "a/src/lib/Token.kt"));
+    try testing.expect(!dependsOn(&tree.index, "a/src/app/Reader.kt", "b/src/lib/Token.kt"));
+
+    // A member-only edit of `b`'s class: its unit and its own reader.
+    const before = tree.invocations();
+    try tree.write("b/src/lib/Token.kt", "package lib\n\nclass Token {\n    fun value(): String = \"v\"\n    fun other(): String = \"o\"\n}\n");
+    lines = try expectKotlinCallParity(&tree);
+    defer freeLines(gpa, &lines);
+    try testing.expectEqual(@as(usize, 2), tree.invocations() - before);
+    try testing.expect(hasLine(lines.items, &.{"a/src/app/Reader.kt:.viaParam -> a/src/lib/Token.kt:method:value [fact"}));
+    try testing.expect(hasLine(lines.items, &.{"b/src/app/Reader.kt:.viaParam -> b/src/lib/Token.kt:method:value [fact"}));
 }

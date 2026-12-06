@@ -26,7 +26,10 @@ pub const capabilities: contract.Capabilities = .{
         "inside an explicit closed JVM root, simple written signature types resolve to " ++
         "top-level classifiers of the root (ADR 023 rule 1), and a bare zero-argument call " ++
         "in a top-level function resolves to the one eligible zero-parameter top-level " ++
-        "function its explicit import or package selects (ADR 023 rule 2)",
+        "function its explicit import or package selects (ADR 023 rule 2), and a zero-argument " ++
+        "`r.m()` on an unrefined parameter of such a function with a simple non-null type resolves " ++
+        "to the one eligible zero-parameter member of the ordinary final class that type " ++
+        "selects (ADR 023 rule 3)",
 };
 
 const eql = std.mem.eql;
@@ -1080,6 +1083,28 @@ pub const CallResolution = struct {
     answer: CallAnswer,
 };
 
+/// A call `r.m()` on a parameter `r` of a covered top-level function that
+/// the frontend has proven unrefined (ADR 023 rule 3): the simple type name
+/// written for `r` and the member name.
+pub const ReceiverQuery = struct {
+    type_name: []const u8,
+    member: []const u8,
+};
+
+/// What the analysis context settled for a `ReceiverQuery`.
+pub const ReceiverAnswer = union(enum) {
+    /// The member of a class the analyzed unit declares, by the declared
+    /// names the lookup selected, never by the spelling.
+    local: struct { owner: []const u8, member: []const u8 },
+    external: contract.ExternalTarget,
+    unresolved: []const u8,
+};
+
+pub const ReceiverResolution = struct {
+    query: ReceiverQuery,
+    answer: ReceiverAnswer,
+};
+
 /// Repository context for one Kotlin unit. Only a unit of an explicit closed
 /// JVM root is `scoped`; any other unit keeps ADR 017 behavior and records
 /// neither signature type claims nor top-level call targets.
@@ -1087,6 +1112,7 @@ pub const Context = struct {
     scoped: bool = false,
     types: []const TypeResolution = &.{},
     calls: []const CallResolution = &.{},
+    receiver_calls: []const ReceiverResolution = &.{},
     /// Units the answers read: every external target's provider.
     dependencies: []const contract.DraftDependency = &.{},
 
@@ -1102,6 +1128,13 @@ pub const Context = struct {
     fn callAnswer(self: Context, name: []const u8) ?CallAnswer {
         for (self.calls) |entry| {
             if (eql(u8, entry.name, name)) return entry.answer;
+        }
+        return null;
+    }
+
+    fn receiverAnswer(self: Context, query: ReceiverQuery) ?ReceiverAnswer {
+        for (self.receiver_calls) |entry| {
+            if (eql(u8, entry.query.type_name, query.type_name) and eql(u8, entry.query.member, query.member)) return entry.answer;
         }
         return null;
     }
@@ -1201,6 +1234,145 @@ pub fn topLevelCallQueries(gpa: Allocator, root: ts.Node, source: []const u8) ![
     }
     return names.toOwnedSlice(gpa);
 }
+
+/// The type and member names of the calls `r.m()` in the unit's covered
+/// top-level functions that consult the context (ADR 023 rule 3). Each is a
+/// lookup and a possible provider dependency, so this runs the walk
+/// `recordCalls` makes, with the same receiver and refinement checks, and
+/// records a query exactly where that walk would read an answer.
+pub fn receiverCallQueries(gpa: Allocator, root: ts.Node, source: []const u8) ![]const ReceiverQuery {
+    var queries: std.ArrayList(ReceiverQuery) = .empty;
+    errdefer queries.deinit(gpa);
+    var bindings = try UnitBindings.collect(gpa, root, source);
+    defer bindings.deinit(gpa);
+    // `analyze` records nothing for such a unit.
+    if (bindings.unsupported_context) return queries.toOwnedSlice(gpa);
+    var covered = try CoveredFunctions.collect(gpa, root, source);
+    defer covered.deinit(gpa);
+
+    // The walk reports into a scratch batch that is discarded.
+    var scratch = contract.BatchBuilder.init(gpa, @fromBackingInt(0), capabilities);
+    defer scratch.deinit();
+    var unsupported: Unsupported = .{};
+    defer unsupported.seen.deinit(gpa);
+    var functions: std.StringHashMapUnmanaged(?u32) = .empty;
+    var methods: MethodIndex = .{};
+    const top: TopLevelCalls = .{ .context = .{ .scoped = true }, .functions = &functions, .methods = &methods };
+    var scope_calls: ScopeCalls = .{};
+    var forms = root.namedChildren();
+    while (forms.next()) |node| {
+        if (!kind(node, "function_declaration") or !covered.contains(node)) continue;
+        const name = identifierText(node.childByFieldName("name").?, source);
+        const callable: Callable = .{ .node = node, .name = name, .key = "", .index = 0 };
+        try recordCalls(&scratch, callable, false, top, &scope_calls, &bindings, source, &unsupported, &queries);
+    }
+    return queries.toOwnedSlice(gpa);
+}
+
+/// The parameters of a top-level function on which a call `r.m()` may be
+/// admitted under ADR 023 rule 3, by name, with the simple type name written
+/// for each: an unmodified parameter with a non-null `T` that is not a type
+/// parameter of the function and that no other binding of the declaration
+/// shadows. A function with a default value admits none, because the value
+/// is evaluated before the body and may read and refine a parameter.
+const ReceiverParams = struct {
+    types: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    fn collect(gpa: Allocator, function: ts.Node, source: []const u8) !ReceiverParams {
+        var result: ReceiverParams = .{};
+        errdefer result.deinit(gpa);
+        const parameters = child(function, "function_value_parameters") orelse return result;
+        var items = parameters.namedChildren();
+        while (items.next()) |item| {
+            if (isComment(item) or kind(item, "parameter") or kind(item, "parameter_modifiers")) continue;
+            return result;
+        }
+        var type_parameters: NameSet = .empty;
+        defer type_parameters.deinit(gpa);
+        try addTypeParameterNames(&type_parameters, gpa, function, source);
+        var bindings = try countLocalBindings(gpa, function, source);
+        defer bindings.deinit(gpa);
+
+        var modified = false;
+        items = parameters.namedChildren();
+        while (items.next()) |item| {
+            if (isComment(item)) continue;
+            if (kind(item, "parameter_modifiers")) {
+                modified = true;
+                continue;
+            }
+            defer modified = false;
+            if (modified) continue;
+            const name = identifierText(child(item, "identifier") orelse continue, source);
+            const type_node = parameterTypeNode(item) orelse continue;
+            if (!kind(type_node, "user_type")) continue;
+            const written = simpleWrittenType(type_node, source) orelse continue;
+            if (type_parameters.contains(written.name)) continue;
+            if ((bindings.get(name) orelse 0) != 1) continue;
+            try result.types.put(gpa, name, written.name);
+        }
+        return result;
+    }
+
+    fn deinit(self: *ReceiverParams, gpa: Allocator) void {
+        self.types.deinit(gpa);
+    }
+};
+
+/// How many bindings of each name the declaration introduces, its own
+/// parameters included: the names `collectLocalBindings` gathers, counted.
+fn countLocalBindings(gpa: Allocator, declaration: ts.Node, source: []const u8) !std.StringHashMapUnmanaged(usize) {
+    var counts: std.StringHashMapUnmanaged(usize) = .empty;
+    errdefer counts.deinit(gpa);
+    var stack: std.ArrayList(ts.Node) = .empty;
+    defer stack.deinit(gpa);
+    try appendChildren(&stack, gpa, declaration);
+    while (stack.pop()) |node| {
+        const bound: ?ts.Node = if (isOpaqueBody(node) or kind(node, "function_declaration"))
+            node.childByFieldName("name")
+        else if (kind(node, "variable_declaration") or kind(node, "parameter") or kind(node, "catch_block"))
+            child(node, "identifier")
+        else if (kind(node, "type_alias"))
+            node.childByFieldName("type")
+        else
+            null;
+        if (bound) |name_node| {
+            const entry = try counts.getOrPut(gpa, identifierText(name_node, source));
+            entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+        }
+        if (isOpaqueBody(node)) continue;
+        try appendChildren(&stack, gpa, node);
+    }
+    return counts;
+}
+
+/// The covered methods of the unit's top-level types, so that a rule 3
+/// answer naming a member of a class this unit declares finds its index.
+const MethodIndex = struct {
+    const Entry = struct { owner: []const u8, member: []const u8, index: ?u32 };
+    entries: std.ArrayList(Entry) = .empty,
+
+    fn add(self: *MethodIndex, gpa: Allocator, owner: []const u8, member: []const u8, index: ?u32) !void {
+        for (self.entries.items) |*entry| {
+            if (eql(u8, entry.owner, owner) and eql(u8, entry.member, member)) {
+                entry.index = null;
+                return;
+            }
+        }
+        try self.entries.append(gpa, .{ .owner = owner, .member = member, .index = index });
+    }
+
+    fn find(self: *const MethodIndex, owner: []const u8, member: []const u8) ?u32 {
+        for (self.entries.items) |entry| {
+            if (eql(u8, entry.owner, owner) and eql(u8, entry.member, member)) return entry.index;
+        }
+        return null;
+    }
+
+    fn deinit(self: *MethodIndex, gpa: Allocator) void {
+        self.entries.deinit(gpa);
+    }
+};
 
 /// A parameter or return type written as one simple name, `T` or `T?`.
 const WrittenType = struct {
@@ -1484,6 +1656,8 @@ pub fn analyze(
     defer type_indices.deinit(builder.gpa);
     var sites: std.ArrayList(SignatureSite) = .empty;
     defer sites.deinit(builder.gpa);
+    var methods: MethodIndex = .{};
+    defer methods.deinit(builder.gpa);
     types = root.namedChildren();
     while (types.next()) |node| {
         const role = typeRole(node, source) orelse continue;
@@ -1493,10 +1667,10 @@ pub fn analyze(
         try type_indices.put(builder.gpa, name, index);
         if (child(node, "primary_constructor") != null) try unsupported.note(builder, "primary_constructor");
         if (child(node, "class_body")) |body| {
-            try analyzeScope(builder, body, .{ .name = name, .index = index, .node = node }, package, source, &unsupported, &bindings, &sites, context);
+            try analyzeScope(builder, body, .{ .name = name, .index = index, .node = node }, package, source, &unsupported, &bindings, &sites, context, &methods);
         }
     }
-    try analyzeScope(builder, root, null, package, source, &unsupported, &bindings, &sites, context);
+    try analyzeScope(builder, root, null, package, source, &unsupported, &bindings, &sites, context, &methods);
 
     // Signatures are read once every covered type has its index, so a
     // method can reference a type the unit declares further down.
@@ -1531,6 +1705,7 @@ fn analyzeScope(
     bindings: *const UnitBindings,
     sites: *std.ArrayList(SignatureSite),
     context: Context,
+    methods: *MethodIndex,
 ) !void {
     var keys: std.StringHashMapUnmanaged(usize) = .empty;
     defer keys.deinit(builder.gpa);
@@ -1566,6 +1741,12 @@ fn analyzeScope(
         if (keys.get(callable.key).? != 1) continue;
         callable.index = try addDefinition(builder, callable.node, callable.name, if (container == null) "function" else "method", callable.key, container, package, source);
     }
+    // A rule 3 answer can name a method of a type this unit declares. The
+    // types are analyzed before the file scope, so the index is complete
+    // when a top-level function reads it.
+    if (container) |owner| {
+        for (callables.items) |callable| try methods.add(builder.gpa, owner.name, callable.name, callable.index);
+    }
     var scope_calls: ScopeCalls = .{};
     defer scope_calls.deinit(builder.gpa);
     if (container) |owner| try scope_calls.collect(builder.gpa, owner.node, scope, callables.items, source);
@@ -1580,13 +1761,13 @@ fn analyzeScope(
             const entry = try functions.getOrPut(builder.gpa, callable.name);
             entry.value_ptr.* = if (entry.found_existing) null else callable.index;
         }
-        break :blk .{ .context = context, .functions = &functions };
+        break :blk .{ .context = context, .functions = &functions, .methods = methods };
     } else null;
 
     for (callables.items) |callable| {
         if (callable.index == null) continue;
         try sites.append(builder.gpa, .{ .callable = callable, .owner = container });
-        try recordCalls(builder, callable, container != null, top_level, &scope_calls, bindings, source, unsupported);
+        try recordCalls(builder, callable, container != null, top_level, &scope_calls, bindings, source, unsupported, null);
     }
 }
 
@@ -1868,6 +2049,8 @@ const Callee = struct {
     shape: enum { bare, self, labeled_self, navigation, computed },
     name: []const u8 = "",
     written: []const u8,
+    /// For `r.m` written with a plain `.`: the name `r`.
+    receiver: ?[]const u8 = null,
 
     fn of(call: ts.Node, source: []const u8) Callee {
         const callee = firstNamed(call) orelse return .{ .shape = .computed, .written = call.text(source) };
@@ -1877,15 +2060,24 @@ const Callee = struct {
         var parts = callee.namedChildren();
         const receiver = firstNamed(callee) orelse return computed;
         var last = receiver;
+        var count: usize = 0;
         while (parts.next()) |part| {
-            if (!isComment(part)) last = part;
+            if (isComment(part)) continue;
+            last = part;
+            count += 1;
         }
         if (!kind(last, "identifier")) return computed;
         const name = identifierText(last, source);
         if (kind(receiver, "this_expression") and child(callee, ".") != null) {
             return .{ .shape = if (child(receiver, "this") != null) .self else .labeled_self, .name = name, .written = last.text(source) };
         }
-        return .{ .shape = .navigation, .name = name, .written = last.text(source) };
+        const plain = count == 2 and kind(receiver, "identifier") and child(callee, ".") != null;
+        return .{
+            .shape = .navigation,
+            .name = name,
+            .written = last.text(source),
+            .receiver = if (plain) identifierText(receiver, source) else null,
+        };
     }
 };
 
@@ -1893,19 +2085,27 @@ const CallDecision = union(enum) {
     local: struct { index: u32, may_have_contract: bool },
     /// A top-level function the context selected (ADR 023 rule 2).
     top_level: contract.DraftTarget,
+    /// A call on an unrefined parameter whose answer the context holds
+    /// (ADR 023 rule 3); `settleReceiver` replaces it before it is used.
+    receiver_query: ReceiverQuery,
+    /// The member a call on an unrefined parameter selects (ADR 023 rule 3).
+    receiver: contract.DraftTarget,
     unresolved: []const u8,
 };
 
-/// What a bare call in a covered top-level function of an explicit closed
-/// JVM root reads (ADR 023 rule 2).
+/// What a call in a covered top-level function of an explicit closed JVM
+/// root reads (ADR 023 rules 2 and 3).
 const TopLevelCalls = struct {
     context: Context,
     /// The unit's top-level non-extension functions by name, with the index
     /// of the covered one, or `null` when the name has no single definition.
     functions: *const std.StringHashMapUnmanaged(?u32),
+    /// The covered methods of the unit's own top-level types.
+    methods: *const MethodIndex,
 };
 
 const top_level_call_fact = "the bare call names the one eligible top-level Kotlin function its explicit import or package selects in the explicit closed JVM root (ADR 023 rule 2)";
+const receiver_call_fact = "the call on an unrefined parameter names the one eligible zero-parameter member of the ordinary final Kotlin class its explicitly written type selects in the explicit closed JVM root, with no runtime dispatch claim (ADR 023 rule 3)";
 
 fn resolveCall(
     call: ts.Node,
@@ -1917,9 +2117,17 @@ fn resolveCall(
     scope: *const ScopeCalls,
     unit: *const UnitBindings,
     locals: NameSet,
+    receivers: *const ReceiverParams,
 ) CallDecision {
     switch (callee.shape) {
-        .navigation => return .{ .unresolved = "Kotlin navigation or safe call has an unestablished receiver" },
+        .navigation => {
+            if (!member_context and !nested_callable and top_level != null) {
+                if (callee.receiver) |name| {
+                    if (receivers.types.get(name)) |type_name| return resolveReceiverCall(call, callee, type_name, this_unrefined);
+                }
+            }
+            return .{ .unresolved = "Kotlin navigation or safe call has an unestablished receiver" };
+        },
         .computed => return .{ .unresolved = "Kotlin call has a computed callee" },
         .labeled_self => return .{ .unresolved = "Kotlin call uses a labeled this receiver" },
         .bare, .self => {},
@@ -1965,6 +2173,46 @@ fn resolveTopLevelCall(call: ts.Node, callee: Callee, top: TopLevelCalls, locals
         else
             .{ .unresolved = "the Kotlin function this unit declares under the name is outside the covered declaration slice" },
         .external => |target| .{ .top_level = .{ .external = target } },
+        .unresolved => |reason| .{ .unresolved = reason },
+    };
+}
+
+/// ADR 023 rule 3 for `r.m()` directly in a covered top-level function's
+/// body, where `r` is one of its `ReceiverParams`: the call's syntax and
+/// the receiver's refinement are settled here, the type and member by the
+/// context.
+fn resolveReceiverCall(call: ts.Node, callee: Callee, type_name: []const u8, unrefined: bool) CallDecision {
+    if (topLevelCallBlocker(call)) |reason| return .{ .unresolved = reason };
+    if (!unrefined) return .{ .unresolved = "the Kotlin parameter receiver may be refined or read before this call" };
+    return .{ .receiver_query = .{ .type_name = type_name, .member = callee.name } };
+}
+
+/// Replaces a `receiver_query` with the context's answer, or, while
+/// `receiverCallQueries` collects, records the query.
+fn settleReceiver(
+    decision: CallDecision,
+    top: TopLevelCalls,
+    collector: ?*std.ArrayList(ReceiverQuery),
+    gpa: Allocator,
+) !CallDecision {
+    const query = switch (decision) {
+        .receiver_query => |query| query,
+        else => return decision,
+    };
+    if (collector) |queries| {
+        for (queries.items) |seen| {
+            if (eql(u8, seen.type_name, query.type_name) and eql(u8, seen.member, query.member)) break;
+        } else try queries.append(gpa, query);
+        return .{ .unresolved = "collected for the analysis context" };
+    }
+    const answer = top.context.receiverAnswer(query) orelse
+        return .{ .unresolved = "the analysis context did not settle this Kotlin call on a parameter" };
+    return switch (answer) {
+        .local => |declared| if (top.methods.find(declared.owner, declared.member)) |index|
+            .{ .receiver = .{ .local = index } }
+        else
+            .{ .unresolved = "the Kotlin method this unit declares under the name is outside the covered declaration slice" },
+        .external => |target| .{ .receiver = .{ .external = target } },
         .unresolved => |reason| .{ .unresolved = reason },
     };
 }
@@ -2048,6 +2296,11 @@ fn emitCall(
             relationship.target = target;
             relationship.resolution = .{ .fact = .{ .method = top_level_call_fact } };
         },
+        .receiver => |target| {
+            relationship.target = target;
+            relationship.resolution = .{ .fact = .{ .method = receiver_call_fact } };
+        },
+        .receiver_query => unreachable,
         .unresolved => |reason| {
             relationship.target = .{ .designator = .{ .name = try builder.dupe(callee.name) } };
             relationship.resolution = .{ .unresolved = .{ .missing = .target_entity, .explanation = reason } };
@@ -2065,10 +2318,15 @@ fn recordCalls(
     unit: *const UnitBindings,
     source: []const u8,
     unsupported: *Unsupported,
+    /// Set by `receiverCallQueries`: the walk then records the rule 3
+    /// queries it reaches and emits nothing.
+    collector: ?*std.ArrayList(ReceiverQuery),
 ) !void {
     const body = child(from.node, "function_body") orelse return;
     var locals = if (member_context or top_level != null) try collectLocalBindings(builder.gpa, from.node, source) else NameSet.empty;
     defer locals.deinit(builder.gpa);
+    var receivers = if (!member_context and top_level != null) try ReceiverParams.collect(builder.gpa, from.node, source) else ReceiverParams{};
+    defer receivers.deinit(builder.gpa);
     var safe_locals: SafeLocals = .{};
     defer safe_locals.deinit(builder.gpa);
     if (member_context) {
@@ -2103,7 +2361,13 @@ fn recordCalls(
     var branch_stack: std.ArrayList(BranchState) = .empty;
     defer branch_stack.deinit(builder.gpa);
 
-    var this_unrefined = member_context;
+    // In a method, whether `this` is proven unrefined (ADR 017 condition 7).
+    // In a top-level function with rule 3 receivers, whether every parameter
+    // is (ADR 023 rule 3): its parameters are not safe locals, so reading
+    // any of them, as `r == other`, `r as T` or `f(r)` do, ends the proof,
+    // and so does every call, with or without an answer, so the walk never
+    // depends on what the context settled.
+    var this_unrefined = member_context or receivers.types.count() > 0;
     try stack.append(builder.gpa, .{ .visit = .{ .node = body, .nested_callable = false } });
     while (stack.pop()) |step| {
         switch (step) {
@@ -2211,8 +2475,8 @@ fn recordCalls(
                     if (kind(node, "call_expression") and !frame.call_fragment) {
                         call_fragment = trailingLambdaFragment(node);
                         const callee = Callee.of(call_fragment orelse node, source);
-                        const decision = resolveCall(node, callee, member_context, null, frame.nested_callable, false, scope, unit, locals);
-                        try emitCall(builder, from.index.?, node, callee, decision);
+                        const decision = resolveCall(node, callee, member_context, null, frame.nested_callable, false, scope, unit, locals, &receivers);
+                        if (collector == null) try emitCall(builder, from.index.?, node, callee, decision);
                     }
                     var i = node.namedChildCount();
                     while (i > 0) {
@@ -2234,8 +2498,8 @@ fn recordCalls(
                     if (kind(node, "call_expression") and !frame.call_fragment) {
                         call_fragment = trailingLambdaFragment(node);
                         const callee = Callee.of(call_fragment orelse node, source);
-                        const decision = resolveCall(node, callee, member_context, null, true, false, scope, unit, locals);
-                        try emitCall(builder, from.index.?, node, callee, decision);
+                        const decision = resolveCall(node, callee, member_context, null, true, false, scope, unit, locals, &receivers);
+                        if (collector == null) try emitCall(builder, from.index.?, node, callee, decision);
                     }
                     var i = node.namedChildCount();
                     while (i > 0) {
@@ -2256,18 +2520,28 @@ fn recordCalls(
                     if (!frame.call_fragment) {
                         const call_fragment = trailingLambdaFragment(node);
                         const callee = Callee.of(call_fragment orelse node, source);
-                        const decision = resolveCall(node, callee, member_context, top_level, false, this_unrefined, scope, unit, locals);
-                        try emitCall(builder, from.index.?, node, callee, decision);
+                        const decision = if (top_level) |top|
+                            try settleReceiver(resolveCall(node, callee, member_context, top_level, false, this_unrefined, scope, unit, locals, &receivers), top, collector, builder.gpa)
+                        else
+                            resolveCall(node, callee, member_context, top_level, false, this_unrefined, scope, unit, locals, &receivers);
+                        if (collector == null) try emitCall(builder, from.index.?, node, callee, decision);
                         switch (decision) {
                             .local => |target| {
                                 if (target.may_have_contract) this_unrefined = false;
                                 continue;
                             },
                             // A zero-argument call without a lambda has
-                            // nothing left to visit, and a top-level
-                            // function has no `this` to refine.
-                            .top_level => continue,
-                            .unresolved => {
+                            // nothing left to visit. Whether or not the
+                            // context settled it, the call ends a rule 3
+                            // proof, so the walk is the same either way.
+                            .top_level => {
+                                this_unrefined = false;
+                                continue;
+                            },
+                            .receiver_query => unreachable,
+                            // Walked as the unresolved navigation it would
+                            // otherwise be: the receiver is read after it.
+                            .receiver, .unresolved => {
                                 if (callee.shape == .bare or callee.shape == .self) {
                                     this_unrefined = false;
                                     var i = node.namedChildCount();
@@ -3610,4 +3884,136 @@ test "Kotlin context queries skip the callables a collision withholds" {
             if (eql(u8, query.owner, covered[0]) and eql(u8, query.name, covered[1])) break;
         } else return error.TestUnexpectedResult;
     }
+}
+
+test "Kotlin rule 3 asks about and settles a call only on an unrefined typed parameter" {
+    // ADR 023 rule 3: each case writes its own member name, so the query
+    // set shows which calls reach the context.
+    const source =
+        \\package app
+        \\
+        \\import lib.Token
+        \\
+        \\class Local {
+        \\    fun ping(): String = "p"
+        \\}
+        \\
+        \\fun direct(t: Token): String = t.value()
+        \\fun local(l: Local): String = l.ping()
+        \\fun nullable(t: Token?): String? = t?.nul()
+        \\fun shadowed(t: Token): String {
+        \\    val t = Local()
+        \\    return t.shadow()
+        \\}
+        \\fun <T> generic(t: T): String = t.gen()
+        \\fun vararged(vararg t: Token): String = t.vary()
+        \\fun annotatedParam(@Tag t: Token): String = t.tagged()
+        \\fun defaulted(t: Token, n: Int = 1): String = t.dflt()
+        \\fun cast(t: Token): String {
+        \\    t as Any
+        \\    return t.cast()
+        \\}
+        \\fun equality(t: Token, o: Any): String = if (t == o) t.eq() else ""
+        \\fun second(t: Token): String = t.first() + t.second()
+        \\fun afterCall(t: Token): String {
+        \\    helper()
+        \\    return t.after()
+        \\}
+        \\fun lambda(t: Token): String = run { t.lam() }
+        \\fun typed(t: Token): String = t.typed<String>()
+        \\fun trailing(t: Token): String = t.trail() { }
+        \\fun argued(t: Token): String = t.arg(1)
+        \\fun branch(t: Token, flag: Boolean): String {
+        \\    if (flag) { }
+        \\    return t.branch()
+        \\}
+        \\fun branchSafe(t: Token): String {
+        \\    val ok = true
+        \\    if (ok) { } else { }
+        \\    return t.safe()
+        \\}
+        \\fun looped(t: Token): String {
+        \\    while (false) { }
+        \\    return t.loop()
+        \\}
+        \\fun helper() {}
+    ;
+    var parser = try ts.Parser.init(.kotlin);
+    defer parser.deinit();
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+    try testing.expect(!tree.root().hasError());
+
+    const queries = try receiverCallQueries(testing.allocator, tree.root(), source);
+    defer testing.allocator.free(queries);
+    errdefer for (queries) |query| std.debug.print("query: {s}.{s}\n", .{ query.type_name, query.member });
+    const expected = [_]ReceiverQuery{
+        .{ .type_name = "Token", .member = "value" },
+        .{ .type_name = "Local", .member = "ping" },
+        .{ .type_name = "Token", .member = "first" },
+        .{ .type_name = "Token", .member = "safe" },
+    };
+    try testing.expectEqual(expected.len, queries.len);
+    for (expected) |want| {
+        for (queries) |query| {
+            if (eql(u8, query.type_name, want.type_name) and eql(u8, query.member, want.member)) break;
+        } else return error.TestUnexpectedResult;
+    }
+
+    // The frontend reads exactly these answers: none of its calls on a
+    // parameter falls back to "did not settle". (`Local()` is a rule 2 name
+    // this test leaves unanswered.)
+    const value: contract.ExternalTarget = .{ .entity = @fromBackingInt(@intCast(41)), .provider = @fromBackingInt(@intCast(7)) };
+    const answers = [_]ReceiverResolution{
+        .{ .query = expected[0], .answer = .{ .external = value } },
+        .{ .query = expected[1], .answer = .{ .local = .{ .owner = "Local", .member = "ping" } } },
+        .{ .query = expected[2], .answer = .{ .external = value } },
+        .{ .query = expected[3], .answer = .{ .unresolved = "settled as unresolved by the context" } },
+    };
+    // `helper()` settles under rule 2, and still ends the proof for `after`.
+    const helper = [_]CallResolution{.{ .name = "helper", .answer = .{ .local = "helper" } }};
+    var batch = try testScopedBatch(source, .{ .scoped = true, .calls = &helper, .receiver_calls = &answers });
+    defer batch.deinit();
+    for (batch.relationships.items) |relationship| {
+        if (relationship.kind != .calls or relationship.target != .designator) continue;
+        errdefer std.debug.print("unsettled: {s}\n", .{relationship.evidence.text});
+        try testing.expect(std.mem.indexOf(u8, relationship.resolution.unresolved.explanation, "did not settle this Kotlin call on a parameter") == null);
+    }
+
+    const direct = try expectOneCall(batch, "direct", "value", null);
+    try testing.expect(direct.target == .external);
+    try testing.expectEqualStrings(receiver_call_fact, direct.resolution.fact.method);
+    const first = try expectOneCall(batch, "second", "first", null);
+    try testing.expect(first.target == .external);
+    const local = try expectOneCall(batch, "local", "ping", null);
+    try testing.expect(local.target == .local);
+    const ping = batch.entities.items[local.target.local];
+    try testing.expectEqualStrings("ping", ping.identity.name.?);
+    try testing.expectEqualStrings("Local", ping.identity.container_path[0]);
+    _ = try expectOneCall(batch, "branchSafe", "safe", "settled as unresolved by the context");
+
+    for ([_][3][]const u8{
+        .{ "nullable", "nul", "unestablished receiver" },
+        .{ "shadowed", "shadow", "unestablished receiver" },
+        .{ "generic", "gen", "unestablished receiver" },
+        .{ "vararged", "vary", "unestablished receiver" },
+        .{ "annotatedParam", "tagged", "unestablished receiver" },
+        .{ "defaulted", "dflt", "unestablished receiver" },
+        .{ "cast", "cast", "may be refined or read before this call" },
+        .{ "equality", "eq", "may be refined or read before this call" },
+        .{ "second", "second", "may be refined or read before this call" },
+        .{ "afterCall", "after", "may be refined or read before this call" },
+        .{ "lambda", "lam", "unestablished receiver" },
+        .{ "typed", "typed", "passes explicit type arguments" },
+        .{ "trailing", "trail", "passes a trailing lambda" },
+        .{ "argued", "arg", "passes value arguments" },
+        .{ "branch", "branch", "may be refined or read before this call" },
+        .{ "looped", "loop", "may be refined or read before this call" },
+    }) |case| _ = try expectOneCall(batch, case[0], case[1], case[2]);
+
+    // Without a closed root every one of these keeps the ADR 017 reason.
+    var plain = try testBatch(source);
+    defer plain.deinit();
+    _ = try expectOneCall(plain, "direct", "value", "unestablished receiver");
+    _ = try expectOneCall(plain, "local", "ping", "unestablished receiver");
 }
