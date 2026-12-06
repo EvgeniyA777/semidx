@@ -4,7 +4,7 @@ doc_type: "progress_log"
 lifecycle: "active"
 status: "in_progress"
 agent_action: "reference_for_context"
-updated: "2026-12-04"
+updated: "2026-12-05"
 ---
 
 # 026: Kotlin Cross-File Symbols Within Explicit JVM Roots Progress
@@ -1520,3 +1520,95 @@ Toolchain: Zig 0.17.1 and `kotlinc-jvm 2.4.21`.
     no drift.
 - **Status:** awaiting an independent review of fix cycle 1. Stage 4 is not
   started.
+
+### Independent Review Of Stage 3 Fix Cycle 1, 2026-12-05
+
+**Stage 3 acceptance is blocked.** Reviewed `134043f` on `8afca5d`. The
+Kotlin frontend, analyzer, index integration, labeled fixtures and vertical
+slice tests match the fix revision. The two original reproductions now pass.
+The neighboring invalidation case below still fails. One fix cycle is complete.
+
+- **P2, confirmed, open. Signature collisions still create provider
+  dependencies.** [`topLevelCallQueries`](../../src/frontends/kotlin.zig#L1111)
+  walks each non-extension function body before
+  [`analyzeScope`](../../src/frontends/kotlin.zig#L1497) withholds definitions
+  whose normalized signatures collide. The
+  [resolver](../../src/frontends/kotlin_types.zig#L85) nevertheless resolves the
+  collected call name and registers the provider dependency. The source unit
+  is reanalyzed when that provider changes, even if it has no covered caller.
+  This was already present in `b66acc5` and survives `134043f`.
+
+  In one explicit closed root, put `fun pick(): String = "one"` in
+  `Pick.kt` and the following in `Reader.kt`, with `package app` in both:
+
+  ```kotlin
+  open class Left
+  open class Right
+
+  fun <T : Left> routed(value: T): String = pick()
+  fun <T : Right> routed(value: T): String = pick()
+  ```
+
+  `kotlinc-jvm 2.4.21` compiles both overloads. `javap -c -p -s` reports
+  separate `Left` and `Right` JVM descriptors and calls to `PickKt.pick`.
+  semidx reports a signature collision and exposes no `routed` definition.
+  After an unchanged sync, change only `"one"` to `"two"` in `Pick.kt`.
+  Both revisions report `analyzed: 2, invalidated: 1`. Expect
+  `analyzed: 1, invalidated: 0` while the callers are withheld. Adding
+  `fun direct(): String = pick()` to the same reader is the positive control.
+  It emits the actual call fact and correctly requires `2, 1` on the same edit.
+  Exclude withheld callables using the same signature-collision rule as
+  definition publication, and preserve reader hints for the admissible
+  caller in the same file.
+
+**Original reproductions and controls.**
+
+- P1 is fixed. Replayed the same named-package rename on both executables.
+  With `import app.pick as renamed` and `import stars.*`, the original
+  revision emitted a fact to `Local.kt` for `pick()`. The fixed revision
+  leaves the original call and both `Token` occurrences unresolved while
+  `renamed()` remains a fact to `Local.kt`. Removing and restoring the
+  renames restores and withdraws the package facts. An alias of a declaration
+  in `stars` retains the local package binding. Named-package and
+  default-package controls compile with the pinned compiler.
+- An indirect superclass control also passed. In a three-file inheritance
+  chain, edit the intermediate superclass unit so its unqualified `Shell`
+  binds through a star import after renaming the package declaration. The
+  leaf's written `Mark` changes from an `app.Mark` fact to unresolved
+  and returns to the same fact when the base is made explicit via the alias.
+  The compiler selects `stars.Shell$Mark` during the middle state. The
+  edited and fresh servers agree in each state.
+- The original P2 lambda probe is fixed. A body edit with 20 excluded
+  readers and 20 controls moved from `21, 20` to `1, 0`
+  (analyzed, invalidated). With an eligible direct reader the fixed result
+  is `2, 1`; changing it to call only within a lambda returns to `1, 0`.
+  Call observations match fresh processes. A separate eligible unresolved
+  reader wakes on provider addition, parse breakage and repair and agrees
+  with a fresh index at each step.
+
+**Verification.** `./scripts/check-zig-version.sh` and
+`./scripts/check-kotlin-release.sh` confirmed Zig 0.17.1 and Kotlin 2.4.21.
+The before and after live probes used `zig build mcp -Doptimize=safe --
+--version` with the prepared parser inputs. The before binary was built
+from an isolated archive of `b66acc5`. Cases were checked through
+`semidx_find_definitions`, `semidx_references`, `semidx_context`, and
+`semidx_sync`. `zig fmt --check build.zig src tests` passed.
+`zig build test test-mcp preview-gate --cache-dir <empty-cache>
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all`
+passed 41 steps and 510 of 512 cases with two expected skips (Debug external
+scale and repository-only dogfood in the ordinary MCP test lane). All three
+preview profiles and 32 one-shot plus 32 sticky failure points passed.
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | Renaming and superclass cases match the compiler boundary. Collision callers remain withheld. |
+| Supported coverage | 2 | Package fallback, explicit alias, indirect chain repair and the direct-call control produce their expected facts. |
+| Incremental equivalence | 2 | Alias, inherited-classifier and provider-failure histories match fresh processes. |
+| Failure handling | 2 | Provider parse break and repair, plus the preview recovery lanes, pass. |
+| Fix root cause | 2 | The import guard and AST pruning address the original alias and lambda causes. The collision guard runs later than dependency collection. |
+| Fix before and after | 2 | Both original reproductions fail on `b66acc5` and pass on the reviewed fix. |
+| Fix neighboring counterexample | 0 | Legal overloads withheld by the frontend still register a provider dependency. |
+| Fix positive control | 2 | Direct reads still invalidate, including in the same file as the withheld declarations. |
+
+Keep Stage 4 pending until the collision case reports `1, 0` and the
+same-file direct-call control still reports `2, 1`.
