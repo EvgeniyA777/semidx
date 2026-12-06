@@ -182,6 +182,7 @@ answer was resolved.
 | [CORE.md](CORE.md) | Shared-core roster candidates and admission evidence |
 | [CONFORMANCE.md](CONFORMANCE.md) | Verification scenario families |
 | [MEMORY.md](MEMORY.md) | Current reality, gaps, risks, and priorities |
+| [docs/BACKLOG.md](docs/BACKLOG.md) | Open plans, follow-ups, and research ideas |
 | [docs/mcp/local_preview.md](docs/mcp/local_preview.md) | Building and using the local MCP preview |
 | [docs/spec/capability_matrix.md](docs/spec/capability_matrix.md) | Current preview coverage and limitations |
 
