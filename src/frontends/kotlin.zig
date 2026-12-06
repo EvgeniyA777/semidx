@@ -116,8 +116,14 @@ fn appendType(out: *std.ArrayList(u8), gpa: Allocator, node: ts.Node, source: []
 }
 
 fn signature(builder: *contract.BatchBuilder, node: ts.Node, name: []const u8, source: []const u8) ![]const u8 {
+    return signatureKey(builder.gpa, builder.arena.allocator(), node, name, source);
+}
+
+/// The normalized signature `name(T1,T2)` that `analyzeScope` compares to
+/// detect a collision, allocated with `result`; `gpa` holds the scratch.
+fn signatureKey(gpa: Allocator, result: Allocator, node: ts.Node, name: []const u8, source: []const u8) ![]const u8 {
     var types: std.ArrayList(u8) = .empty;
-    defer types.deinit(builder.gpa);
+    defer types.deinit(gpa);
     var first = true;
     var is_vararg = false;
     const parameters = child(node, "function_value_parameters").?;
@@ -130,18 +136,18 @@ fn signature(builder: *contract.BatchBuilder, node: ts.Node, name: []const u8, s
             }
         }
         if (!kind(item, "parameter")) continue;
-        if (!first) try types.append(builder.gpa, ',');
+        if (!first) try types.append(gpa, ',');
         first = false;
-        if (is_vararg) try types.appendSlice(builder.gpa, "vararg ");
+        if (is_vararg) try types.appendSlice(gpa, "vararg ");
         is_vararg = false;
         var parameter_children = item.namedChildren();
         while (parameter_children.next()) |part| {
             if (part.startByte() < child(item, ":").?.endByte() or isComment(part)) continue;
-            try appendType(&types, builder.gpa, part, source);
+            try appendType(&types, gpa, part, source);
             break;
         }
     }
-    return builder.print("{s}({s})", .{ name, types.items });
+    return std.fmt.allocPrint(result, "{s}({s})", .{ name, types.items });
 }
 
 const Container = struct {
@@ -1101,24 +1107,67 @@ pub const Context = struct {
     }
 };
 
-/// The callee names of the bare calls in the bodies of the unit's top-level
-/// non-extension functions that consult the context: those `recordCalls`
-/// visits outside nested callables, declarations and annotations, whose
-/// syntax `topLevelCallBlocker` admits and whose name no local binding of
-/// the caller takes. Each name the context settles becomes a lookup and a
-/// possible provider dependency, so a call the frontend leaves unresolved
-/// on its own must not contribute one.
+/// The non-extension functions declared directly in one scope that
+/// `analyzeScope` covers: those whose normalized signature no other function
+/// of the scope shares. It withholds the rest, so a context query made for
+/// one of them would make the unit read a provider for a callable it never
+/// records (Plan 026 Stage 3 independent review P2).
+const CoveredFunctions = struct {
+    /// Start bytes of the covered declarations.
+    starts: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    fn collect(gpa: Allocator, scope: ts.Node, source: []const u8) !CoveredFunctions {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const Declared = struct { start: u32, key: []const u8 };
+        var declared: std.ArrayList(Declared) = .empty;
+        var counts: std.StringHashMapUnmanaged(usize) = .empty;
+        var declarations = scope.namedChildren();
+        while (declarations.next()) |node| {
+            if (!kind(node, "function_declaration")) continue;
+            const name_node = node.childByFieldName("name") orelse continue;
+            if (isExtension(node, name_node)) continue;
+            const key = try signatureKey(scratch, scratch, node, identifierText(name_node, source), source);
+            const entry = try counts.getOrPut(scratch, key);
+            entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+            try declared.append(scratch, .{ .start = node.startByte(), .key = key });
+        }
+        var result: CoveredFunctions = .{};
+        errdefer result.deinit(gpa);
+        for (declared.items) |item| {
+            if (counts.get(item.key).? == 1) try result.starts.put(gpa, item.start, {});
+        }
+        return result;
+    }
+
+    fn contains(self: CoveredFunctions, node: ts.Node) bool {
+        return self.starts.contains(node.startByte());
+    }
+
+    fn deinit(self: *CoveredFunctions, gpa: Allocator) void {
+        self.starts.deinit(gpa);
+    }
+};
+
+/// The callee names of the bare calls in the bodies of the unit's covered
+/// top-level non-extension functions that consult the context: those
+/// `recordCalls` visits outside nested callables, declarations and
+/// annotations, whose syntax `topLevelCallBlocker` admits and whose name no
+/// local binding of the caller takes. Each name the context settles becomes
+/// a lookup and a possible provider dependency, so a call the frontend leaves
+/// unresolved on its own, or never records, must not contribute one.
 pub fn topLevelCallQueries(gpa: Allocator, root: ts.Node, source: []const u8) ![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     errdefer names.deinit(gpa);
     const Visit = struct { node: ts.Node, call_fragment: bool };
     var stack: std.ArrayList(Visit) = .empty;
     defer stack.deinit(gpa);
+    var covered = try CoveredFunctions.collect(gpa, root, source);
+    defer covered.deinit(gpa);
     var forms = root.namedChildren();
     while (forms.next()) |node| {
-        if (!kind(node, "function_declaration")) continue;
-        const name_node = node.childByFieldName("name") orelse continue;
-        if (isExtension(node, name_node)) continue;
+        if (!kind(node, "function_declaration") or !covered.contains(node)) continue;
         const body = child(node, "function_body") orelse continue;
         var locals = try collectLocalBindings(gpa, node, source);
         defer locals.deinit(gpa);
@@ -1224,26 +1273,46 @@ fn signatureTypeNodes(function: ts.Node, out: *std.ArrayList(ts.Node), gpa: Allo
     if (returnTypeNode(function)) |written| try out.append(gpa, written);
 }
 
-/// Every simple written type name in a signature of a function this unit may
-/// cover, with the top-level type it is written in. A superset: the analysis
-/// context settles each, and the frontend asks only for the covered ones.
+/// Every simple written type name in a signature of a function this unit
+/// covers, with the top-level type it is written in. A callable a signature
+/// or type name collision withholds asks nothing, so it reads no provider.
+/// A superset otherwise: the analysis context settles each, and the frontend
+/// asks only for the names its own scopes do not shadow.
 pub fn signatureTypeQueries(gpa: Allocator, root: ts.Node, source: []const u8) ![]TypeQuery {
     var queries: std.ArrayList(TypeQuery) = .empty;
     errdefer queries.deinit(gpa);
     var written: std.ArrayList(ts.Node) = .empty;
     defer written.deinit(gpa);
+    var covered = try CoveredFunctions.collect(gpa, root, source);
+    defer covered.deinit(gpa);
+    // `analyzeUnit` withholds a type, with its method scope, when another
+    // top-level type of the unit has its name.
+    var type_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    defer type_counts.deinit(gpa);
     var forms = root.namedChildren();
     while (forms.next()) |node| {
+        if (typeRole(node, source) == null) continue;
+        const name = identifierText(node.childByFieldName("name") orelse continue, source);
+        const entry = try type_counts.getOrPut(gpa, name);
+        entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+    }
+    forms = root.namedChildren();
+    while (forms.next()) |node| {
         if (kind(node, "function_declaration")) {
-            try appendQueries(&queries, &written, gpa, node, "", source);
+            if (covered.contains(node)) try appendQueries(&queries, &written, gpa, node, "", source);
             continue;
         }
         if (typeRole(node, source) == null) continue;
         const owner = identifierText(node.childByFieldName("name") orelse continue, source);
+        if (type_counts.get(owner).? != 1) continue;
         const body = child(node, "class_body") orelse continue;
+        var members_covered = try CoveredFunctions.collect(gpa, body, source);
+        defer members_covered.deinit(gpa);
         var members = body.namedChildren();
         while (members.next()) |member| {
-            if (kind(member, "function_declaration")) try appendQueries(&queries, &written, gpa, member, owner, source);
+            if (kind(member, "function_declaration") and members_covered.contains(member)) {
+                try appendQueries(&queries, &written, gpa, member, owner, source);
+            }
         }
     }
     return queries.toOwnedSlice(gpa);
@@ -3490,5 +3559,55 @@ test "Kotlin top-level call queries name only the calls rule 2 consults" {
     for ([_][2][]const u8{ .{ "direct", "work" }, .{ "argued", "inner" }, .{ "annotated", "tagged" } }) |site| {
         const call = try expectOneCall(batch, site[0], site[1], null);
         try testing.expect(call.target == .external);
+    }
+}
+
+test "Kotlin context queries skip the callables a collision withholds" {
+    // Plan 026 Stage 3 independent review P2: `analyzeScope` withholds
+    // callables whose normalized signatures collide, and types whose names
+    // collide with their methods, so none of them may ask the context and
+    // become a provider dependency. Their covered neighbors still ask.
+    const source =
+        \\package app
+        \\
+        \\open class Left
+        \\open class Right
+        \\fun <T : Left> routed(value: T, token: Hidden): String = withheldCall()
+        \\fun <T : Right> routed(value: T, token: Hidden): String = withheldCall()
+        \\fun direct(token: Shown): String = coveredCall()
+        \\class Holder {
+        \\    fun <T : Left> m(value: T, token: MemberHidden) = 1
+        \\    fun <T : Right> m(value: T, token: MemberHidden) = 2
+        \\    fun fine(token: MemberShown) = 3
+        \\}
+        \\class Twin {
+        \\    fun twin(token: TwinType) = 4
+        \\}
+        \\class Twin
+    ;
+    var parser = try ts.Parser.init(.kotlin);
+    defer parser.deinit();
+    var tree = try parser.parse(source, null);
+    defer tree.deinit();
+    try testing.expect(!tree.root().hasError());
+
+    const calls = try topLevelCallQueries(testing.allocator, tree.root(), source);
+    defer testing.allocator.free(calls);
+    errdefer for (calls) |name| std.debug.print("call query: {s}\n", .{name});
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("coveredCall", calls[0]);
+
+    const types = try signatureTypeQueries(testing.allocator, tree.root(), source);
+    defer testing.allocator.free(types);
+    errdefer for (types) |query| std.debug.print("type query: {s}.{s}\n", .{ query.owner, query.name });
+    for (types) |query| {
+        for ([_][]const u8{ "Hidden", "MemberHidden", "TwinType" }) |withheld| {
+            try testing.expect(!eql(u8, query.name, withheld));
+        }
+    }
+    for ([_][2][]const u8{ .{ "", "Shown" }, .{ "Holder", "MemberShown" } }) |covered| {
+        for (types) |query| {
+            if (eql(u8, query.owner, covered[0]) and eql(u8, query.name, covered[1])) break;
+        } else return error.TestUnexpectedResult;
     }
 }

@@ -1612,3 +1612,61 @@ preview profiles and 32 one-shot plus 32 sticky failure points passed.
 
 Keep Stage 4 pending until the collision case reports `1, 0` and the
 same-file direct-call control still reports `2, 1`.
+
+### Stage 3 fix cycle 2, 2026-12-05
+
+Fix for the open P2 of the independent review of `134043f`, on top of
+`7a851a2`. Fix cycle count: 2. Toolchain: Zig 0.17.1.
+
+- **P2: fixed.** Context queries now skip every callable the frontend
+  withholds.
+  - **Change.** `kotlin.signatureKey` computes the normalized signature that
+    `analyzeScope` compares, and `signature` delegates to it, so both use one
+    rule. The new `kotlin.CoveredFunctions` holds the non-extension functions
+    of one scope whose key no other function there shares.
+    - `topLevelCallQueries` walks only covered top-level functions, so
+      colliding overloads no longer ask about their calls (rule 2).
+    - `signatureTypeQueries` asks only for covered top-level functions and,
+      inside a top-level type whose name no other top-level type of the unit
+      shares, only for covered methods (rule 1).
+    - The rule 1 variant is a neighboring case of the same root cause. It is
+      present since `b0090f0` (Stage 2): colliding overloads with a written
+      `Token` parameter made the unit depend on the provider of `Token`.
+  - **Tests.**
+    - The new `kotlin.zig` test "Kotlin context queries skip the callables a
+      collision withholds" pins the call queries to the covered caller and
+      requires no type query from colliding top-level overloads, colliding
+      methods, or the methods of a type whose name collides. The covered
+      neighbors' queries remain.
+    - The new `vertical_slice_test.zig` test "a Kotlin provider body edit
+      reanalyzes no unit whose only callers and signatures a collision
+      withholds" holds the review's colliding `routed` overloads, colliding
+      top-level and member overloads with a `Token` parameter, and a unit
+      that adds a covered `direct()` caller next to colliding overloads. Only
+      that unit depends on the provider. A body edit of the provider
+      analyzes 2 units, the direct call stays a fact, and calls match a fresh
+      index.
+    - Both tests failed before the change: the unit test on the
+      `withheldCall` query, the vertical slice test on `Routed.kt`.
+  - **Mutations.** Each mutant ran the full `zig build test` and was killed:
+    - type queries ignore signature collisions: the unit test, and the
+      vertical slice test on `Typed.kt`;
+    - call queries ignore signature collisions: both new tests and the
+      earlier query unit test;
+    - type queries ignore type name collisions: the unit test.
+  - **Live MCP** (`ReleaseSafe` `semidx-mcp`, the review's shape, one closed
+    root `src` with `Pick.kt` and `Reader.kt`):
+    - after an unchanged sync, a body-only edit of `pick()` reports
+      `analyzed: 1, invalidated: 0`;
+    - with `fun direct(): String = pick()` added to `Reader.kt`, the next
+      body edit reports `analyzed: 2, invalidated: 1`.
+- **Verification:**
+  - `./scripts/check-zig-version.sh`: 0.17.1. `zig fmt --check build.zig src
+    tests`: clean.
+  - `zig build test test-mcp preview-gate --summary all` (warm cache): exit
+    0, 41/41 steps, 385/386 tests passed with 1 skipped over the steps that
+    ran.
+  - `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6
+    steps.
+- **Status:** awaiting an independent review of fix cycle 2. Stage 4 is not
+  started.

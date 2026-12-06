@@ -9931,3 +9931,70 @@ test "a Kotlin provider body edit reanalyzes no reader that rule 2 leaves unreso
     try testing.expect(hasLine(lines.items, &.{ "Lambda.kt:.viaLambda -> ?pick [unresolved: Kotlin call is inside a lambda", "'pick'" }));
     try testing.expect(hasLine(lines.items, &.{ "Shadow.kt:.viaShadow -> ?pick [unresolved: a local Kotlin binding competes", "'pick'" }));
 }
+
+test "a Kotlin provider body edit reanalyzes no unit whose only callers and signatures a collision withholds" {
+    // Plan 026 Stage 3 independent review P2: overloads whose normalized
+    // signatures collide are withheld, so their calls and signature types
+    // read no provider. A covered caller in the same file still does.
+    const gpa = testing.allocator;
+    var tree = try Tree.initWithOptions(gpa, .{ .kotlin_closed_roots = kotlin_parity_roots });
+    defer tree.deinit();
+    const provider = "a/src/app/Pick.kt";
+    const routed = "a/src/app/Routed.kt";
+    const typed = "a/src/app/Typed.kt";
+    const mixed = "a/src/app/Mixed.kt";
+    try tree.write(provider, "package app\n\nfun pick(): String = \"one\"\n\nclass Token\n");
+    try tree.write(routed,
+        \\package app
+        \\
+        \\open class Left
+        \\open class Right
+        \\
+        \\fun <T : Left> routed(value: T): String = pick()
+        \\fun <T : Right> routed(value: T): String = pick()
+        \\
+    );
+    try tree.write(typed,
+        \\package app
+        \\
+        \\open class Up
+        \\open class Down
+        \\
+        \\fun <T : Up> typed(value: T, token: Token) = 1
+        \\fun <T : Down> typed(value: T, token: Token) = 2
+        \\
+        \\class Holder {
+        \\    fun <T : Up> member(value: T, token: Token) = 3
+        \\    fun <T : Down> member(value: T, token: Token) = 4
+        \\}
+        \\
+    );
+    try tree.write(mixed,
+        \\package app
+        \\
+        \\open class North
+        \\open class South
+        \\
+        \\fun <T : North> mixed(value: T): String = pick()
+        \\fun <T : South> mixed(value: T): String = pick()
+        \\fun direct(): String = pick()
+        \\
+    );
+    var lines = try expectKotlinCallParity(&tree);
+    freeLines(gpa, &lines);
+
+    try testing.expect(dependsOn(&tree.index, mixed, provider));
+    for ([_][]const u8{ routed, typed }) |reader| {
+        errdefer std.debug.print("reader: {s}\n", .{reader});
+        try testing.expect(!dependsOn(&tree.index, reader, provider));
+    }
+
+    const before = tree.invocations();
+    try tree.write(provider, "package app\n\nfun pick(): String = \"two\"\n\nclass Token\n");
+    lines = try expectKotlinCallParity(&tree);
+    defer freeLines(gpa, &lines);
+    // `expectKotlinCallParity` rescans `tree` once: the provider and the
+    // covered direct caller.
+    try testing.expectEqual(@as(usize, 2), tree.invocations() - before);
+    try testing.expect(hasLine(lines.items, &.{ "Mixed.kt:.direct -> a/src/app/Pick.kt:function:pick [fact:", "'pick'" }));
+}
