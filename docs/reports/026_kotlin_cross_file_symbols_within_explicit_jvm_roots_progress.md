@@ -2222,3 +2222,170 @@ compiler afterwards.
 | H08 | `Main.kt` `main(args)` | `interpreter/Interpreter.kt` `initialMachine` | 1 |
 | H09 | `controllers/LW.kt` `likelihoodWeighting(m: M)` | `interpreter/Interpreter.kt` `resume` | any |
 | H10 | `controllers/SMC.kt` `runSMC(program, rngs, n)` | `controllers/SMC.kt` `advance` | 1 |
+
+### Run conditions
+
+Every Stage 5 number below comes from one ReleaseSafe `semidx-mcp` built with
+Zig 0.17.1 from `5f068b0`, whose `src/` and `build.zig` equal the accepted
+`7402ea7`. Each run is a fresh process over stdio on macOS arm64. It
+synchronizes once, pages `semidx_find_definitions` over every current Kotlin
+definition, and pages each definition's outgoing `semidx_references` with
+`detail: "full"`. Claims are counted once by assertion id, and a fact is
+assigned to a rule by its resolution method. The corpora are clean
+checkouts at their recorded revisions, outside this workspace.
+
+### Corpus comparison
+
+"Off" omits the option and "on" passes the listed roots. Units are
+total/current/pending. Fact and unresolved totals are `semidx_health`
+current assertions, existence and containment included. The last two
+columns count CALLS and REFERENCES claims of Kotlin definitions.
+
+| Corpus and revision | Mode | Units | Definitions | Facts / unresolved | Facts by rule | Unresolved by rule |
+| --- | --- | --- | ---: | --- | --- | --- |
+| fixture `kotlin-cross-file` (`compilation_a`, `compilation_b`) | off | 12/12/0 | 135 | 295 / 134 | none | ADR 017: 134 calls |
+| | on | 12/12/0 | 135 | 500 / 221 | rule 1: 48, rule 2: 23, rule 3: 6 | rule 1: 116 refs; top-level calls: 89; rule 3: 15; methods: 1 |
+| `gameboy-lib` `902ff72` (`gameboy-lib/src/main/kotlin`) | off | 183/183/0 | 698 | 1,766 / 1,249 | ADR 017: 3 | ADR 017: 1,249 calls |
+| | on | 183/183/0 | 698 | 2,239 / 1,560 | rule 1: 15, ADR 017: 3 | rule 1: 311 refs; ADR 017: 1,249 calls |
+| `kotlin-simple-json` `bc25b45` (`src/main/kotlin`) | off | 35/35/0 | 50 | 171 / 166 | none | ADR 017: 166 calls |
+| | on | 35/35/0 | 50 | 201 / 175 | rule 2: 7 | rule 1: 16 refs; top-level calls: 158; methods: 1 |
+| `HOPPL-Interpreter` `b161aa7` (`src/main/kotlin`) | off | 16/16/0 | 286 | 605 / 1,107 | none | ADR 017: 1,107 calls |
+| | on | 16/16/0 | 286 | 793 / 1,240 | rule 1: 41 | rule 1: 133 refs; top-level calls: 331; rule 3: 18; methods: 758 |
+| `ktlint` `a6d2533` | off | 417/395/22 | 2,094 | 5,023 / 10,099 | none | ADR 017: 10,099 calls |
+| `kotlinx.coroutines` 1.10.2 common sources `5f89004` | off | 111/109/2 | 916 | 2,055 / 1,793 | none | ADR 017: 1,793 calls |
+
+- **Same scan identity.** Each corpus reports one `source_state_id` with the
+  option omitted and enabled, as ADR 023 requires.
+- **Fixture.** The fixture grew from 10 to 12 units and from 110 to 135
+  definitions after Stage 0, when the rule 1 amendment twins and the
+  wildcard and renaming-import controls were added. Without the option a
+  top-level function's calls keep "Kotlin call in a top-level function has
+  no established member receiver" (104) and ADR 017's navigation reason.
+  With it they carry the rule 2 and rule 3 guards; the call count stays
+  134.
+- **`gameboy-lib`, `kotlin-simple-json`, `ktlint`.** These equal their
+  recorded baselines: the same `source_state_id`, unit counts, definitions,
+  and health totals as Stage 0 for `ktlint` and `gameboy-lib`, and as Stage 3
+  for `kotlin-simple-json`.
+- **`kotlinx.coroutines`, delta recorded.** Plan 020's closure run reported
+  1,868 unresolved calls; this run reports 1,793 with the same 916
+  definitions and 109 current plus 2 failing units. The delta is -75 calls.
+  A ReleaseSafe build of `08bb814`, the last revision before Plan 026's
+  first code commit, built with that revision's pinned Zig 0.16.0, publishes
+  the same `source_state_id` and the identical set of 1,793 call claims and
+  916 definitions (compared by source, target, resolution, reason and
+  evidence line). So Plan 026 did not change this corpus. The delta arose
+  between Plan 020's closure measurement (`df15256`) and `08bb814`. This
+  comparison does not establish which commit caused it.
+
+### Labeled query replay
+
+| Corpus | Rule | Eligible positives: correct / incorrect / missed | Fallbacks unresolved or no claim | Parser failures |
+| --- | --- | --- | --- | --- |
+| fixture, on | rule 1 | 9 / 0 / 0 | 10 of 10 | 0 |
+| fixture, on | rule 2 | 8 / 0 / 0 | 11 of 11 | 0 |
+| fixture, on | rule 3 | 6 / 0 / 0 | 18 of 18 | 0 |
+| fixture, off | all | 0 / 0 / 23 (no claim for rule 1, ADR 017 reasons for calls) | 39 of 39 | 0 |
+| `gameboy-lib` G01–G17, on | rule 1 | 15 / 0 / 0 | G14, G15 unresolved; G16, G17 no claim | 0 |
+| `kotlin-simple-json` K01–K15, on | rule 2 | 7 / 0 / 0 | K08 unresolved (value parameters); K09–K15 unresolved (inside a lambda) | 0 |
+| `ktlint` Q01–Q19, off | all | not eligible | 5 unresolved and 14 absent, each as at Stage 0 | 22 pending units, as at Stage 0 |
+
+- A fixture label counts as correct when every expected target of its
+  source line is a fact and no other fact shares the line. The fixture
+  queries add the rule 1 amendment and import controls (62 in all).
+- The only facts each real corpus gains are the labeled ones: 15 in
+  `gameboy-lib` and 7 in `kotlin-simple-json`.
+- `HOPPL-Interpreter`'s 41 rule 1 facts were checked against `javap -s -p`:
+  each target's internal name appears in the descriptor of the source
+  callable's name in its class (41 of 41). The check matches by name, so an
+  overload could hide a mismatch; the corpus declares none on these
+  callables.
+
+### Impact question replay
+
+All 16 `HOPPL-Interpreter` units were current at the replay, and the closed
+root parsed completely. Each question used ids from one
+`semidx_find_definitions` snapshot. Every answer was a completed
+`no_path`: no candidate budget was reached (3 to 21 candidates inspected
+out of 100,000) and no analysis was unavailable. `javap -c -p -l` on the
+evidence compilation confirms each route below: every call is an
+`invokevirtual` or `invokestatic` of the named declaration, at the source
+line given. Calls inside `repeat` and `map` appear in the caller because
+those functions are inline.
+
+| ID | Compiler-confirmed route | First missing call | semidx reason | Further blockers on the route |
+| --- | --- | --- | --- | --- |
+| H01 | `resume` → `M.popC` | `Interpreter.kt:54` `m.popC()` | parameter receiver may be refined or read | none |
+| H02 | `resume` → `M.peekV` | `Interpreter.kt:71` `m.peekV()` | parameter receiver may be refined or read | the call is also an argument of `StepResult.Done(...)` |
+| H03 | `stepLet` → `M.popV` | `Interpreter.kt:132` `m.popV()` | parameter receiver may be refined or read | the call is also an argument of `to` |
+| H04 | `stepCall` → `M.popV` | `Interpreter.kt:144` `m.popV()` in `repeat(f.n) { … }` | navigation in a lambda has an unestablished receiver | the second site, line 146, follows calls and parameter reads |
+| H05 | `send` → `M.pushV` | `Interpreter.kt:74` `m.pushV(value)` | call passes value arguments | none |
+| H06 | `advance` → `resume` → `M.popC` | `SMC.kt:13` `resume(m)` | call passes value arguments | H01 |
+| H07 | `run` → `resume` → `M.peekV` | `Runner.kt:16` `resume(m)` | call passes value arguments | H02 |
+| H08 | `main` → `initialMachine` | `Main.kt:18` `initialMachine(program)` (compiled as `initialMachine$default`) | call passes value arguments | the callee declares a default parameter value |
+| H09 | `likelihoodWeighting` → `run` → `resume` | `LW.kt:19` `run(m)` (compiled as `run$default`) | call passes value arguments | `Runner.kt:16` `resume(m)`, value arguments |
+| H10 | `runSMC(program, rngs, n)` → `advance` | `SMC.kt:41` `advance(it)` in `map { … }` | call is inside a lambda | value argument |
+
+- **Rule 3 cases of the first missing call** (10 questions checked, none
+  with an unverified target): a parameter read before the call, 3 (H01 and
+  H02 read `m.C` in the `while` condition at line 53, H03 reads the other
+  parameter `f` at line 131); a nested lambda, 1 (H04); a second call on the
+  same parameter, an earlier unrelated call, and a default parameter value,
+  0. The other 6 first missing calls pass value arguments, which no rule
+  covers.
+- **Receiver shape probe.** A scratch copy of the root with one added file,
+  `fun probePopC(m: M): Frame = m.popC()` and the same for `peekV` and
+  `popV`, compiles to `invokevirtual hoppl/interpreter/M.popC` and so on,
+  and semidx records three rule 3 facts on `Machine.kt` lines 57, 66 and 63.
+  So `M` and its members pass every rule 3 shape guard, and on H01–H04 the
+  ordering proof is the only rule 3 blocker. Nothing from the probe was kept.
+- **Screening observation, outside the question set.** In
+  `alluhemanth/chess-core`, `println("\n${game.getBoard()}")` evaluates
+  `game.getBoard()` before `println`, but the flow walk records the outer
+  call first and so leaves the inner one unresolved. This adds a sixth case,
+  a call nested in another call's arguments, which H02 and H03 also
+  contain after their first blocker.
+- **Prioritization.** A second call on the same parameter blocked none of
+  the 10 questions, so Follow-up 024 does not move it first. Its order now
+  follows the observed gaps: reads that cannot refine a parameter, argument
+  applicability, inline lambdas, and calls nested in arguments.
+
+### Documentation closure
+
+- `docs/spec/capability_matrix.md`: the Kotlin section names ADR 023, adds
+  a "Closed JVM roots (opt-in facts)" row, the closed-root unresolved
+  reasons, the remaining false negatives, and an evidence row.
+- `SPEC.md`: an implemented-slice row for ADR 023 and Plan 026.
+- `docs/mcp/local_preview.md`: the `--kotlin-closed-root` launch option,
+  its validation and exit status, and the note that `source_state_id` does
+  not identify analysis options.
+- ADR 017 links ADR 023 as its opt-in successor.
+- Follow-up 024 and its index row record the narrowed scope and the
+  priority order above. The follow-up stays open.
+- `MEMORY.md`: the Plan 026 status and one Kotlin known-gap line.
+- Drift check: the constitution, `CORE.md` and `CONFORMANCE.md` need no
+  change. No new relationship kind, contract, persistence or runtime
+  dependency was added, and the existing `REFERENCES` and `CALLS` meanings
+  hold. `GLOSSARY.md` needs no new term: "closed root" is defined by
+  ADR 023.
+
+### Verification
+
+No source, test or build file changed in Stage 5.
+
+- `./scripts/check-zig-version.sh`: 0.17.1. `zig fmt --check build.zig src
+  tests`: clean.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6 steps.
+- `zig build test test-mcp preview-gate --cache-dir <empty> -j5 --summary
+  all`: exit 0, 41/41 steps, 517/519 tests passed with the 2 expected skips;
+  48 preview-gate hard passes; dogfood recovery over 130 units with 32
+  one-shot and 32 sticky failure points.
+- `./scripts/check-plan-status.sh`: no drift. `./scripts/check-register-status.sh`:
+  no drift.
+
+### Status
+
+Stage 5's corpus comparison, labeled replay, impact questions and
+documentation updates are complete and await the closure review. The plan
+and this log stay `in_progress` until that review accepts them and records
+the closure.

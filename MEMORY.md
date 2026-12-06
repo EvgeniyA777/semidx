@@ -170,7 +170,7 @@ documents that own history, rationale, and evidence.
   ([matrix](docs/spec/capability_matrix.md#kotlin);
   [P1 closure](docs/reports/020_minimal_kotlin_frontend_progress.md#receiver-refinement-p1-closure-2026-12-03)).
   With the opt-in `--kotlin-closed-root` ([Plan 026](docs/plans/026_kotlin_cross_file_symbols_within_explicit_jvm_roots.md),
-  Stage 4 accepted, Stage 5 pending), `T` and `T?` signature types of
+  Stage 5 awaiting closure review), `T` and `T?` signature types of
   covered callables also gain `REFERENCES` to top-level classifiers of the same
   root under
   [ADR 023](docs/adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md)
@@ -270,6 +270,8 @@ documents that own history, rationale, and evidence.
   `mix.exs` dependencies ([Follow-up 025](docs/followups/025_elixir_remaining_macro_and_protocol_surface.md)).
 - No Swift `extension` merging, module or cross-file calls, `init`/properties, or
   macro and `#if` evaluation ([Follow-up 026](docs/followups/026_swift_module_and_extension_resolution.md)).
+- No Kotlin call facts for calls with arguments, calls after a parameter read or in
+  lambdas, extensions, or build-file inputs, even in closed roots ([Follow-up 024](docs/followups/024_kotlin_package_and_receiver_coverage.md)).
 - No Java on-demand or static import resolution, qualified names, nested classes,
   inherited target selection, classpath symbols, enum/record/annotation targets,
   interface constants, or build descriptors: cross-module visibility a build

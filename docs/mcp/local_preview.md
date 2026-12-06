@@ -4,7 +4,7 @@ doc_type: "reference"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-12-05"
+updated: "2026-12-06"
 ---
 
 # Local MCP Preview
@@ -104,6 +104,7 @@ zig build mcp -- --root .                  # same, through the build system
 | Option | Meaning |
 | --- | --- |
 | `--root <dir>` | Directory to index. Default: the current directory. Result paths are relative to it and `/`-separated. |
+| `--kotlin-closed-root <dir>` | Repeatable opt-in: a directory relative to `--root` (`.` for the whole root) that holds one independent source-only Kotlin/JVM compilation. You assert that its Kotlin files, the Kotlin stdlib and the JDK are the compilation's only inputs: no generated or Java sources, friend modules, compiler plugins or other libraries. semidx reads no build file and does not check this. Inside such a root, Kotlin signature types, bare top-level calls and calls on typed parameters can become cross-file facts ([ADR 023](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md), [capability matrix](../spec/capability_matrix.md#kotlin)). An absolute path, a `..` segment, an overlap, a duplicate, a symbolic link, an excluded directory, or a directory missing at startup stops startup with exit status 1 and names the reason on stderr. Changing the roots takes a new process. |
 | `--allow-evidence-text` | Opt-in: include the source text producers recorded as evidence for each claim, at most 400 bytes per claim. Off by default. See [Source Text](#source-text). |
 | `--call-path-max-candidates <n>` | Lower the [call path](#call-paths) candidate budget from its qualified default of 100,000 to `n`, at least 1. A larger value is a usage error. |
 | `--version` | Print `semidx-mcp <product version>` to stdout and exit. |
@@ -324,7 +325,10 @@ Every structured result carries:
 Every successful result additionally carries `snapshot.source_state_id`
 (64 lowercase hex characters, a deterministic identity over what the scan
 immediately before that result saw — [ADR 014](../adr/014_distinguish_snapshot_analysis_from_working_copy_sync.md)
-D2) and `working_copy: {status, observed_source_state_id}`. `semidx_outline`,
+D2) and `working_copy: {status, observed_source_state_id}`. The identity
+covers discovery input and scan policy, not analysis options: two processes
+over the same files with different `--kotlin-closed-root` lists report the same
+`source_state_id` and publish different Kotlin facts. `semidx_outline`,
 `semidx_repo_map`, `semidx_find_definitions`, `semidx_references`,
 `semidx_context`, and `semidx_rank_context` run this comparison as a
 fail-closed preflight (ADR 014 D4) immediately before answering: a match

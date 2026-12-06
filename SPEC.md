@@ -4,7 +4,7 @@ doc_type: "specification"
 lifecycle: "active"
 status: "draft"
 agent_action: "reference_for_context"
-updated: "2026-12-01"
+updated: "2026-12-06"
 ---
 
 # semidx Requirements
@@ -138,6 +138,7 @@ publishes a contract, and none admits a shared-core `module` or `IMPORTS`.
 | Elixir ExUnit entities, closed open-imports, captures, structs, guards, and protocols | [020](docs/adr/020_elixir_exunit_open_imports_captures_and_protocols.md) | [023](docs/plans/023_elixir_exunit_open_imports_captures_and_protocols.md) | [023](docs/reports/023_elixir_exunit_open_imports_captures_and_protocols_progress.md) |
 | Elixir `@behaviour` references, `import Kernel, except:`, and multi-target `defimpl` | [021](docs/adr/021_elixir_behaviours_kernel_except_and_multi_target_defimpl.md) | [024](docs/plans/024_elixir_behaviours_kernel_except_and_multi_target_defimpl.md) | [024](docs/reports/024_elixir_behaviours_kernel_except_and_multi_target_defimpl_progress.md) |
 | Minimal Kotlin frontend | [017](docs/adr/017_add_minimal_kotlin_frontend.md) | [020](docs/plans/020_minimal_kotlin_frontend.md) | [020](docs/reports/020_minimal_kotlin_frontend_progress.md) |
+| Kotlin cross-file symbols within explicit closed JVM roots (opt-in) | [023](docs/adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md) | [026](docs/plans/026_kotlin_cross_file_symbols_within_explicit_jvm_roots.md) | [026](docs/reports/026_kotlin_cross_file_symbols_within_explicit_jvm_roots_progress.md) |
 | Minimal Swift frontend | [018](docs/adr/018_add_minimal_swift_frontend.md) | [021](docs/plans/021_minimal_swift_frontend.md) | [021](docs/reports/021_minimal_swift_frontend_progress.md) |
 
 A new slice adds one row here and states its coverage in the capability matrix.

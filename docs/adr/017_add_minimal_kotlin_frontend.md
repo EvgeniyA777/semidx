@@ -4,10 +4,15 @@ doc_type: "adr"
 lifecycle: "accepted"
 status: "accepted"
 agent_action: "reference_for_context"
-updated: "2026-12-03"
+updated: "2026-12-06"
 ---
 
 # 017: Add A Minimal Kotlin Frontend
+
+> **Opt-in successor.** [ADR 023](023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md)
+> adds cross-file signature types, top-level calls and calls on typed
+> parameters inside explicit closed Kotlin/JVM roots. Without that option, and
+> outside every configured root, this record still defines Kotlin behavior.
 
 ## Feature Or Dependency
 
