@@ -2083,3 +2083,74 @@ Fix for the open P2 of the independent review of `c75b2a8`, on top of
     steps.
 - **Status:** awaiting an independent review of fix cycle 1. Stage 5 is not
   started.
+
+### Independent Review Of Stage 4 Fix Cycle 1, 2026-12-05
+
+Reviewed `7402ea7` against `c75b2a8` and the Stage 3 baseline `6658a4f`.
+
+- **P2: fixed.** `analyze` [enables the index](../../src/frontends/kotlin.zig#L1682)
+  only when a scoped rule 3 answer is local. Insertion into the
+  [owner/member map](../../src/frontends/kotlin.zig#L1364) replaces the
+  previous scan over all earlier entries. Equal owner/member pairs withhold
+  the target on the second entry. External answers still go directly to
+  their resolved entity. The Stage 4 P3 documentation correction was
+  completed in `1c6d023`.
+
+**Independent scale reproduction.** Two fresh ReleaseSafe processes per
+configuration on macOS arm64, interleaved by revision, with the original
+100-method-per-class shape. The scoped file adds `fun use(c: C0000): Int =
+c.m000()`. Each process indexed one source unit and exited 0 with empty
+stdout. Values are child user CPU seconds.
+
+| Probe | `6658a4f` | `c75b2a8` | `7402ea7` |
+| --- | ---: | ---: | ---: |
+| Default, 12,000 methods | 0.801–0.814 | 1.247–1.250 | 0.798–0.800 |
+| Default, 24,000 methods | 1.596–1.603 | 3.028–3.387 | 1.430–1.605 |
+| Closed root, same-file answer, 24,000 methods | 5.365–5.730 | 5.845–7.181 | 4.563–5.535 |
+
+The original warm-sync reproduction at 24,000 methods also returned to
+baseline. Editing one method body and restoring it took 1.332 and 1.346 s
+on `6658a4f`, 2.620 and 2.630 s on `c75b2a8`, and 1.330 and 1.319 s on
+`7402ea7` (wall time). Each edit reported `analyzed: 1, invalidated: 0`.
+
+**Independent ReleaseSafe MCP check.** Same-file `Local.ping` and
+`Other.ping` and cross-file `Far.ping` each resolved to the expected owner
+and file. Adding a `Local.ping(Int)` overload withdrew only the `Local`
+fact and reported the member-name ambiguity. Removing both same-file call
+sites preserved `Far.ping` in the external-only state. Restoring the
+initial file recovered both local facts. Both Stage 4 binaries agreed in
+all four states. After each sync, the long-lived and fresh servers agreed
+by owner, file, resolution or unresolved reason, evidence range, and
+freshness.
+
+**Verification.** Zig 0.17.1, `zig fmt --check build.zig src tests`, and
+the parser-free `zig build test-core -Dgrammars-dir=/nonexistent
+-Dtree-sitter-prefix=/nonexistent --cache-dir <core-cache> --summary all`
+passed. The last command used an empty local cache and passed 115 of 116
+tests with one expected skip. In a temporary archive, the targeted
+`zig test --test-filter 'review same-file Kotlin method map survives allocation failures'`
+injected failure at each allocation in `kotlin.analyze` with a local rule
+3 answer and a test-owned batch. The success case emitted the expected
+call. Every injected failure unwound cleanly.
+
+`zig build test test-mcp preview-gate --cache-dir <full-cache>
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all`
+exited 0 with an empty local cache and 41 of 41 steps. It passed 517 of
+519 tests, with the expected Debug external-scale and ordinary MCP
+repository-only skips. The `fixture`, `sync-trust`, and `repository-copy`
+preview profiles passed.
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | The scoped MCP check found the exact declaration for each same-name owner and reported the overload boundary as unresolved. |
+| Supported coverage | 2 | Same-file, mixed and external-only cases retained their exact targets. The method index test checks zero capacity without a local answer and 24,000 distinct pairs when enabled. |
+| Incremental equivalence | 2 | The overload, external-only and restore edits agreed with fresh servers. Each warm scale edit reanalyzed only the changed unit. |
+| Failure handling | 2 | The isolated `kotlin.analyze` allocation sweep ran with the local map enabled and detected no leaks. |
+| Root cause | 2 | The default analysis allocated an unused index and scanned all prior entries on insertion. The gate skips those allocations and the keyed map removes the scan. |
+| Before and after | 2 | Both original default scale and warm-sync probes reproduced on `c75b2a8` and returned to Stage 3 cost on `7402ea7`. |
+| Neighboring counterexample | 2 | Ambiguity in one owner spared the same-name method in the other. The external-only case passed with an empty local index. |
+| Positive control | 2 | Scoped analysis of the large fixture stayed at baseline cost and the small live case retained the exact same-file facts. |
+
+**Decision: Stage 4 accepted at `7402ea7` after one fix cycle.** P2 is
+closed. The pre-existing closed-root scaling issue remains recorded in
+the fix log. Stage 5 corpus comparison is next.
