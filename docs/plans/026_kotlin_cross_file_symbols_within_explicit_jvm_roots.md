@@ -4,7 +4,7 @@ doc_type: "plan"
 lifecycle: "active"
 status: "in_progress"
 agent_action: "reference_for_context"
-updated: "2026-12-04"
+updated: "2026-12-05"
 ---
 
 # 026: Kotlin Cross-File Symbols Within Explicit JVM Roots
@@ -149,6 +149,23 @@ and frontend-specific work can proceed independently.
   Re-run the labeled JVM corpus queries. Report incorrect targets, found
   targets, unresolved occurrences and parser failures by rule. Separate the
   acceptance results for eligible queries from the remaining coverage gaps.
+- Before replay, record a small set of impact questions from real Kotlin/JVM
+  code in the pinned corpus or application. Record the revision, compilation
+  options, caller, callee and any hop bound. Use `semidx_call_path` on the
+  synchronized index. For a completed negative with an independently verified
+  static call path, record the first missing call site, the declaration
+  selected by the pinned compiler, and any additional blockers on that route.
+  Record search or response limits, unavailable analysis and incomplete build
+  inputs separately from missing call facts.
+- In the progress log, count questions whose first missing call falls into
+  each rule 3 case. Distinguish a second call on the same parameter, an
+  earlier unrelated call, a parameter read, a default parameter value, and a
+  nested lambda.
+  Keep the number of questions checked and identify any unverified target.
+  Use repeated, compiler-confirmed gaps to prioritize updates to
+  [Follow-up 024](../followups/024_kotlin_package_and_receiver_coverage.md).
+  Evaluate a second call on the same parameter first if it repeatedly blocks
+  a task. Any rule expansion goes through a subsequent plan.
 - Update the Kotlin capability-matrix section, implemented-slice row in
   `SPEC.md`, `MEMORY.md`, preview launch and source-state documentation,
   and remaining scope in Follow-up 024 and its index entry. Link ADR 017 to
