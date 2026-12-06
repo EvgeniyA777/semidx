@@ -2154,3 +2154,71 @@ preview profiles passed.
 **Decision: Stage 4 accepted at `7402ea7` after one fix cycle.** P2 is
 closed. The pre-existing closed-root scaling issue remains recorded in
 the fix log. Stage 5 corpus comparison is next.
+
+## Stage 5: Corpus Comparison And Closure, 2026-12-06
+
+Status: in progress. Base `539c232`.
+
+### Rule 3 evidence corpus and impact questions, recorded before replay
+
+**Operator decision, 2026-12-06.** Keep the pinned corpora at their
+revisions and re-run their labeled queries with one fresh `semidx-mcp` built
+with Zig 0.17.1. Keep earlier results as the historical baseline and record
+any delta with its run conditions; a version difference alone does not
+establish a cause. Add one real Kotlin/JVM compilation inside the ADR 023
+build-input contract that contains rule 3 call shapes, pin it, and record the
+impact questions before replay. `gameboy-lib` and `kotlin-simple-json` have 0
+rule 3 call shapes, so the rule 3 gap rate on them stays unmeasured. `ktlint`
+remains a default-mode compatibility check.
+
+**Screening.** A `gh search repos` sweep restricted to Kotlin, at least 3
+stars and at most 3 MB, over 30 topic queries (interpreters, puzzles, games,
+simulations, algorithms, katas and others) gave 592 repositories after
+excluding Android, Compose, multiplatform, Spring and Ktor names. Each was
+cloned at depth 1. A build-file screen rejected compiler plugins, Java
+sources and main dependencies other than the Kotlin stdlib or reflect, and
+`semidx-mcp` ran with `--kotlin-closed-root src/main/kotlin` (`src` for a
+flat layout without `src/test` or `src/main`). Results:
+
+- 66 + 19 candidates were clean and closed, 131 + 35 failed the build-file
+  screen, 6 + 4 left a pending unit, and 331 had no Kotlin source root.
+- Only one rule 3 fact appeared, in a Kotlin/Wasm multiplatform project
+  outside the contract. Every clean candidate that reached a rule 3 call
+  shape left it unresolved, almost always with "the Kotlin parameter
+  receiver may be refined or read before this call".
+- Selected: `LeoBrasileo/HOPPL-Interpreter`, the candidate with the most
+  rule 3 call shapes (16 refinement refusals, 2 receiver-shape refusals) on
+  receivers of its own classes. The runner-up, `alluhemanth/chess-core`
+  (MIT, 13 shapes), passes its receivers through a class annotated
+  `@Suppress`, which ADR 023 excludes as a provider.
+
+**Pin and audit.** `https://github.com/LeoBrasileo/HOPPL-Interpreter` at
+`b161aa7807bafb870c4523fea1c7823da40955d5`, an interpreter for a Lisp-like
+probabilistic language. The repository has no license file; no third-party
+file was added to this workspace. Closed root `src/main/kotlin`: 11 `.kt`
+files and 0 `.java` files in packages under `hoppl`. `build.gradle.kts`
+applies `kotlin("jvm") 2.0.21` and `application` and declares only
+`testImplementation(kotlin("test"))`. The main sources import only the
+stdlib and `java.util`. The evidence compilation is
+`kotlinc-jvm -no-reflect -d <out> @<the 11 main files>`; with
+`kotlinc-jvm 2.4.21` it exits 0 with no warning and writes 53 classes.
+
+**Impact questions.** Each asks whether the caller reaches the callee, on
+an index started with `--kotlin-closed-root src/main/kotlin` and
+synchronized. Paths are relative to `src/main/kotlin/hoppl/`. "Any" means no
+hop bound. The questions were chosen from the source before any
+`semidx_call_path` call; the expected static route is checked with the
+compiler afterwards.
+
+| ID | Caller | Callee | Hop bound |
+| --- | --- | --- | --- |
+| H01 | `interpreter/Interpreter.kt` `resume(m: M)` | `interpreter/Machine.kt` `M.popC` | 1 |
+| H02 | `interpreter/Interpreter.kt` `resume(m: M)` | `M.peekV` | 1 |
+| H03 | `interpreter/Interpreter.kt` `stepLet(m: M, f: LetK)` | `M.popV` | 1 |
+| H04 | `interpreter/Interpreter.kt` `stepCall(m: M, f: CallK)` | `M.popV` | 1 |
+| H05 | `interpreter/Interpreter.kt` `send(m: M, value: HVal)` | `M.pushV` | 1 |
+| H06 | `controllers/SMC.kt` `advance(m: M)` | `M.popC` | any |
+| H07 | `controllers/Runner.kt` `run(m: M, x0, cache)` | `M.peekV` | any |
+| H08 | `Main.kt` `main(args)` | `interpreter/Interpreter.kt` `initialMachine` | 1 |
+| H09 | `controllers/LW.kt` `likelihoodWeighting(m: M)` | `interpreter/Interpreter.kt` `resume` | any |
+| H10 | `controllers/SMC.kt` `runSMC(program, rngs, n)` | `controllers/SMC.kt` `advance` | 1 |
