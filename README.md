@@ -8,6 +8,23 @@ records source entities, program relationships, resolution, freshness,
 provenance, identity, and diagnostics so search tools, MCP clients, IDEs, and AI
 coding agents can ask better questions before reading piles of files.
 
+## Language Coverage
+
+Preview coverage in the current source tree. Each language links to its
+detailed coverage and limitations.
+
+| Language | Examples |
+| --- | --- |
+| [Java](docs/spec/capability_matrix.md#java) | Classes, interfaces, type references, and selected method calls |
+| [Kotlin](docs/spec/capability_matrix.md#kotlin) | Top-level types and functions, direct methods, and selected member calls |
+| [Swift](docs/spec/capability_matrix.md#swift) | Types, protocols, and selected calls within private classes and structs |
+| [Python](docs/spec/capability_matrix.md#python) | Functions, classes, selected imported calls, and type evidence from `.pyi` stubs |
+| [Zig](docs/spec/capability_matrix.md#zig) | Functions, containers, and selected calls through local import aliases |
+| [Clojure](docs/spec/capability_matrix.md#clojure) | `ns`, `def`, `defn`, and selected calls and references within a file |
+| [Elixir](docs/spec/capability_matrix.md#elixir) | Modules, protocols, implementations, and ExUnit tests |
+
+## What It Helps With
+
 Think of it as local semantic code indexing for AI agent code search and impact
 analysis, with provenance attached to every answer that matters.
 
@@ -17,8 +34,6 @@ it. If semidx reports a relationship as a fact, that relationship was
 established by source ingestion, a language frontend, or exact graph resolution.
 If it cannot prove something, it keeps the answer unresolved, unsupported,
 stale, unavailable, or approximate instead of dressing a guess as knowledge.
-
-## What It Helps With
 
 semidx is aimed at developers who use coding agents on real repositories and
 want local, bounded, source-aware context:
@@ -35,20 +50,15 @@ honest semantic context that is local, queryable, and explicit about its limits.
 
 ## Current Preview
 
-**Status: first vertical slice, `0.1.0-preview.4`.** semidx currently ships as a
-source-built local MCP stdio preview called `semidx-mcp`. It indexes Java,
-Clojure, Zig, Python, Elixir, Kotlin, and Swift source with coverage limited to the
-constructs documented in the capability matrix. Unsupported and unresolved
-cases remain visible.
+semidx is available as a source-built local MCP stdio preview called
+`semidx-mcp`.
 
 This preview does not publish a stable semantic contract, broad language-support
 promise, packaged binary release, remote service, persistence, file watching, or
 source-text output by default.
 
-See the [preview capability matrix](docs/spec/capability_matrix.md) for exact
-coverage and limitations, and the
-[v0.1.0-preview.4 release notes](docs/releases/v0.1.0-preview.4.md) for what
-changed in the current preview.
+See the [v0.1.0-preview.4 release notes](docs/releases/v0.1.0-preview.4.md) for
+what changed in the tagged preview.
 
 ## Quick Start
 
