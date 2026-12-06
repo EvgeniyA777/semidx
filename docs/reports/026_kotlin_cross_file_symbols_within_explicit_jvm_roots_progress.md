@@ -1670,3 +1670,73 @@ Fix for the open P2 of the independent review of `134043f`, on top of
     steps.
 - **Status:** awaiting an independent review of fix cycle 2. Stage 4 is not
   started.
+
+### Independent Review Of Stage 3 Fix Cycle 2, 2026-12-05
+
+Reviewed `6658a4f` against the collision finding and ADR 023 rules 1 and 2.
+The correction shares the normalized signature with definition publication.
+The query collector also uses the publication rule for same-file type name
+collisions before visiting methods. The opt-out frontend does not build a
+closed-root context, and the published signature key format is unchanged.
+The rule 1 changes belong in this fix because they remove context reads
+from the same category of withheld declarations.
+
+**P2 is fixed.** Used the previous review's ReleaseSafe `8afca5d` executable
+(Kotlin source equal to `134043f`) and rebuilt `6658a4f` with
+`zig build mcp -Doptimize=safe -- --version`. Both probes used the same
+prepared parser inputs, paths, and explicit closed-root options. Counts
+below are `analyzed, invalidated` for a body-only provider edit following
+a synchronized reader state.
+
+| Reader shape | Before | Review revision |
+| --- | --- | --- |
+| Only the original colliding `routed` overloads | `2, 1` | `1, 0` |
+| Original overloads and a covered direct caller in the same file | `2, 1` | `2, 1` |
+| Only colliding top-level signatures containing `Token` | `2, 1` | `1, 0` |
+| Only colliding member signatures containing `Token` | `2, 1` | `1, 0` |
+| Either signature fixture with a covered `Token?` parameter and return type in the same file | `2, 1` | `2, 1` |
+| Withheld methods of a same-file duplicate type, with no covered `Token` user | `1, 0` | `1, 0` |
+
+The duplicate type case already stopped before reading the external
+`Token` provider. The new query unit test proves those methods now contribute
+no query. The graphs for the covered direct caller and nullable signature
+controls agree with fresh servers, including declaration paths, resolution,
+source ranges, and freshness.
+
+Replayed collision, unique signature, restored collision, and unique
+signature again for both the original call case and a member signature with
+`Token?`. Provider body edits reported `1, 0`, `2, 1`, `1, 0`, and
+`2, 1`, respectively. The call fact and the nullable type facts return when
+the signatures become unique and agree with a fresh index. The callable
+type parameter remains unresolved with its shadowing reason. Pinned
+`kotlinc-jvm 2.4.21` and `javap -c -p -s` independently confirmed distinct
+JVM descriptors for the generic call and member overloads.
+With the option omitted, both executables retain the same unresolved bare
+call and omit the cross-file signature reference on the opt-out control.
+
+**Verification.** `./scripts/check-zig-version.sh`,
+`./scripts/check-kotlin-release.sh` and `zig fmt --check build.zig src tests`
+passed. With an empty local cache,
+`zig build test-core -Dgrammars-dir=/nonexistent
+-Dtree-sitter-prefix=/nonexistent --cache-dir <core-cache> --summary all`
+passed 115 of 116 cases, with the expected Debug scale skip.
+`zig build test test-mcp preview-gate --cache-dir <full-cache>
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all` exited
+0 with 41 steps and 512 of 514 cases passed. The ordinary MCP artifact
+skipped repository-only dogfood and the core skipped the Debug external
+scale case. All three preview profiles and the separate 32 one-shot plus
+32 sticky recovery points passed.
+
+| Criterion | Score | Independent evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | Withheld declarations stay absent; admissible calls and nullable signature types retain the exact targets. |
+| Supported coverage | 2 | Covered callable and method controls use the same scopes as collided declarations. The opt-out response is stable. |
+| Incremental equivalence | 2 | Both collision transitions restore and withdraw reads and agree with fresh servers. |
+| Failure handling | 2 | The full test lanes include the scoped Kotlin failed-refresh and recovery tests. The repository-copy recovery gate also passed. |
+| Fix root cause | 2 | The same normalized signature determines whether a declaration publishes and whether its context queries run. |
+| Fix before and after | 2 | The original live call probe and the top-level and member signature probes drop from `2, 1` to `1, 0`. |
+| Fix neighboring counterexample | 2 | The duplicate type stays withheld without a context query, and the neighboring rule 1 cases pass. |
+| Fix positive control | 2 | Covered call and type users in the same file still invalidate with `2, 1`. |
+
+**Decision: Stage 3 accepted at `6658a4f` after two fix cycles.** No blocking
+finding remains. Stage 4 is the next stage of Plan 026.
