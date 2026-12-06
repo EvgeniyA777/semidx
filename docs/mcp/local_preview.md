@@ -328,7 +328,7 @@ immediately before that result saw — [ADR 014](../adr/014_distinguish_snapshot
 D2) and `working_copy: {status, observed_source_state_id}`. The identity
 covers discovery input and scan policy, not analysis options: two processes
 over the same files with different `--kotlin-closed-root` lists report the same
-`source_state_id` and publish different Kotlin facts. `semidx_outline`,
+`source_state_id` and can publish different Kotlin facts. `semidx_outline`,
 `semidx_repo_map`, `semidx_find_definitions`, `semidx_references`,
 `semidx_context`, and `semidx_rank_context` run this comparison as a
 fail-closed preflight (ADR 014 D4) immediately before answering: a match

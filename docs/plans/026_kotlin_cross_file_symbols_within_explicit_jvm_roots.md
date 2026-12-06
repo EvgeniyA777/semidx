@@ -1,13 +1,15 @@
 ---
 title: "Kotlin cross-file symbols within explicit JVM roots"
 doc_type: "plan"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
-updated: "2026-12-05"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
+updated: "2026-12-06"
 ---
 
 # 026: Kotlin Cross-File Symbols Within Explicit JVM Roots
+
+Completed on 2026-12-06. See the [closure review](../reports/026_kotlin_cross_file_symbols_within_explicit_jvm_roots_progress.md#independent-stage-5-closure-review-2026-12-06).
 
 ## Goal And Start Rule
 

@@ -1,9 +1,9 @@
 ---
 title: "Kotlin cross-file symbols within explicit JVM roots progress"
 doc_type: "progress_log"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
 updated: "2026-12-05"
 ---
 
@@ -2157,7 +2157,7 @@ the fix log. Stage 5 corpus comparison is next.
 
 ## Stage 5: Corpus Comparison And Closure, 2026-12-06
 
-Status: in progress. Base `539c232`.
+Status: completed. Base `539c232`.
 
 ### Rule 3 evidence corpus and impact questions, recorded before replay
 
@@ -2254,8 +2254,8 @@ columns count CALLS and REFERENCES claims of Kotlin definitions.
 | `ktlint` `a6d2533` | off | 417/395/22 | 2,094 | 5,023 / 10,099 | none | ADR 017: 10,099 calls |
 | `kotlinx.coroutines` 1.10.2 common sources `5f89004` | off | 111/109/2 | 916 | 2,055 / 1,793 | none | ADR 017: 1,793 calls |
 
-- **Same scan identity.** Each corpus reports one `source_state_id` with the
-  option omitted and enabled, as ADR 023 requires.
+- **Same scan identity.** Each corpus run in both modes reports the same
+  `source_state_id` with the option omitted and enabled, as ADR 023 requires.
 - **Fixture.** The fixture grew from 10 to 12 units and from 110 to 135
   definitions after Stage 0, when the rule 1 amendment twins and the
   wildcard and renaming-import controls were added. Without the option a
@@ -2290,8 +2290,9 @@ columns count CALLS and REFERENCES claims of Kotlin definitions.
 | `kotlin-simple-json` K01–K15, on | rule 2 | 7 / 0 / 0 | K08 unresolved (value parameters); K09–K15 unresolved (inside a lambda) | 0 |
 | `ktlint` Q01–Q19, off | all | not eligible | 5 unresolved and 14 absent, each as at Stage 0 | 22 pending units, as at Stage 0 |
 
-- A fixture label counts as correct when every expected target of its
-  source line is a fact and no other fact shares the line. The fixture
+- A fixture label counts as correct when the fact targets on its source line
+  match the expected target set. Multiple occurrences can name the same
+  target, for example in both a parameter and a return type. The fixture
   queries add the rule 1 amendment and import controls (62 in all).
 - The only facts each real corpus gains are the labeled ones: 15 in
   `gameboy-lib` and 7 in `kotlin-simple-json`.
@@ -2337,8 +2338,10 @@ those functions are inline.
   `fun probePopC(m: M): Frame = m.popC()` and the same for `peekV` and
   `popV`, compiles to `invokevirtual hoppl/interpreter/M.popC` and so on,
   and semidx records three rule 3 facts on `Machine.kt` lines 57, 66 and 63.
-  So `M` and its members pass every rule 3 shape guard, and on H01–H04 the
-  ordering proof is the only rule 3 blocker. Nothing from the probe was kept.
+  The probe confirms that `M` and these members are eligible as targets in
+  a clean caller. H01 and H02 also have a prior call in the loop condition.
+  H04 is independently blocked by the lambda boundary. Nothing from the
+  probe was kept.
 - **Screening observation, outside the question set.** In
   `alluhemanth/chess-core`, `println("\n${game.getBoard()}")` evaluates
   `game.getBoard()` before `println`, but the flow walk records the outer
@@ -2383,9 +2386,50 @@ No source, test or build file changed in Stage 5.
 - `./scripts/check-plan-status.sh`: no drift. `./scripts/check-register-status.sh`:
   no drift.
 
-### Status
+### Independent Stage 5 Closure Review, 2026-12-06
 
-Stage 5's corpus comparison, labeled replay, impact questions and
-documentation updates are complete and await the closure review. The plan
-and this log stay `in_progress` until that review accepts them and records
-the closure.
+Reviewed the pre-registered questions at `1161593` and their replay and
+documentation at `c1e3ce9`. The runtime and build files equal those reviewed
+at `7402ea7`.
+
+- **P3, fixed in closure.** The scratch receiver probe confirmed declaration
+  eligibility. It did not establish that relaxing the read guard alone would
+  restore each real route. The H01 and H02 prefixes also call `isNotEmpty`,
+  and the first H04 call is inside a lambda. The log and Follow-up 024 now
+  retain those boundaries. Seven invalid launch configurations reproduced
+  exit 1 with a specific error on stderr. A paired run reproduced equal scan
+  identities, so the preview reference says the graphs can differ with the
+  same scan identity.
+- **Fixture replay.** ReleaseSafe `semidx-mcp` independently matched all 62
+  labels with closed roots, including all 23 expected target sets and 39
+  unresolved cases. Without the option the same 62 labels yielded 43
+  unresolved calls and 19 signature type occurrences without a claim. Both
+  runs indexed 12 current units with the same `source_state_id`.
+- **External replay.** A clean checkout of `b161aa7` contained 11 source
+  files in the closed root and five test files outside it. Compiling the
+  11 files with `kotlinc-jvm 2.4.21 -no-reflect` succeeded. The bytecode and
+  line tables confirmed all 10 routes, including the Kotlin default-argument
+  wrappers. The live replay reproduced all 10 `no_path` answers with 3 to
+  21 candidates inspected and the recorded refusals at the first missing
+  sites. Paging the full graph found 41 reference facts and zero call facts
+  with the option enabled, and zero of either family with it omitted. The
+  scan identity matched across modes. The external revision stays a
+  reference in the evidence. The Stage 5 commits contain no corpus files.
+- **Checks.** Zig 0.17.1, formatting, the parser-free `test-core` lane, and
+  `zig build test test-mcp preview-gate -Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all`
+  passed. The latter reported 41 of 41 steps, 10 tests executed, and reused
+  cached results for the unchanged lanes. This review relies on the recorded
+  fresh-cache Stage 5 run for the 517/519 count and on its replay for the
+  other pinned corpora and the historical `kotlinx.coroutines` comparison.
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | The independent fixture labels match exact declaration targets and reject the negative twins. The external bytecode and graph replays confirm the documented misses. |
+| Supported coverage | 2 | The fixture proves all three specified fact families. Real replays cover rules 1 and 2 and expose a rule 3 coverage limit for the selected inputs. |
+| Incremental equivalence | 2 | The accepted Stage 2–4 edit-history proofs still apply to the unchanged runtime. The test and preview gates pass on the closure revision. |
+| Failure handling | 2 | Invalid closed-root launch options exit 1, and the preview gate passes refresh recovery. The reported no-path results complete within budget. |
+
+**Decision: Stage 5 accepted at `c1e3ce9` with the documentation clarification
+in this closure commit. Plan 026 is complete.** Stage 5 needed no implementation
+fix cycle. Stage 4 closed after one. Real-project applicability remains limited
+by the reported sample. Keep the candidate expansions in Follow-up 024.

@@ -53,16 +53,16 @@ unresolved cases visible with reasons specific to the missing evidence.
 Plan 026 Stage 5 replayed 10 impact questions on a real compilation inside
 the contract. Each compiler-confirmed route stayed unconnected. The first
 missing call was a call with value arguments in 6 questions and a rule 3
-call in 4: a parameter read before it in 3 (`m.C.isNotEmpty()` before
-`m.popC()`) and a nested lambda in 1. A second call on the same parameter
-blocked none, so it is not the next priority. In order of the observed
-gaps: zero-argument calls on a parameter after reads of it that cannot
-refine it (property reads and the parameter's own unrefined member calls);
-argument applicability for calls whose arguments are parameters or
-literals of written types; calls in inline lambdas such as `repeat` and
-`map`; and calls nested in another call's arguments, which the flow walk
-orders after the outer call. Any such rule expansion needs its own ADR
-amendment and plan.
+call in 4: a parameter read before it in 3 and a nested lambda in 1.
+Within rule 3, investigate zero-argument calls after provably harmless
+reads first. Record which prefixes also contain calls or loops, since
+relaxing the read guard alone may preserve the refusal. A second call
+on the same parameter was the first blocker in 0 of the 10 questions.
+
+Study applicability for parameters and literals of known types separately.
+The replay also motivates tests for inline lambda bodies and for calls
+inside arguments, where the flow walk currently visits the outer call
+first. Any rule expansion needs its own ADR amendment and plan.
 
 ## Required Tests
 

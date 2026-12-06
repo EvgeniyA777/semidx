@@ -170,7 +170,7 @@ documents that own history, rationale, and evidence.
   ([matrix](docs/spec/capability_matrix.md#kotlin);
   [P1 closure](docs/reports/020_minimal_kotlin_frontend_progress.md#receiver-refinement-p1-closure-2026-12-03)).
   With the opt-in `--kotlin-closed-root` ([Plan 026](docs/plans/026_kotlin_cross_file_symbols_within_explicit_jvm_roots.md),
-  Stage 5 awaiting closure review), `T` and `T?` signature types of
+  completed), `T` and `T?` signature types of
   covered callables also gain `REFERENCES` to top-level classifiers of the same
   root under
   [ADR 023](docs/adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md)
