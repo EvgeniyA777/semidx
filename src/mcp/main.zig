@@ -8,7 +8,7 @@ const mcp = @import("semidx_mcp");
 
 const usage =
     \\usage: semidx-mcp [--root <dir>] [--kotlin-closed-root <dir>]...
-    \\                  [--allow-evidence-text] [--version]
+    \\                  [--allow-evidence-text] [--call-path-max-candidates <n>] [--version]
     \\                  [--enable-jev-ranking --jev-endpoint <https-url>
     \\                   --jev-model <versioned-id> --jev-send <categories>]
     \\
@@ -20,6 +20,9 @@ const usage =
     \\                                independent Kotlin/JVM compilation ("." for whole root)
     \\  --allow-evidence-text         let tool results include the source text producers
     \\                                recorded as evidence, bounded per claim; off by default
+    \\  --call-path-max-candidates <n>
+    \\                                lower the candidate budget of semidx_call_path; at
+    \\                                least 1 and at most the qualified default
     \\  --version                     print the product version to stdout and exit
     \\
     \\Optional Jev ranking projection (ADR 013; off by default, no outbound
@@ -43,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
     const log = &stderr.interface;
 
-    var options: mcp.Options = .{ .root = "." };
+    var options: mcp.Options = .{ .root = ".", .call_path = .{ .max_candidates = mcp.qualified_call_path_max_candidates } };
     var root_owned: ?[]u8 = null;
     defer if (root_owned) |root| gpa.free(root);
     var kotlin_closed_roots: std.ArrayList([]const u8) = .empty;
@@ -70,6 +73,15 @@ pub fn main(init: std.process.Init) !void {
             const dir = arguments.next() orelse return fail(log, "--kotlin-closed-root needs a root-relative directory");
             try kotlin_closed_roots.append(gpa, try gpa.dupe(u8, dir));
             options.kotlin_closed_roots = kotlin_closed_roots.items;
+        } else if (std.mem.eql(u8, argument, "--call-path-max-candidates")) {
+            const value = arguments.next() orelse return fail(log, "--call-path-max-candidates needs a number");
+            const budget = std.fmt.parseInt(u64, value, 10) catch return fail(log, "--call-path-max-candidates needs a whole number");
+            // Only a lower budget is accepted: the default is the qualified one.
+            if (budget == 0 or budget > mcp.qualified_call_path_max_candidates) {
+                try log.print("semidx-mcp: --call-path-max-candidates must be between 1 and {d}\n", .{mcp.qualified_call_path_max_candidates});
+                return fail(log, null);
+            }
+            options.call_path = .{ .max_candidates = budget };
         } else if (std.mem.eql(u8, argument, "--allow-evidence-text")) {
             options.evidence_text = true;
         } else if (std.mem.eql(u8, argument, "--enable-jev-ranking")) {

@@ -24,6 +24,7 @@ const Scope = kotlin_scope.Scope;
 
 const provider_reason = "Kotlin signature type provider in the explicit closed JVM root (ADR 023 rule 1)";
 const call_provider_reason = "Kotlin top-level function provider in the explicit closed JVM root (ADR 023 rule 2)";
+const member_provider_reason = "Kotlin class member provider in the explicit closed JVM root (ADR 023 rule 3)";
 /// A renaming import `import p.N as M` hides `p.N` from the package level,
 /// so whatever the written `N` selects comes from a lower level.
 const renamed_reason = "a renaming Kotlin import hides the package's declaration of this name, so a wildcard import or the Kotlin/JVM library may supply it";
@@ -57,7 +58,8 @@ pub const Resolver = struct {
         if (!inventory.parse_clean or root.hasError()) return .empty;
         const queries = try kotlin.signatureTypeQueries(allocator, root, source);
         const call_queries = try kotlin.topLevelCallQueries(allocator, root, source);
-        if (queries.len == 0 and call_queries.len == 0) return .{ .scoped = true };
+        const receiver_queries = try kotlin.receiverCallQueries(allocator, root, source);
+        if (queries.len == 0 and call_queries.len == 0 and receiver_queries.len == 0) return .{ .scoped = true };
         // Any change to the root's closure or membership can change an
         // answer, so the reader is woken for every one of them.
         try scope.noteScopeReader(scope_id, reader);
@@ -85,10 +87,15 @@ pub const Resolver = struct {
         for (call_queries, call_answers) |name, *answer| {
             answer.* = .{ .name = name, .answer = try resolver.resolveCall(name) };
         }
+        const receiver_answers = try allocator.alloc(kotlin.ReceiverResolution, receiver_queries.len);
+        for (receiver_queries, receiver_answers) |query, *answer| {
+            answer.* = .{ .query = query, .answer = try resolver.resolveReceiverCall(query.type_name, query.member) };
+        }
         return .{
             .scoped = true,
             .types = answers,
             .calls = call_answers,
+            .receiver_calls = receiver_answers,
             .dependencies = resolver.dependencies.items,
         };
     }
@@ -111,6 +118,20 @@ pub const Resolver = struct {
     }
 
     pub fn resolve(self: *Resolver, owner: []const u8, name: []const u8) !kotlin.TypeAnswer {
+        return switch (try self.select(owner, name)) {
+            .found => |found| self.admit(found),
+            .unresolved => |reason| .{ .unresolved = reason },
+        };
+    }
+
+    /// What the lookup of a written type name selected, before admission.
+    const Selected = union(enum) {
+        /// Never `.none`.
+        found: Scope.TypeLookup,
+        unresolved: []const u8,
+    };
+
+    fn select(self: *Resolver, owner: []const u8, name: []const u8) !Selected {
         if (self.closure != .closed) return .{ .unresolved = closureReason(self.closure) };
 
         if (owner.len > 0) {
@@ -119,7 +140,7 @@ pub const Resolver = struct {
 
         const bound = self.imports.binding(name) catch
             return .{ .unresolved = "more than one explicit Kotlin import introduces this type name" };
-        if (bound) |binding| return self.resolveImported(binding);
+        if (bound) |binding| return self.selectImported(binding);
         if (self.imports.hides(self.reader_inventory.package, name)) return .{ .unresolved = renamed_reason };
 
         const found = try self.lookup(self.reader_inventory.package, name);
@@ -128,11 +149,11 @@ pub const Resolver = struct {
                 "a Kotlin wildcard import may supply this type name"
             else
                 "no top-level Kotlin classifier of this name in the closed root's package; the Kotlin/JVM library or the JDK may supply it" },
-            else => self.admit(found),
+            else => .{ .found = found },
         };
     }
 
-    fn resolveImported(self: *Resolver, binding: kotlin.ExplicitImport) !kotlin.TypeAnswer {
+    fn selectImported(self: *Resolver, binding: kotlin.ExplicitImport) !Selected {
         const found = try self.lookup(binding.package, binding.original);
         if (!self.scope.declaresPackage(self.graph, self.scope_id, binding.package)) {
             return .{ .unresolved = "the explicit Kotlin import names a declaration outside the closed root" };
@@ -149,7 +170,7 @@ pub const Resolver = struct {
         }
         return switch (found) {
             .none => .{ .unresolved = "the explicitly imported Kotlin package declares no top-level classifier of this name in the closed root" },
-            else => self.admit(found),
+            else => .{ .found = found },
         };
     }
 
@@ -163,7 +184,7 @@ pub const Resolver = struct {
                 // Keep the declaration the lookup selected: the written name
                 // may be an alias that another type of the unit also bears.
                 if (match.unit == self.reader) return .{ .local = try self.allocator.dupe(u8, match.type.name) };
-                const entity = try self.graphDefinition(match.unit, @tagName(match.type.kind), match.type.name) orelse
+                const entity = try self.graphDefinition(match.unit, null, @tagName(match.type.kind), match.type.name) orelse
                     return .{ .unresolved = "the Kotlin provider declaration is not a current graph definition" };
                 try self.depend(match.unit, provider_reason);
                 return .{ .external = .{ .entity = entity, .provider = match.unit } };
@@ -228,7 +249,7 @@ pub const Resolver = struct {
             .unique => |match| {
                 if (!match.callable.eligible) return .{ .unresolved = ineligibleCallReason(match.callable) };
                 if (match.unit == self.reader) return .{ .local = try self.allocator.dupe(u8, match.callable.name) };
-                const entity = try self.graphDefinition(match.unit, "function", match.callable.name) orelse
+                const entity = try self.graphDefinition(match.unit, null, "function", match.callable.name) orelse
                     return .{ .unresolved = "the Kotlin provider declaration is not a current graph definition" };
                 try self.depend(match.unit, call_provider_reason);
                 return .{ .external = .{ .entity = entity, .provider = match.unit } };
@@ -236,11 +257,61 @@ pub const Resolver = struct {
         }
     }
 
-    /// The live, current top-level definition the Kotlin frontend recorded
-    /// with `role` and `declared` name in `unit`.
+    /// ADR 023 rule 3: the member a call `r.m()` selects, where `r` is an
+    /// unrefined parameter of a top-level function of the reader whose
+    /// written simple type is `type_name`. The type is looked up as rule 1
+    /// does; it must be an ordinary final class with a complete member
+    /// surface, and exactly one direct member may use the name: an eligible
+    /// zero-parameter method. The target is that declaration, with no claim
+    /// about runtime dispatch.
+    pub fn resolveReceiverCall(self: *Resolver, type_name: []const u8, member: []const u8) !kotlin.ReceiverAnswer {
+        const found = switch (try self.select("", type_name)) {
+            .found => |found| found,
+            .unresolved => |reason| return .{ .unresolved = reason },
+        };
+        switch (try self.admit(found)) {
+            .unresolved => |reason| return .{ .unresolved = reason },
+            .local, .external => {},
+        }
+        const match = found.unique;
+        // A change to the member's shape or to the class's member surface
+        // wakes the reader even while the class keeps its identity.
+        try self.scope.noteMemberReader(self.scope_id, match.package, match.type.name, member, self.reader);
+        if (match.type.kind != .class) return .{ .unresolved = "the Kotlin receiver type is not a class; an interface or object is outside rule 3" };
+        const inventory = self.scope.inventoryOf(match.unit) orelse
+            return .{ .unresolved = "the Kotlin receiver class has no current declaration inventory" };
+        const class = inventory.findClass(match.type.name) orelse
+            return .{ .unresolved = "the Kotlin receiver class has no member inventory" };
+        if (!match.type.ordinary_final_class) return .{ .unresolved = receiverClassReason(&class) };
+
+        var selected: ?kotlin_scope.ClassMember = null;
+        var count: usize = 0;
+        for (class.members) |declared| {
+            if (!std.mem.eql(u8, declared.name, member)) continue;
+            count += 1;
+            selected = declared;
+        }
+        const declared = selected orelse
+            return .{ .unresolved = "the Kotlin receiver class declares no member of this name; an extension or the Kotlin/JVM library may supply it" };
+        if (count > 1) return .{ .unresolved = "more than one member of the Kotlin receiver class uses this name" };
+        if (!declared.eligible) return .{ .unresolved = ineligibleMemberReason(&declared) };
+        if (match.unit == self.reader) return .{ .local = .{
+            .owner = try self.allocator.dupe(u8, match.type.name),
+            .member = try self.allocator.dupe(u8, declared.name),
+        } };
+        const entity = try self.graphDefinition(match.unit, match.type.name, "method", declared.name) orelse
+            return .{ .unresolved = "the Kotlin member declaration is not a current graph definition" };
+        try self.depend(match.unit, member_provider_reason);
+        return .{ .external = .{ .entity = entity, .provider = match.unit } };
+    }
+
+    /// The live, current definition the Kotlin frontend recorded with `role`
+    /// and `declared` name in `unit`: a top-level one when `container` is
+    /// `null`, otherwise one directly inside the top-level type `container`.
     fn graphDefinition(
         self: *Resolver,
         unit: model.SourceUnitId,
+        container: ?[]const u8,
         role: []const u8,
         declared: []const u8,
     ) !?model.EntityId {
@@ -250,7 +321,10 @@ pub const Resolver = struct {
         for (definitions.items) |id| {
             const entity = self.graph.entity(id).?;
             if (entity.identity.language != .kotlin) continue;
-            if (entity.identity.container_path.len != 0) continue;
+            const path = entity.identity.container_path;
+            if (container) |owner| {
+                if (path.len != 1 or !std.mem.eql(u8, path[0], owner)) continue;
+            } else if (path.len != 0) continue;
             if (!std.mem.eql(u8, entity.identity.role, role)) continue;
             const name = entity.identity.name orelse continue;
             if (!std.mem.eql(u8, name, declared)) continue;
@@ -360,6 +434,35 @@ fn ineligibleCallReason(declared: *const kotlin_scope.TopLevelCallable) []const 
                 "the Kotlin top-level function is annotated"
             else
                 "the Kotlin top-level function is outside the covered declaration slice",
+        },
+    };
+}
+
+fn receiverClassReason(class: *const kotlin_scope.ClassInventory) []const u8 {
+    if (class.has_supertypes) return "the Kotlin receiver class declares supertypes, so an inherited member may compete";
+    if (class.has_companion) return "the Kotlin receiver class declares a companion object";
+    if (class.has_nested_type) return "the Kotlin receiver class declares a nested classifier";
+    if (!class.members_complete) return "the Kotlin receiver class has a member whose name could not be recovered";
+    return "the Kotlin receiver class is not an ordinary final class: it is open, abstract, sealed, data, value, inline, inner, expect, actual or external";
+}
+
+fn ineligibleMemberReason(declared: *const kotlin_scope.ClassMember) []const u8 {
+    return switch (declared.kind) {
+        .property => "a Kotlin member property of this name competes, and its value may be invoked",
+        .extension => "the Kotlin member of this name is a member extension, which rule 3 does not cover",
+        .unclassified => "the Kotlin member name is declared by a construct outside the covered declaration slice",
+        .method => if (declared.has_value_params)
+            "the Kotlin member declares value parameters"
+        else if (declared.has_type_params)
+            "the Kotlin member declares type parameters"
+        else if (declared.is_suspend)
+            "the Kotlin member is suspend"
+        else switch (declared.visibility) {
+            .private, .protected => "the Kotlin member is not public or internal, so an extension may be selected instead",
+            .public, .internal => if (declared.annotated)
+                "the Kotlin member is annotated, and an annotation such as a hiding deprecation can pass it over"
+            else
+                "the Kotlin member is outside the covered declaration slice",
         },
     };
 }

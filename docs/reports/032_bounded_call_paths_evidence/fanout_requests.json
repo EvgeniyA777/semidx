@@ -1,0 +1,6 @@
+{
+  "control": { "path": "fanout_0.zig", "name": "f0" },
+  "requests": [
+    { "label": "fanout_capped", "from": { "path": "fanout_0.zig", "name": "f0" }, "to": { "path": "target.zig", "name": "target" }, "expected": "search_limit_reached" }
+  ]
+}

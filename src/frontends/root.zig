@@ -5963,16 +5963,28 @@ fn kotlinScopeOomProbe(
     try testing.expectEqual(@as(usize, 1), member_aspects);
     try testing.expectEqual(@as(usize, 3), chain_aspects);
 
-    // The rule 1 and rule 2 lookups a reader's analysis makes, hints
+    // The rule 1, 2 and 3 lookups a reader's analysis makes, hints
     // included. The graph holds no definition, so the imported function is
-    // found and then refused as no current graph definition.
+    // found and then refused as no current graph definition, as is the
+    // receiver type `Token`. Rule 3 settles the reader's own `Mine`.
     {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const context = try kotlin_types.Resolver.context(&scope, graph, 0, units[1], trees[1].root(), sources[1], scratch.allocator());
         try testing.expect(context.scoped);
-        try testing.expectEqual(@as(usize, 4), context.types.len);
+        try testing.expectEqual(@as(usize, 6), context.types.len);
         try testing.expectEqual(@as(usize, 2), context.calls.len);
+        try testing.expectEqual(@as(usize, 2), context.receiver_calls.len);
+        for (context.receiver_calls) |call| {
+            if (std.mem.eql(u8, call.query.member, "ping")) {
+                try testing.expectEqualStrings("Mine", call.answer.local.owner);
+                try testing.expectEqualStrings("ping", call.answer.local.member);
+            } else {
+                try testing.expectEqualStrings("value", call.query.member);
+                try testing.expect(std.mem.indexOf(u8, call.answer.unresolved, "not a current graph definition") != null);
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), (try scope.readersOfMember(0, "sample", "Mine", "ping", gpa)).len);
         for (context.calls) |call| {
             if (std.mem.eql(u8, call.name, "helper")) {
                 try testing.expectEqualStrings("helper", call.answer.local);
@@ -6014,6 +6026,11 @@ test "Kotlin closed-root bookkeeping that fails at any allocation leaks nothing"
         \\fun call() = go()
         \\fun local() = helper()
         \\fun helper() = 1
+        \\fun viaParam(t: Alias): String = t.value()
+        \\fun viaMine(m: Mine) = m.ping()
+        \\class Mine {
+        \\    fun ping() = 1
+        \\}
         \\
         ,
     };

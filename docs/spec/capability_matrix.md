@@ -4,7 +4,7 @@ doc_type: "specification"
 lifecycle: "active"
 status: "active"
 agent_action: "reference_for_context"
-updated: "2026-12-03"
+updated: "2026-12-06"
 ---
 
 # Preview Capability Matrix
@@ -147,19 +147,25 @@ not an Elixir support claim.
 ## Kotlin
 
 Producer `frontend.kotlin`. Coverage is scoped by
-[ADR 017](../adr/017_add_minimal_kotlin_frontend.md) and verified in the
-[Plan 020 progress log](../reports/020_minimal_kotlin_frontend_progress.md).
+[ADR 017](../adr/017_add_minimal_kotlin_frontend.md) and, for explicit closed
+JVM roots, by [ADR 023](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md).
+It is verified in the
+[Plan 020](../reports/020_minimal_kotlin_frontend_progress.md) and
+[Plan 026](../reports/026_kotlin_cross_file_symbols_within_explicit_jvm_roots_progress.md)
+progress logs.
 
 | Aspect | Current behavior |
 | --- | --- |
 | Definitions (facts) | Top-level classes, interfaces, objects and non-extension functions, plus direct non-extension methods of covered types. The `kotlin` extension carries `construct`, `package`, `visibility`, `supertypes`, and `suspend` labels where applicable. |
 | Relationships (facts) | The `DEFINES` edges connect the file to covered top-level declarations and covered types to their direct methods. A bare or unlabelled `this.m()` call in a covered method body can resolve to an applicable zero-parameter method of that same type and source unit only when the receiver `this` stays proven unrefined along every execution path from the start of the method body to the call site. [ADR 017](../adr/017_add_minimal_kotlin_frontend.md#calls) specifies the full applicability, receiver-refinement, and shadowing rule. |
-| Unresolved | Every other parsed call in covered bodies, including calls with arguments, calls where receiver `this` may have been refined beforehand (casts, `is`/`==` checks, external/property/operator contracts, `object_literal` initialization, preceding unresolved calls, non-local property reads, or loops), top-level calls, same-package cross-file calls, navigation and safe calls, and calls inside lambdas or local functions. A navigation or safe call carries its final name without a qualifier. A computed callee can carry an empty name. |
+| Closed JVM roots (opt-in facts) | Each `--kotlin-closed-root <dir>` of `semidx-mcp` declares one independent source-only Kotlin/JVM compilation; the caller asserts that it has no other inputs than the Kotlin stdlib and the JDK. Inside a root whose units are all current, [ADR 023](../adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md#fact-admission) adds three fact families, each selected by an explicit import (an alias included) or the caller's package: (1) `REFERENCES` from a covered callable to the top-level class, interface or object a simple written parameter or return type `T` or `T?` names; (2) `CALLS` for a bare zero-argument `f()` in a covered top-level function to the one eligible top-level function `f`; (3) `CALLS` for `r.m()` in such a function, when `r` is a parameter with a non-null simple written type and no read of a parameter and no other call precedes the call on any path, to the one eligible zero-parameter member `m` of the ordinary final class the type names. A target in another file records a dependency on its unit. Facts never cross from one root to another. Files outside every root, and every unit without the option, keep ADR 017 behavior. |
+| Unresolved | Every other parsed call in covered bodies, including calls with arguments, calls where receiver `this` may have been refined beforehand (casts, `is`/`==` checks, external/property/operator contracts, `object_literal` initialization, preceding unresolved calls, non-local property reads, or loops), top-level and cross-file calls outside a closed root, navigation and safe calls, and calls inside lambdas or local functions. A navigation or safe call carries its final name without a qualifier. A computed callee can carry an empty name. In a closed root, an eligible signature type or call that the rules above do not admit stays unresolved with its own reason: a name only a wildcard import could supply, a competing or hidden declaration, a type parameter or nested classifier of the name, a superclass outside the root, a pending or stale unit anywhere in the root, a receiver class that is open, has supertypes, a companion or a nested classifier, a member with parameters or a competing member, and a parameter that may be refined or read before the call. |
 | Unsupported | Enum and annotation classes, companion objects, nested types, extension declarations, properties, constructors, `init` blocks, type aliases, and other uncovered declarations. Object literals and local type bodies are skipped for calls. Duplicate normalized callable signatures in one scope and covered types with colliding names are withheld with a diagnostic. |
 | Analysis failed | Parser errors, including context clauses and valid one-line type bodies such as `class A { fun m() = 0 }` rejected by the pinned parser. A legacy file-scope `context(Receiver)` shape also fails analysis when parsed as a separate expression. See [Follow-up 024](../followups/024_kotlin_package_and_receiver_coverage.md) for grammar coverage. |
 | Confirmed absence | A parsed unit with no covered definition. |
 | Identity | A callable key uses its name and normalized written parameter types, including `vararg`. Body, parameter-name and default-expression edits preserve identity. Type, arity, vararg and owner changes break correspondence. |
-| Known false negatives | [Follow-up 024](../followups/024_kotlin_package_and_receiver_coverage.md) covers package, applicability, extensions, and receiver semantics. Static resolution names a declaration. Runtime dispatch and compiler-plugin rewrites or synthesis are outside the slice. |
+| Known false negatives | [Follow-up 024](../followups/024_kotlin_package_and_receiver_coverage.md) covers package, applicability, extensions, and receiver semantics. Without the option the frontend adds no cross-file signature references or call facts. The compiler can still select targets for calls outside the closed-root rules, including calls inside lambdas, calls with arguments, calls to functions with default or `vararg` parameters, calls on a parameter after another call or a parameter read, calls on properties or chained receivers, and names in a type whose superclass is outside the root. semidx reads no build file and does not check the closed-root assertion. Static resolution names a declaration. Runtime dispatch and compiler-plugin rewrites or synthesis are outside the slice. |
+| Evidence | Closed roots were checked against `kotlinc-jvm 2.4.21` bytecode on repositories semidx does not own ([Plan 026 Stage 5](../reports/026_kotlin_cross_file_symbols_within_explicit_jvm_roots_progress.md#stage-5-corpus-comparison-and-closure-2026-12-06)). All 62 fixture labels in two compilations that reuse package and symbol names agree. The external checks found 15 of 15 rule 1 positives in `gameboy-lib`, 7 of 7 rule 2 positives in `kotlin-simple-json`, and 41 rule 1 facts in `HOPPL-Interpreter`. The eligible real compilations sampled for Stage 5 produced zero rule 3 facts. All 10 recorded impact questions on `HOPPL-Interpreter` returned `no_path` for compiler-confirmed static routes. The first missing call fell outside the rule 3 boundary in 4 cases and passed value arguments in the other 6. Default-mode results on `ktlint` and `kotlinx.coroutines` are unchanged by the option's implementation. |
 
 ## Swift
 

@@ -1,10 +1,10 @@
 ---
 title: "Kotlin cross-file symbols within explicit JVM roots progress"
 doc_type: "progress_log"
-lifecycle: "active"
-status: "in_progress"
-agent_action: "reference_for_context"
-updated: "2026-12-04"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
+updated: "2026-12-05"
 ---
 
 # 026: Kotlin Cross-File Symbols Within Explicit JVM Roots Progress
@@ -1520,3 +1520,916 @@ Toolchain: Zig 0.17.1 and `kotlinc-jvm 2.4.21`.
     no drift.
 - **Status:** awaiting an independent review of fix cycle 1. Stage 4 is not
   started.
+
+### Independent Review Of Stage 3 Fix Cycle 1, 2026-12-05
+
+**Stage 3 acceptance is blocked.** Reviewed `134043f` on `8afca5d`. The
+Kotlin frontend, analyzer, index integration, labeled fixtures and vertical
+slice tests match the fix revision. The two original reproductions now pass.
+The neighboring invalidation case below still fails. One fix cycle is complete.
+
+- **P2, confirmed, open. Signature collisions still create provider
+  dependencies.** [`topLevelCallQueries`](../../src/frontends/kotlin.zig#L1111)
+  walks each non-extension function body before
+  [`analyzeScope`](../../src/frontends/kotlin.zig#L1497) withholds definitions
+  whose normalized signatures collide. The
+  [resolver](../../src/frontends/kotlin_types.zig#L85) nevertheless resolves the
+  collected call name and registers the provider dependency. The source unit
+  is reanalyzed when that provider changes, even if it has no covered caller.
+  This was already present in `b66acc5` and survives `134043f`.
+
+  In one explicit closed root, put `fun pick(): String = "one"` in
+  `Pick.kt` and the following in `Reader.kt`, with `package app` in both:
+
+  ```kotlin
+  open class Left
+  open class Right
+
+  fun <T : Left> routed(value: T): String = pick()
+  fun <T : Right> routed(value: T): String = pick()
+  ```
+
+  `kotlinc-jvm 2.4.21` compiles both overloads. `javap -c -p -s` reports
+  separate `Left` and `Right` JVM descriptors and calls to `PickKt.pick`.
+  semidx reports a signature collision and exposes no `routed` definition.
+  After an unchanged sync, change only `"one"` to `"two"` in `Pick.kt`.
+  Both revisions report `analyzed: 2, invalidated: 1`. Expect
+  `analyzed: 1, invalidated: 0` while the callers are withheld. Adding
+  `fun direct(): String = pick()` to the same reader is the positive control.
+  It emits the actual call fact and correctly requires `2, 1` on the same edit.
+  Exclude withheld callables using the same signature-collision rule as
+  definition publication, and preserve reader hints for the admissible
+  caller in the same file.
+
+**Original reproductions and controls.**
+
+- P1 is fixed. Replayed the same named-package rename on both executables.
+  With `import app.pick as renamed` and `import stars.*`, the original
+  revision emitted a fact to `Local.kt` for `pick()`. The fixed revision
+  leaves the original call and both `Token` occurrences unresolved while
+  `renamed()` remains a fact to `Local.kt`. Removing and restoring the
+  renames restores and withdraws the package facts. An alias of a declaration
+  in `stars` retains the local package binding. Named-package and
+  default-package controls compile with the pinned compiler.
+- An indirect superclass control also passed. In a three-file inheritance
+  chain, edit the intermediate superclass unit so its unqualified `Shell`
+  binds through a star import after renaming the package declaration. The
+  leaf's written `Mark` changes from an `app.Mark` fact to unresolved
+  and returns to the same fact when the base is made explicit via the alias.
+  The compiler selects `stars.Shell$Mark` during the middle state. The
+  edited and fresh servers agree in each state.
+- The original P2 lambda probe is fixed. A body edit with 20 excluded
+  readers and 20 controls moved from `21, 20` to `1, 0`
+  (analyzed, invalidated). With an eligible direct reader the fixed result
+  is `2, 1`; changing it to call only within a lambda returns to `1, 0`.
+  Call observations match fresh processes. A separate eligible unresolved
+  reader wakes on provider addition, parse breakage and repair and agrees
+  with a fresh index at each step.
+
+**Verification.** `./scripts/check-zig-version.sh` and
+`./scripts/check-kotlin-release.sh` confirmed Zig 0.17.1 and Kotlin 2.4.21.
+The before and after live probes used `zig build mcp -Doptimize=safe --
+--version` with the prepared parser inputs. The before binary was built
+from an isolated archive of `b66acc5`. Cases were checked through
+`semidx_find_definitions`, `semidx_references`, `semidx_context`, and
+`semidx_sync`. `zig fmt --check build.zig src tests` passed.
+`zig build test test-mcp preview-gate --cache-dir <empty-cache>
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all`
+passed 41 steps and 510 of 512 cases with two expected skips (Debug external
+scale and repository-only dogfood in the ordinary MCP test lane). All three
+preview profiles and 32 one-shot plus 32 sticky failure points passed.
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | Renaming and superclass cases match the compiler boundary. Collision callers remain withheld. |
+| Supported coverage | 2 | Package fallback, explicit alias, indirect chain repair and the direct-call control produce their expected facts. |
+| Incremental equivalence | 2 | Alias, inherited-classifier and provider-failure histories match fresh processes. |
+| Failure handling | 2 | Provider parse break and repair, plus the preview recovery lanes, pass. |
+| Fix root cause | 2 | The import guard and AST pruning address the original alias and lambda causes. The collision guard runs later than dependency collection. |
+| Fix before and after | 2 | Both original reproductions fail on `b66acc5` and pass on the reviewed fix. |
+| Fix neighboring counterexample | 0 | Legal overloads withheld by the frontend still register a provider dependency. |
+| Fix positive control | 2 | Direct reads still invalidate, including in the same file as the withheld declarations. |
+
+Keep Stage 4 pending until the collision case reports `1, 0` and the
+same-file direct-call control still reports `2, 1`.
+
+### Stage 3 fix cycle 2, 2026-12-05
+
+Fix for the open P2 of the independent review of `134043f`, on top of
+`7a851a2`. Fix cycle count: 2. Toolchain: Zig 0.17.1.
+
+- **P2: fixed.** Context queries now skip every callable the frontend
+  withholds.
+  - **Change.** `kotlin.signatureKey` computes the normalized signature that
+    `analyzeScope` compares, and `signature` delegates to it, so both use one
+    rule. The new `kotlin.CoveredFunctions` holds the non-extension functions
+    of one scope whose key no other function there shares.
+    - `topLevelCallQueries` walks only covered top-level functions, so
+      colliding overloads no longer ask about their calls (rule 2).
+    - `signatureTypeQueries` asks only for covered top-level functions and,
+      inside a top-level type whose name no other top-level type of the unit
+      shares, only for covered methods (rule 1).
+    - The rule 1 variant is a neighboring case of the same root cause. It is
+      present since `b0090f0` (Stage 2): colliding overloads with a written
+      `Token` parameter made the unit depend on the provider of `Token`.
+  - **Tests.**
+    - The new `kotlin.zig` test "Kotlin context queries skip the callables a
+      collision withholds" pins the call queries to the covered caller and
+      requires no type query from colliding top-level overloads, colliding
+      methods, or the methods of a type whose name collides. The covered
+      neighbors' queries remain.
+    - The new `vertical_slice_test.zig` test "a Kotlin provider body edit
+      reanalyzes no unit whose only callers and signatures a collision
+      withholds" holds the review's colliding `routed` overloads, colliding
+      top-level and member overloads with a `Token` parameter, and a unit
+      that adds a covered `direct()` caller next to colliding overloads. Only
+      that unit depends on the provider. A body edit of the provider
+      analyzes 2 units, the direct call stays a fact, and calls match a fresh
+      index.
+    - Both tests failed before the change: the unit test on the
+      `withheldCall` query, the vertical slice test on `Routed.kt`.
+  - **Mutations.** Each mutant ran the full `zig build test` and was killed:
+    - type queries ignore signature collisions: the unit test, and the
+      vertical slice test on `Typed.kt`;
+    - call queries ignore signature collisions: both new tests and the
+      earlier query unit test;
+    - type queries ignore type name collisions: the unit test.
+  - **Live MCP** (`ReleaseSafe` `semidx-mcp`, the review's shape, one closed
+    root `src` with `Pick.kt` and `Reader.kt`):
+    - after an unchanged sync, a body-only edit of `pick()` reports
+      `analyzed: 1, invalidated: 0`;
+    - with `fun direct(): String = pick()` added to `Reader.kt`, the next
+      body edit reports `analyzed: 2, invalidated: 1`.
+- **Verification:**
+  - `./scripts/check-zig-version.sh`: 0.17.1. `zig fmt --check build.zig src
+    tests`: clean.
+  - `zig build test test-mcp preview-gate --summary all` (warm cache): exit
+    0, 41/41 steps, 385/386 tests passed with 1 skipped over the steps that
+    ran.
+  - `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6
+    steps.
+- **Status:** awaiting an independent review of fix cycle 2. Stage 4 is not
+  started.
+
+### Independent Review Of Stage 3 Fix Cycle 2, 2026-12-05
+
+Reviewed `6658a4f` against the collision finding and ADR 023 rules 1 and 2.
+The correction shares the normalized signature with definition publication.
+The query collector also uses the publication rule for same-file type name
+collisions before visiting methods. The opt-out frontend does not build a
+closed-root context, and the published signature key format is unchanged.
+The rule 1 changes belong in this fix because they remove context reads
+from the same category of withheld declarations.
+
+**P2 is fixed.** Used the previous review's ReleaseSafe `8afca5d` executable
+(Kotlin source equal to `134043f`) and rebuilt `6658a4f` with
+`zig build mcp -Doptimize=safe -- --version`. Both probes used the same
+prepared parser inputs, paths, and explicit closed-root options. Counts
+below are `analyzed, invalidated` for a body-only provider edit following
+a synchronized reader state.
+
+| Reader shape | Before | Review revision |
+| --- | --- | --- |
+| Only the original colliding `routed` overloads | `2, 1` | `1, 0` |
+| Original overloads and a covered direct caller in the same file | `2, 1` | `2, 1` |
+| Only colliding top-level signatures containing `Token` | `2, 1` | `1, 0` |
+| Only colliding member signatures containing `Token` | `2, 1` | `1, 0` |
+| Either signature fixture with a covered `Token?` parameter and return type in the same file | `2, 1` | `2, 1` |
+| Withheld methods of a same-file duplicate type, with no covered `Token` user | `1, 0` | `1, 0` |
+
+The duplicate type case already stopped before reading the external
+`Token` provider. The new query unit test proves those methods now contribute
+no query. The graphs for the covered direct caller and nullable signature
+controls agree with fresh servers, including declaration paths, resolution,
+source ranges, and freshness.
+
+Replayed collision, unique signature, restored collision, and unique
+signature again for both the original call case and a member signature with
+`Token?`. Provider body edits reported `1, 0`, `2, 1`, `1, 0`, and
+`2, 1`, respectively. The call fact and the nullable type facts return when
+the signatures become unique and agree with a fresh index. The callable
+type parameter remains unresolved with its shadowing reason. Pinned
+`kotlinc-jvm 2.4.21` and `javap -c -p -s` independently confirmed distinct
+JVM descriptors for the generic call and member overloads.
+With the option omitted, both executables retain the same unresolved bare
+call and omit the cross-file signature reference on the opt-out control.
+
+**Verification.** `./scripts/check-zig-version.sh`,
+`./scripts/check-kotlin-release.sh` and `zig fmt --check build.zig src tests`
+passed. With an empty local cache,
+`zig build test-core -Dgrammars-dir=/nonexistent
+-Dtree-sitter-prefix=/nonexistent --cache-dir <core-cache> --summary all`
+passed 115 of 116 cases, with the expected Debug scale skip.
+`zig build test test-mcp preview-gate --cache-dir <full-cache>
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all` exited
+0 with 41 steps and 512 of 514 cases passed. The ordinary MCP artifact
+skipped repository-only dogfood and the core skipped the Debug external
+scale case. All three preview profiles and the separate 32 one-shot plus
+32 sticky recovery points passed.
+
+| Criterion | Score | Independent evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | Withheld declarations stay absent; admissible calls and nullable signature types retain the exact targets. |
+| Supported coverage | 2 | Covered callable and method controls use the same scopes as collided declarations. The opt-out response is stable. |
+| Incremental equivalence | 2 | Both collision transitions restore and withdraw reads and agree with fresh servers. |
+| Failure handling | 2 | The full test lanes include the scoped Kotlin failed-refresh and recovery tests. The repository-copy recovery gate also passed. |
+| Fix root cause | 2 | The same normalized signature determines whether a declaration publishes and whether its context queries run. |
+| Fix before and after | 2 | The original live call probe and the top-level and member signature probes drop from `2, 1` to `1, 0`. |
+| Fix neighboring counterexample | 2 | The duplicate type stays withheld without a context query, and the neighboring rule 1 cases pass. |
+| Fix positive control | 2 | Covered call and type users in the same file still invalidate with `2, 1`. |
+
+**Decision: Stage 3 accepted at `6658a4f` after two fix cycles.** No blocking
+finding remains. Stage 4 is the next stage of Plan 026.
+
+## Stage 4: Calls On Explicitly Typed Parameters, 2026-12-05
+
+Status: implemented on `dev` and awaiting independent review. Base `fe63831`.
+The concurrent commit `b338d28` touches only `README.md`. Toolchain: Zig
+0.17.1 (`.zigversion`), `kotlinc-jvm 2.4.21`
+(`./scripts/check-kotlin-release.sh`: pinned and local 2.4.21).
+
+### What changed
+
+- **Rule 3 resolver.** `kotlin_types.Resolver.resolveReceiverCall` answers a
+  query `(type name, member)` for a call `r.m()`:
+  1. The written type is looked up exactly as rule 1 does for a top-level
+     function, through `select` and `admit`. `resolve` now delegates to the
+     same two steps, so the two rules cannot drift. Any rule 1 reason is
+     returned unchanged.
+  2. The reader is recorded under the member key `scope/package/type/member`
+     (`noteMemberReader`) before any shape check.
+  3. The type must be a class whose inventory marks it an ordinary final
+     class: complete member surface, no supertypes, companion or nested
+     classifier, and none of `open`, `abstract`, `sealed`, `data`, `value`,
+     `inline`, `inner`, `expect`, `actual` or `external`. Each refusal names
+     its cause.
+  4. Exactly one direct member may use the name, and it must be an eligible
+     method: public or internal, unannotated, no value or type parameters, not
+     `suspend`. A property, member extension, unclassified member or second
+     declaration of the name keeps the call unresolved.
+  5. A class in the reader's unit gives `.local` with the declared class and
+     member names. Any other unit gives `.external` on the member's current
+     `frontend.kotlin` definition (`container_path = [type]`, role `method`),
+     with a provider dependency.
+- **Frontend.**
+  - `ReceiverParams` admits a parameter of a covered top-level function as a
+    receiver when its type is a non-null `user_type` with one simple name. The
+    parameter also needs no modifier or annotation (so no `vararg`), must not
+    be a type parameter of the function, and no other binding in the
+    declaration may use its name. A function with any default parameter value
+    admits none, because the default is evaluated before the body.
+  - `Callee` keeps the receiver name of `r.m` written with a plain `.`. A
+    receiver call is considered only directly in the body: not nested, not in
+    an annotation, and not with type arguments, a trailing lambda or value
+    arguments.
+  - The ADR 017 flow walk that proves `this` unrefined now also proves the
+    parameters unrefined in such a function. In a top-level function the
+    parameters are not safe locals, so any read of a parameter ends the proof:
+    `r == other`, `r as T`, `f(r)` and the receiver of an earlier `r.m()`. So
+    does every bare call, including one rule 2 settled, and every construct
+    the walk already treats as refining. A refined call keeps "the Kotlin
+    parameter receiver may be refined or read before this call".
+  - `receiverCallQueries` runs the same walk in a collecting mode. A scratch
+    batch is discarded, and a query is recorded exactly where the emitting
+    walk reads an answer. The walk's control flow never depends on an answer,
+    because a settled rule 2 call ends the proof as an unresolved one does and
+    a settled receiver call is walked as the unresolved navigation it replaces.
+    So the query set is exactly the set of consulted calls.
+  - `MethodIndex` maps the covered methods of the unit's own types to their
+    indexes for `.local` answers. The types are analyzed before the file
+    scope.
+  - `capabilities.coverage_note` describes rule 3.
+
+Files: `src/frontends/{kotlin,kotlin_types,root}.zig`,
+`tests/vertical_slice_test.zig`, `MEMORY.md`.
+
+### Compiler oracle (`kotlinc-jvm 2.4.21`, `javap -c -p`)
+
+- The 24 Stage 0 rule 3 labels are unchanged. Their bytecode was recorded in
+  the [oracle table](#compiler-oracle-table-kotlinc-jvm-2421--javap--c--p).
+- An additional probe compiled `t.value()` on a parameter of another file's
+  final `lib.Token` to `invokevirtual lib/Token.value`, and `l.ping()` on a
+  final class declared in the caller's own file to `invokevirtual
+  app/Local.ping`.
+- The same probe also compiles `t.first() + t.second()` and `helper(); return
+  t.value()` to `invokevirtual` of the written `Token` members. Rule 3 leaves
+  the second call and the call after `helper()` unresolved. Both are
+  conservative outcomes of the proof above, not compiler disagreements.
+
+### Tests
+
+- `vertical_slice_test.zig`:
+  - "Kotlin rule 3 calls on typed parameters agree with every compiler-labeled
+    fixture query" checks all 24 labels. The fixture check now also compares
+    a member target's container. It checks the target path, role, container,
+    name and line of the 6 positives, and the designator and reason fragment
+    of the 18 negatives. It also checks each compilation's provider dependency
+    and isolation, and the single incoming typed-parameter call of each
+    compilation's `Token.value`.
+  - "Kotlin calls on typed parameters match a fresh index across member,
+    class, closure and root edits" compares every current Kotlin `CALLS` claim
+    with a fresh index after each step:
+    - a member body edit, which preserves the member's identity;
+    - ten same-file provider edits, each undone: a competing property, an
+      overload, `private`, `HIDDEN`, a default parameter, a rename, `open`, a
+      companion, a supertype, and the class turned into an interface;
+    - the reader's own class losing its member;
+    - the reader refining its parameter;
+    - a provider parse break and repair;
+    - removal and re-addition;
+    - a move into the other root, where it competes, and back.
+  - "a Kotlin member edit in one closed root reanalyzes no typed-parameter
+    caller of the other" counts 2 frontend invocations for a member-only edit
+    in root `b` and checks that root `a`'s reader keeps its fact.
+  - "Kotlin closed roots isolate compilations…" now expects the baseline's
+    call facts plus 29 (23 rule 2, 6 rule 3), with the total call count
+    unchanged.
+- `kotlin.zig` "Kotlin rule 3 asks about and settles a call only on an
+  unrefined typed parameter":
+  - It pins the query set to `Token.value`, `Local.ping`, `Token.first` and
+    `Token.safe` out of 20 cases: nullable, shadowed, generic, `vararg`,
+    annotated and defaulted parameters; cast, equality, second-call,
+    after-call, branch-condition and loop refinement; lambda, type arguments,
+    trailing lambda and value arguments; and an unrefined branch join.
+  - It then answers only those queries, with `helper()` settled under rule 2,
+    and requires that no call on a parameter falls back to "did not settle".
+    It checks the external, local and unresolved answers and every other
+    case's reason.
+  - Without a closed root, the calls keep the ADR 017 reason.
+- `frontends/root.zig`: the `checkAllAllocationFailures` probe now also runs
+  two receiver lookups: one refused at the receiver type, and one settled
+  `.local` with its member hint.
+- Mutation checks, each run with the full `zig build test` and reverted:
+
+  | Mutation | Failing tests |
+  | --- | --- |
+  | parameter reads do not end the proof | rule 3 unit, labels, fixture count |
+  | a rule 2 answer keeps the proof | rule 3 unit |
+  | refinement check removed | rule 3 unit, labels, parity, fixture count |
+  | member eligibility ignored | labels, parity, fixture count |
+  | class shape ignored | labels, parity, fixture count |
+  | competing members ignored | labels, parity |
+  | default values ignored | rule 3 unit |
+  | shadowing ignored | rule 3 unit, labels |
+  | no member hint | No failure in the initial run. The final commit's direct check fails in the independent review below. |
+
+  The member hint survives because it is recorded only after rule 1 admitted
+  the receiver type. That type is then the reader's own unit or an external
+  provider with a dependency, so any member or class change already wakes the
+  reader. ADR 023 asks for the owner/member key, so it is kept. The
+  independent review checks registration directly in the final commit.
+
+### Live MCP on the fixture
+
+ReleaseSafe `semidx-mcp --root <copy of fixtures/kotlin-cross-file>
+--kotlin-closed-root compilation_a --kotlin-closed-root compilation_b`, driven
+over stdio. At every state a fresh process on the same files is compared by
+every Kotlin definition's outgoing `CALLS`, with ids and byte offsets removed.
+
+- **Options omitted vs enabled.** Both report 135 definitions. Without the
+  option there are 0 rule 2 and 0 rule 3 call facts. With it there are 23 rule
+  2 and 6 rule 3 facts out of 134 calls.
+- **Outgoing.** `rule3AliasFinalParam -> Library.kt:value` (line 4) in each
+  compilation, on that compilation's `Library.kt`.
+- **Same-file member edits of `compilation_a/.../Library.kt`.** Each sync
+  analyzed 3 units and invalidated 2:
+  - a body edit of `Token.value` keeps all 6 facts;
+  - adding `fun value(n: Int)` turns A's call into `unresolved: more than one
+    member of the Kotlin receiver class uses this name` while B keeps its fact;
+  - `open class Token` gives the ordinary-final-class reason in A only;
+  - each restore brings back 6 facts.
+- All six states matched the fresh process, and every process exited 0 with
+  no trailing stdout.
+
+### Verification
+
+- `./scripts/check-zig-version.sh`: Zig 0.17.1 matches.
+- `zig fmt --check build.zig src tests`: clean.
+- `zig build test test-mcp preview-gate --cache-dir <empty-cache> -j5
+  --summary all`: exit 0, 41/41 steps, 516/518 tests passed. The 2 skips are
+  the expected Debug external-scale and repository-only dogfood cases.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6 steps.
+
+### Residual scope and risk
+
+- **Conservative outcomes.** These remain unresolved although the compiler
+  selects the written member:
+  - a second call on any parameter after the first;
+  - a call after any other call, or after any read of a parameter;
+  - a call in a function with a default parameter value;
+  - a call inside a lambda or local function. Such a call keeps ADR 017's
+    navigation reason, because nested walks carry no rule 3 context.
+- **Unchanged neighbor.** `receiverCallQueries` asks nothing for a unit that
+  `analyze` rejects for a context clause. The older type and call collectors
+  were not changed for that case and were not re-examined here.
+- **Not started:** Stage 5.
+
+### Independent Stage 4 Review Of `c75b2a8`, 2026-12-05
+
+**Stage 4 acceptance is blocked.** The independent compiler and MCP checks
+support the rule 3 facts and the tested refinement boundaries. The review
+found an indexing regression on the default configuration. Fix-cycle
+count is zero.
+
+- **P2, confirmed, open. Building the same-file method index introduces
+  quadratic work even when closed Kotlin roots are disabled.**
+  [`analyze`](../../src/frontends/kotlin.zig#L1659) constructs a method index
+  for every Kotlin unit. [`analyzeScope`](../../src/frontends/kotlin.zig#L1744)
+  enters every method of every covered owner before it checks
+  `context.scoped`. [`MethodIndex.add`](../../src/frontends/kotlin.zig#L1355)
+  scans all earlier entries on each call, including entries for different
+  owners. With `n` distinct owner and method pairs, construction performs
+  `n(n-1)/2` pair checks. The unscoped frontend never reads this index.
+  The regression was introduced by `c75b2a8`.
+
+  A standalone Kotlin file declares `package app` and classes
+  `C0000`, `C0001`, and so on. Each class has 100 zero-parameter methods
+  `m000` through `m099` returning literal integers 0 through 99. Both
+  ReleaseSafe servers run `semidx-mcp --root <temp-root>` with empty stdin
+  and no closed-root option. Measured child user CPU is from two fresh
+  launches per size in seconds on macOS arm64. The baseline is
+  `6658a4f`, whose code matches the pre-Stage 4 README-only revision
+  `b338d28`.
+
+  | Methods in one file | Stage 3 user CPU seconds | Stage 4 user CPU seconds |
+  | ---: | ---: | ---: |
+  | 3,000 | 0.203–0.205 | 0.229–0.234 |
+  | 12,000 | 0.806–0.816 | 1.251–1.252 |
+  | 24,000 | 1.606–1.628 | 3.232–3.292 |
+
+  At 24,000 methods the file is 601,693 bytes. Both versions publish one
+  current unit, 24,240 definitions, and 48,483 current facts without
+  diagnostics. In a warm process after an unchanged sync, edit the first
+  method's body value from 0 to 1000 and restore it. Each sync analyzes one
+  unit and invalidates zero readers. Wall times were 1.408–1.530 s before
+  Stage 4 and 2.834–3.919 s on the reviewed revision. The timings describe
+  the probe. The pair count follows directly from the indexing loop.
+
+  Build the lookup only where a scoped same-file answer can need it and
+  index by owner and member so construction does not scan earlier owners
+  or members. Keep collision withholding and the same-file positive case.
+  For verification, exercise a large default-mode source and a scoped
+  same-file target with a deterministic bound on index work.
+
+- **P3, confirmed, fixed here. The mutation summary did not reflect the
+  final commit's registration check.** In an isolated `c75b2a8` archive,
+  removing only the resolver's call to `noteMemberReader` fails the focused
+  frontend test `Kotlin closed-root bookkeeping that fails at any allocation
+  leaks nothing`. The [direct check](../../src/frontends/root.zig#L5987)
+  reports `expected 1, found 0` for `Mine.ping`. The unmodified test passed
+  with the same `zig test --test-filter` and build module inputs. The
+  progress log now distinguishes the initial mutation observation from
+  the check present in `c75b2a8`.
+
+**Independent semantic checks.** With `kotlinc-jvm 2.4.21` and
+`javap -c -p -s`, a cross-file receiver selects `app/Token.ping` and
+a same-file receiver selects `app/Local.ping`. A scoped ReleaseSafe
+server reports both exact targets. An unnecessarily safe call on a
+non-null parameter, a locally shadowed receiver, and a call following a
+branch that invokes a helper stay unresolved. A clean branch preserves
+its call fact. Adding and removing a provider overload withdraws and
+restores only the affected `Token` facts. All three states agree with a
+fresh server by target path and name or designator, resolution, evidence
+range, and freshness.
+
+The conservative receiver and prefix exclusions fit the Stage 4 scope.
+The owner/member hint is wired as ADR 023 requires. Provider-unit
+dependencies also wake the tested external readers.
+
+**Verification.** The Zig and Kotlin version guards confirmed 0.17.1 and
+2.4.21. `zig fmt --check build.zig src tests` passed. The parser-free
+`zig build test-core -Dgrammars-dir=/nonexistent
+-Dtree-sitter-prefix=/nonexistent --cache-dir <core-cache> --summary all`
+passed 115 of 116 cases. The full
+`zig build test test-mcp preview-gate --cache-dir <full-cache>
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all`
+exited 0 with 41 steps and 516 of 518 cases passed. Both commands used empty
+local caches. The full lane skipped the Debug external-scale case and
+repository-only dogfood in the ordinary MCP artifact. All three preview
+profiles and 32 one-shot plus 32 sticky recovery points passed.
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | The exact compiler-confirmed targets and the safe, shadowed and branch prefix refusals agree. |
+| Supported coverage | 2 | Same-file and cross-file candidates both produce the intended declaration edges. The 24 labeled rule 3 queries pass in the full lane. |
+| Incremental equivalence | 2 | Overload addition and removal agree with independent fresh servers. The broader member, class, parse and root edit-history tests pass. |
+| Failure handling | 2 | Scoped Kotlin allocation and refresh recovery tests and the repository-copy recovery gate pass. |
+| Fix criteria | N/A | This is the initial implementation review of Stage 4. |
+
+**Decision: Stage 4 blocked on P2.** Repeat the opt-out scale and scoped
+same-file controls after correction. Stage 5 remains pending.
+
+### Stage 4 fix cycle 1, 2026-12-05
+
+Fix for the open P2 of the independent review of `c75b2a8`, on top of
+`1c6d023`. Fix cycle count: 1. Toolchain: Zig 0.17.1.
+
+- **P2: fixed.** The same-file method index is built only when a call can
+  read it, and it is keyed by owner and member.
+  - **Change.**
+    - `kotlin.MethodIndex` is a hash map keyed by owner and member. `add`
+      performs one insertion per method and maps a name that a second
+      method of the same owner reuses to null. `find` is one lookup.
+    - The new `MethodIndex.enabled` flag is false by default; when it is
+      false, `add` enters nothing. `analyze` sets it from the new
+      `Context.hasLocalReceiverAnswer`, which holds only for a scoped
+      context where some rule 3 answer names a member of a class the unit
+      declares. Default indexing and a closed-root unit whose answers all
+      name other units never fill the index.
+    - Collision withholding and the same-file positive case are unchanged.
+  - **Tests.** The new `kotlin.zig` test "the Kotlin method index is built
+    only for a same-file answer and costs one entry per method" covers:
+    - the gating predicate: false for the empty context, a scoped context
+      with only external answers, and an unscoped context with a local
+      answer; true for a scoped context with a local answer;
+    - a disabled index after 24,000 additions: count 0, capacity 0;
+    - an enabled index after the same additions, 240 owners by 100
+      members: exactly 24,000 entries, correct indices across owners, no
+      match for an absent owner or a split of `owner`/`member` bytes, and a
+      same-owner repeat that clears only that name.
+  - **Mutation.** Disabling the index unconditionally fails the rule 3
+    unit test and the vertical slice test "Kotlin calls on typed parameters
+    match a fresh index across member, class, closure and root edits", both
+    on the same-file `Local.ping` target.
+  - **Scale probe** (the review's shape: `package app`, classes
+    `C0000`, ... with 100 methods `m000(): Int` each; the 24,000-method file is
+    601,453 bytes). The ReleaseSafe `semidx-mcp` ran with empty stdin.
+    Each cell is the child user CPU of two fresh launches, in seconds, on
+    one macOS arm64 machine.
+
+    | Probe | `6658a4f` | `c75b2a8` | fix |
+    | --- | ---: | ---: | ---: |
+    | default, 3,000 methods | 0.149 | — | 0.147–0.148 |
+    | default, 12,000 methods | 0.589–0.591 | 0.905–0.906 | 0.589–0.591 |
+    | default, 24,000 methods | 1.185–1.189 | 2.427–2.428 | 1.179–1.185 |
+    | closed root, same-file answer, 12,000 methods | 1.495 | 1.807–1.809 | 1.504–1.505 |
+    | closed root, same-file answer, 24,000 methods | 4.551–4.559 | 5.801–5.802 | 4.585–4.589 |
+
+    The closed-root probe appends `fun use(c: C0000): Int = c.m000()` to
+    the file in root `a`, so the unit has a local answer and the index is
+    built. With the index built, the fix's cost matches the pre-Stage 4
+    baseline, which has no rule 3 at all.
+- **Residual, not changed.** Scoped indexing of this file grows faster
+  than linearly already at `6658a4f`: 1.50 s for 12,000 methods and 4.56 s
+  for 24,000. This fix did not investigate the cause. `Context` answer
+  lookups and the collect-mode query deduplication remain linear scans per
+  call, as in Stages 2 and 3; they are scoped-only.
+- **Verification:**
+  - `./scripts/check-zig-version.sh`: 0.17.1. `zig fmt --check build.zig src
+    tests`: clean.
+  - `zig build test test-mcp preview-gate --cache-dir <empty> -j5 --summary
+    all`: exit 0, 41/41 steps, 517/519 tests passed with 2 expected skips.
+  - `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6
+    steps.
+- **Status:** awaiting an independent review of fix cycle 1. Stage 5 is not
+  started.
+
+### Independent Review Of Stage 4 Fix Cycle 1, 2026-12-05
+
+Reviewed `7402ea7` against `c75b2a8` and the Stage 3 baseline `6658a4f`.
+
+- **P2: fixed.** `analyze` [enables the index](../../src/frontends/kotlin.zig#L1682)
+  only when a scoped rule 3 answer is local. Insertion into the
+  [owner/member map](../../src/frontends/kotlin.zig#L1364) replaces the
+  previous scan over all earlier entries. Equal owner/member pairs withhold
+  the target on the second entry. External answers still go directly to
+  their resolved entity. The Stage 4 P3 documentation correction was
+  completed in `1c6d023`.
+
+**Independent scale reproduction.** Two fresh ReleaseSafe processes per
+configuration on macOS arm64, interleaved by revision, with the original
+100-method-per-class shape. The scoped file adds `fun use(c: C0000): Int =
+c.m000()`. Each process indexed one source unit and exited 0 with empty
+stdout. Values are child user CPU seconds.
+
+| Probe | `6658a4f` | `c75b2a8` | `7402ea7` |
+| --- | ---: | ---: | ---: |
+| Default, 12,000 methods | 0.801–0.814 | 1.247–1.250 | 0.798–0.800 |
+| Default, 24,000 methods | 1.596–1.603 | 3.028–3.387 | 1.430–1.605 |
+| Closed root, same-file answer, 24,000 methods | 5.365–5.730 | 5.845–7.181 | 4.563–5.535 |
+
+The original warm-sync reproduction at 24,000 methods also returned to
+baseline. Editing one method body and restoring it took 1.332 and 1.346 s
+on `6658a4f`, 2.620 and 2.630 s on `c75b2a8`, and 1.330 and 1.319 s on
+`7402ea7` (wall time). Each edit reported `analyzed: 1, invalidated: 0`.
+
+**Independent ReleaseSafe MCP check.** Same-file `Local.ping` and
+`Other.ping` and cross-file `Far.ping` each resolved to the expected owner
+and file. Adding a `Local.ping(Int)` overload withdrew only the `Local`
+fact and reported the member-name ambiguity. Removing both same-file call
+sites preserved `Far.ping` in the external-only state. Restoring the
+initial file recovered both local facts. Both Stage 4 binaries agreed in
+all four states. After each sync, the long-lived and fresh servers agreed
+by owner, file, resolution or unresolved reason, evidence range, and
+freshness.
+
+**Verification.** Zig 0.17.1, `zig fmt --check build.zig src tests`, and
+the parser-free `zig build test-core -Dgrammars-dir=/nonexistent
+-Dtree-sitter-prefix=/nonexistent --cache-dir <core-cache> --summary all`
+passed. The last command used an empty local cache and passed 115 of 116
+tests with one expected skip. In a temporary archive, the targeted
+`zig test --test-filter 'review same-file Kotlin method map survives allocation failures'`
+injected failure at each allocation in `kotlin.analyze` with a local rule
+3 answer and a test-owned batch. The success case emitted the expected
+call. Every injected failure unwound cleanly.
+
+`zig build test test-mcp preview-gate --cache-dir <full-cache>
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all`
+exited 0 with an empty local cache and 41 of 41 steps. It passed 517 of
+519 tests, with the expected Debug external-scale and ordinary MCP
+repository-only skips. The `fixture`, `sync-trust`, and `repository-copy`
+preview profiles passed.
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | The scoped MCP check found the exact declaration for each same-name owner and reported the overload boundary as unresolved. |
+| Supported coverage | 2 | Same-file, mixed and external-only cases retained their exact targets. The method index test checks zero capacity without a local answer and 24,000 distinct pairs when enabled. |
+| Incremental equivalence | 2 | The overload, external-only and restore edits agreed with fresh servers. Each warm scale edit reanalyzed only the changed unit. |
+| Failure handling | 2 | The isolated `kotlin.analyze` allocation sweep ran with the local map enabled and detected no leaks. |
+| Root cause | 2 | The default analysis allocated an unused index and scanned all prior entries on insertion. The gate skips those allocations and the keyed map removes the scan. |
+| Before and after | 2 | Both original default scale and warm-sync probes reproduced on `c75b2a8` and returned to Stage 3 cost on `7402ea7`. |
+| Neighboring counterexample | 2 | Ambiguity in one owner spared the same-name method in the other. The external-only case passed with an empty local index. |
+| Positive control | 2 | Scoped analysis of the large fixture stayed at baseline cost and the small live case retained the exact same-file facts. |
+
+**Decision: Stage 4 accepted at `7402ea7` after one fix cycle.** P2 is
+closed. The pre-existing closed-root scaling issue remains recorded in
+the fix log. Stage 5 corpus comparison is next.
+
+## Stage 5: Corpus Comparison And Closure, 2026-12-06
+
+Status: completed. Base `539c232`.
+
+### Rule 3 evidence corpus and impact questions, recorded before replay
+
+**Operator decision, 2026-12-06.** Keep the pinned corpora at their
+revisions and re-run their labeled queries with one fresh `semidx-mcp` built
+with Zig 0.17.1. Keep earlier results as the historical baseline and record
+any delta with its run conditions; a version difference alone does not
+establish a cause. Add one real Kotlin/JVM compilation inside the ADR 023
+build-input contract that contains rule 3 call shapes, pin it, and record the
+impact questions before replay. `gameboy-lib` and `kotlin-simple-json` have 0
+rule 3 call shapes, so the rule 3 gap rate on them stays unmeasured. `ktlint`
+remains a default-mode compatibility check.
+
+**Screening.** A `gh search repos` sweep restricted to Kotlin, at least 3
+stars and at most 3 MB, over 30 topic queries (interpreters, puzzles, games,
+simulations, algorithms, katas and others) gave 592 repositories after
+excluding Android, Compose, multiplatform, Spring and Ktor names. Each was
+cloned at depth 1. A build-file screen rejected compiler plugins, Java
+sources and main dependencies other than the Kotlin stdlib or reflect, and
+`semidx-mcp` ran with `--kotlin-closed-root src/main/kotlin` (`src` for a
+flat layout without `src/test` or `src/main`). Results:
+
+- 66 + 19 candidates were clean and closed, 131 + 35 failed the build-file
+  screen, 6 + 4 left a pending unit, and 331 had no Kotlin source root.
+- Only one rule 3 fact appeared, in a Kotlin/Wasm multiplatform project
+  outside the contract. Every clean candidate that reached a rule 3 call
+  shape left it unresolved, almost always with "the Kotlin parameter
+  receiver may be refined or read before this call".
+- Selected: `LeoBrasileo/HOPPL-Interpreter`, the candidate with the most
+  rule 3 call shapes (16 refinement refusals, 2 receiver-shape refusals) on
+  receivers of its own classes. The runner-up, `alluhemanth/chess-core`
+  (MIT, 13 shapes), passes its receivers through a class annotated
+  `@Suppress`, which ADR 023 excludes as a provider.
+
+**Pin and audit.** `https://github.com/LeoBrasileo/HOPPL-Interpreter` at
+`b161aa7807bafb870c4523fea1c7823da40955d5`, an interpreter for a Lisp-like
+probabilistic language. The repository has no license file; no third-party
+file was added to this workspace. Closed root `src/main/kotlin`: 11 `.kt`
+files and 0 `.java` files in packages under `hoppl`. `build.gradle.kts`
+applies `kotlin("jvm") 2.0.21` and `application` and declares only
+`testImplementation(kotlin("test"))`. The main sources import only the
+stdlib and `java.util`. The evidence compilation is
+`kotlinc-jvm -no-reflect -d <out> @<the 11 main files>`; with
+`kotlinc-jvm 2.4.21` it exits 0 with no warning and writes 53 classes.
+
+**Impact questions.** Each asks whether the caller reaches the callee, on
+an index started with `--kotlin-closed-root src/main/kotlin` and
+synchronized. Paths are relative to `src/main/kotlin/hoppl/`. "Any" means no
+hop bound. The questions were chosen from the source before any
+`semidx_call_path` call; the expected static route is checked with the
+compiler afterwards.
+
+| ID | Caller | Callee | Hop bound |
+| --- | --- | --- | --- |
+| H01 | `interpreter/Interpreter.kt` `resume(m: M)` | `interpreter/Machine.kt` `M.popC` | 1 |
+| H02 | `interpreter/Interpreter.kt` `resume(m: M)` | `M.peekV` | 1 |
+| H03 | `interpreter/Interpreter.kt` `stepLet(m: M, f: LetK)` | `M.popV` | 1 |
+| H04 | `interpreter/Interpreter.kt` `stepCall(m: M, f: CallK)` | `M.popV` | 1 |
+| H05 | `interpreter/Interpreter.kt` `send(m: M, value: HVal)` | `M.pushV` | 1 |
+| H06 | `controllers/SMC.kt` `advance(m: M)` | `M.popC` | any |
+| H07 | `controllers/Runner.kt` `run(m: M, x0, cache)` | `M.peekV` | any |
+| H08 | `Main.kt` `main(args)` | `interpreter/Interpreter.kt` `initialMachine` | 1 |
+| H09 | `controllers/LW.kt` `likelihoodWeighting(m: M)` | `interpreter/Interpreter.kt` `resume` | any |
+| H10 | `controllers/SMC.kt` `runSMC(program, rngs, n)` | `controllers/SMC.kt` `advance` | 1 |
+
+### Run conditions
+
+Every Stage 5 number below comes from one ReleaseSafe `semidx-mcp` built with
+Zig 0.17.1 from `5f068b0`, whose `src/` and `build.zig` equal the accepted
+`7402ea7`. Each run is a fresh process over stdio on macOS arm64. It
+synchronizes once, pages `semidx_find_definitions` over every current Kotlin
+definition, and pages each definition's outgoing `semidx_references` with
+`detail: "full"`. Claims are counted once by assertion id, and a fact is
+assigned to a rule by its resolution method. The corpora are clean
+checkouts at their recorded revisions, outside this workspace.
+
+### Corpus comparison
+
+"Off" omits the option and "on" passes the listed roots. Units are
+total/current/pending. Fact and unresolved totals are `semidx_health`
+current assertions, existence and containment included. The last two
+columns count CALLS and REFERENCES claims of Kotlin definitions.
+
+| Corpus and revision | Mode | Units | Definitions | Facts / unresolved | Facts by rule | Unresolved by rule |
+| --- | --- | --- | ---: | --- | --- | --- |
+| fixture `kotlin-cross-file` (`compilation_a`, `compilation_b`) | off | 12/12/0 | 135 | 295 / 134 | none | ADR 017: 134 calls |
+| | on | 12/12/0 | 135 | 500 / 221 | rule 1: 48, rule 2: 23, rule 3: 6 | rule 1: 116 refs; top-level calls: 89; rule 3: 15; methods: 1 |
+| `gameboy-lib` `902ff72` (`gameboy-lib/src/main/kotlin`) | off | 183/183/0 | 698 | 1,766 / 1,249 | ADR 017: 3 | ADR 017: 1,249 calls |
+| | on | 183/183/0 | 698 | 2,239 / 1,560 | rule 1: 15, ADR 017: 3 | rule 1: 311 refs; ADR 017: 1,249 calls |
+| `kotlin-simple-json` `bc25b45` (`src/main/kotlin`) | off | 35/35/0 | 50 | 171 / 166 | none | ADR 017: 166 calls |
+| | on | 35/35/0 | 50 | 201 / 175 | rule 2: 7 | rule 1: 16 refs; top-level calls: 158; methods: 1 |
+| `HOPPL-Interpreter` `b161aa7` (`src/main/kotlin`) | off | 16/16/0 | 286 | 605 / 1,107 | none | ADR 017: 1,107 calls |
+| | on | 16/16/0 | 286 | 793 / 1,240 | rule 1: 41 | rule 1: 133 refs; top-level calls: 331; rule 3: 18; methods: 758 |
+| `ktlint` `a6d2533` | off | 417/395/22 | 2,094 | 5,023 / 10,099 | none | ADR 017: 10,099 calls |
+| `kotlinx.coroutines` 1.10.2 common sources `5f89004` | off | 111/109/2 | 916 | 2,055 / 1,793 | none | ADR 017: 1,793 calls |
+
+- **Same scan identity.** Each corpus run in both modes reports the same
+  `source_state_id` with the option omitted and enabled, as ADR 023 requires.
+- **Fixture.** The fixture grew from 10 to 12 units and from 110 to 135
+  definitions after Stage 0, when the rule 1 amendment twins and the
+  wildcard and renaming-import controls were added. Without the option a
+  top-level function's calls keep "Kotlin call in a top-level function has
+  no established member receiver" (104) and ADR 017's navigation reason.
+  With it they carry the rule 2 and rule 3 guards; the call count stays
+  134.
+- **`gameboy-lib`, `kotlin-simple-json`, `ktlint`.** These equal their
+  recorded baselines: the same `source_state_id`, unit counts, definitions,
+  and health totals as Stage 0 for `ktlint` and `gameboy-lib`, and as Stage 3
+  for `kotlin-simple-json`.
+- **`kotlinx.coroutines`, delta recorded.** Plan 020's closure run reported
+  1,868 unresolved calls; this run reports 1,793 with the same 916
+  definitions and 109 current plus 2 failing units. The delta is -75 calls.
+  A ReleaseSafe build of `08bb814`, the last revision before Plan 026's
+  first code commit, built with that revision's pinned Zig 0.16.0, publishes
+  the same `source_state_id` and the identical set of 1,793 call claims and
+  916 definitions (compared by source, target, resolution, reason and
+  evidence line). So Plan 026 did not change this corpus. The delta arose
+  between Plan 020's closure measurement (`df15256`) and `08bb814`. This
+  comparison does not establish which commit caused it.
+
+### Labeled query replay
+
+| Corpus | Rule | Eligible positives: correct / incorrect / missed | Fallbacks unresolved or no claim | Parser failures |
+| --- | --- | --- | --- | --- |
+| fixture, on | rule 1 | 9 / 0 / 0 | 10 of 10 | 0 |
+| fixture, on | rule 2 | 8 / 0 / 0 | 11 of 11 | 0 |
+| fixture, on | rule 3 | 6 / 0 / 0 | 18 of 18 | 0 |
+| fixture, off | all | 0 / 0 / 23 (no claim for rule 1, ADR 017 reasons for calls) | 39 of 39 | 0 |
+| `gameboy-lib` G01–G17, on | rule 1 | 15 / 0 / 0 | G14, G15 unresolved; G16, G17 no claim | 0 |
+| `kotlin-simple-json` K01–K15, on | rule 2 | 7 / 0 / 0 | K08 unresolved (value parameters); K09–K15 unresolved (inside a lambda) | 0 |
+| `ktlint` Q01–Q19, off | all | not eligible | 5 unresolved and 14 absent, each as at Stage 0 | 22 pending units, as at Stage 0 |
+
+- A fixture label counts as correct when the fact targets on its source line
+  match the expected target set. Multiple occurrences can name the same
+  target, for example in both a parameter and a return type. The fixture
+  queries add the rule 1 amendment and import controls (62 in all).
+- The only facts each real corpus gains are the labeled ones: 15 in
+  `gameboy-lib` and 7 in `kotlin-simple-json`.
+- `HOPPL-Interpreter`'s 41 rule 1 facts were checked against `javap -s -p`:
+  each target's internal name appears in the descriptor of the source
+  callable's name in its class (41 of 41). The check matches by name, so an
+  overload could hide a mismatch; the corpus declares none on these
+  callables.
+
+### Impact question replay
+
+All 16 `HOPPL-Interpreter` units were current at the replay, and the closed
+root parsed completely. Each question used ids from one
+`semidx_find_definitions` snapshot. Every answer was a completed
+`no_path`: no candidate budget was reached (3 to 21 candidates inspected
+out of 100,000) and no analysis was unavailable. `javap -c -p -l` on the
+evidence compilation confirms each route below: every call is an
+`invokevirtual` or `invokestatic` of the named declaration, at the source
+line given. Calls inside `repeat` and `map` appear in the caller because
+those functions are inline.
+
+| ID | Compiler-confirmed route | First missing call | semidx reason | Further blockers on the route |
+| --- | --- | --- | --- | --- |
+| H01 | `resume` → `M.popC` | `Interpreter.kt:54` `m.popC()` | parameter receiver may be refined or read | none |
+| H02 | `resume` → `M.peekV` | `Interpreter.kt:71` `m.peekV()` | parameter receiver may be refined or read | the call is also an argument of `StepResult.Done(...)` |
+| H03 | `stepLet` → `M.popV` | `Interpreter.kt:132` `m.popV()` | parameter receiver may be refined or read | the call is also an argument of `to` |
+| H04 | `stepCall` → `M.popV` | `Interpreter.kt:144` `m.popV()` in `repeat(f.n) { … }` | navigation in a lambda has an unestablished receiver | the second site, line 146, follows calls and parameter reads |
+| H05 | `send` → `M.pushV` | `Interpreter.kt:74` `m.pushV(value)` | call passes value arguments | none |
+| H06 | `advance` → `resume` → `M.popC` | `SMC.kt:13` `resume(m)` | call passes value arguments | H01 |
+| H07 | `run` → `resume` → `M.peekV` | `Runner.kt:16` `resume(m)` | call passes value arguments | H02 |
+| H08 | `main` → `initialMachine` | `Main.kt:18` `initialMachine(program)` (compiled as `initialMachine$default`) | call passes value arguments | the callee declares a default parameter value |
+| H09 | `likelihoodWeighting` → `run` → `resume` | `LW.kt:19` `run(m)` (compiled as `run$default`) | call passes value arguments | `Runner.kt:16` `resume(m)`, value arguments |
+| H10 | `runSMC(program, rngs, n)` → `advance` | `SMC.kt:41` `advance(it)` in `map { … }` | call is inside a lambda | value argument |
+
+- **Rule 3 cases of the first missing call** (10 questions checked, none
+  with an unverified target): a parameter read before the call, 3 (H01 and
+  H02 read `m.C` in the `while` condition at line 53, H03 reads the other
+  parameter `f` at line 131); a nested lambda, 1 (H04); a second call on the
+  same parameter, an earlier unrelated call, and a default parameter value,
+  0. The other 6 first missing calls pass value arguments, which no rule
+  covers.
+- **Receiver shape probe.** A scratch copy of the root with one added file,
+  `fun probePopC(m: M): Frame = m.popC()` and the same for `peekV` and
+  `popV`, compiles to `invokevirtual hoppl/interpreter/M.popC` and so on,
+  and semidx records three rule 3 facts on `Machine.kt` lines 57, 66 and 63.
+  The probe confirms that `M` and these members are eligible as targets in
+  a clean caller. H01 and H02 also have a prior call in the loop condition.
+  H04 is independently blocked by the lambda boundary. Nothing from the
+  probe was kept.
+- **Screening observation, outside the question set.** In
+  `alluhemanth/chess-core`, `println("\n${game.getBoard()}")` evaluates
+  `game.getBoard()` before `println`, but the flow walk records the outer
+  call first and so leaves the inner one unresolved. This adds a sixth case,
+  a call nested in another call's arguments, which H02 and H03 also
+  contain after their first blocker.
+- **Prioritization.** A second call on the same parameter blocked none of
+  the 10 questions, so Follow-up 024 does not move it first. Its order now
+  follows the observed gaps: reads that cannot refine a parameter, argument
+  applicability, inline lambdas, and calls nested in arguments.
+
+### Documentation closure
+
+- `docs/spec/capability_matrix.md`: the Kotlin section names ADR 023, adds
+  a "Closed JVM roots (opt-in facts)" row, the closed-root unresolved
+  reasons, the remaining false negatives, and an evidence row.
+- `SPEC.md`: an implemented-slice row for ADR 023 and Plan 026.
+- `docs/mcp/local_preview.md`: the `--kotlin-closed-root` launch option,
+  its validation and exit status, and the note that `source_state_id` does
+  not identify analysis options.
+- ADR 017 links ADR 023 as its opt-in successor.
+- Follow-up 024 and its index row record the narrowed scope and the
+  priority order above. The follow-up stays open.
+- `MEMORY.md`: the Plan 026 status and one Kotlin known-gap line.
+- Drift check: the constitution, `CORE.md` and `CONFORMANCE.md` need no
+  change. No new relationship kind, contract, persistence or runtime
+  dependency was added, and the existing `REFERENCES` and `CALLS` meanings
+  hold. `GLOSSARY.md` needs no new term: "closed root" is defined by
+  ADR 023.
+
+### Verification
+
+No source, test or build file changed in Stage 5.
+
+- `./scripts/check-zig-version.sh`: 0.17.1. `zig fmt --check build.zig src
+  tests`: clean.
+- `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6 steps.
+- `zig build test test-mcp preview-gate --cache-dir <empty> -j5 --summary
+  all`: exit 0, 41/41 steps, 517/519 tests passed with the 2 expected skips;
+  48 preview-gate hard passes; dogfood recovery over 130 units with 32
+  one-shot and 32 sticky failure points.
+- `./scripts/check-plan-status.sh`: no drift. `./scripts/check-register-status.sh`:
+  no drift.
+
+### Independent Stage 5 Closure Review, 2026-12-06
+
+Reviewed the pre-registered questions at `1161593` and their replay and
+documentation at `c1e3ce9`. The runtime and build files equal those reviewed
+at `7402ea7`.
+
+- **P3, fixed in closure.** The scratch receiver probe confirmed declaration
+  eligibility. It did not establish that relaxing the read guard alone would
+  restore each real route. The H01 and H02 prefixes also call `isNotEmpty`,
+  and the first H04 call is inside a lambda. The log and Follow-up 024 now
+  retain those boundaries. Seven invalid launch configurations reproduced
+  exit 1 with a specific error on stderr. A paired run reproduced equal scan
+  identities, so the preview reference says the graphs can differ with the
+  same scan identity.
+- **Fixture replay.** ReleaseSafe `semidx-mcp` independently matched all 62
+  labels with closed roots, including all 23 expected target sets and 39
+  unresolved cases. Without the option the same 62 labels yielded 43
+  unresolved calls and 19 signature type occurrences without a claim. Both
+  runs indexed 12 current units with the same `source_state_id`.
+- **External replay.** A clean checkout of `b161aa7` contained 11 source
+  files in the closed root and five test files outside it. Compiling the
+  11 files with `kotlinc-jvm 2.4.21 -no-reflect` succeeded. The bytecode and
+  line tables confirmed all 10 routes, including the Kotlin default-argument
+  wrappers. The live replay reproduced all 10 `no_path` answers with 3 to
+  21 candidates inspected and the recorded refusals at the first missing
+  sites. Paging the full graph found 41 reference facts and zero call facts
+  with the option enabled, and zero of either family with it omitted. The
+  scan identity matched across modes. The external revision stays a
+  reference in the evidence. The Stage 5 commits contain no corpus files.
+- **Checks.** Zig 0.17.1, formatting, the parser-free `test-core` lane, and
+  `zig build test test-mcp preview-gate -Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all`
+  passed. The latter reported 41 of 41 steps, 10 tests executed, and reused
+  cached results for the unchanged lanes. This review relies on the recorded
+  fresh-cache Stage 5 run for the 517/519 count and on its replay for the
+  other pinned corpora and the historical `kotlinx.coroutines` comparison.
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | The independent fixture labels match exact declaration targets and reject the negative twins. The external bytecode and graph replays confirm the documented misses. |
+| Supported coverage | 2 | The fixture proves all three specified fact families. Real replays cover rules 1 and 2 and expose a rule 3 coverage limit for the selected inputs. |
+| Incremental equivalence | 2 | The accepted Stage 2–4 edit-history proofs still apply to the unchanged runtime. The test and preview gates pass on the closure revision. |
+| Failure handling | 2 | Invalid closed-root launch options exit 1, and the preview gate passes refresh recovery. The reported no-path results complete within budget. |
+
+**Decision: Stage 5 accepted at `c1e3ce9` with the documentation clarification
+in this closure commit. Plan 026 is complete.** Stage 5 needed no implementation
+fix cycle. Stage 4 closed after one. Real-project applicability remains limited
+by the reported sample. Keep the candidate expansions in Follow-up 024.

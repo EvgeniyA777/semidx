@@ -295,6 +295,29 @@ pub fn build(b: *std.Build) void {
     const method_eval_step = b.step("method-eval", "Measure same-name navigation effort for Python methods (see src/method_candidate_eval.zig)");
     method_eval_step.dependOn(&run_method_eval.step);
 
+    // Developer-only measurement command for Plan 032 Stage 3, on the same
+    // terms: no lane depends on it.
+    const call_path_measure = b.addExecutable(.{
+        .name = "semidx-call-path-measure",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/call_path_measure.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "semidx", .module = semidx },
+                .{ .name = "semidx_mcp", .module = mcp },
+            },
+        }),
+    });
+    b.installArtifact(call_path_measure);
+
+    const run_call_path_measure = b.addRunArtifact(call_path_measure);
+    run_call_path_measure.step.dependOn(b.getInstallStep());
+    run_call_path_measure.addPassthruArgs();
+    const call_path_measure_step = b.step("call-path-measure", "Measure semidx_call_path under candidate budgets (see src/call_path_measure.zig)");
+    call_path_measure_step.dependOn(&run_call_path_measure.step);
+
     const mcp_tests = b.addTest(.{ .root_module = mcp });
     const run_mcp_tests = b.addRunArtifact(mcp_tests);
     test_step.dependOn(&run_mcp_tests.step);
@@ -340,9 +363,31 @@ pub fn build(b: *std.Build) void {
     const run_mcp_smoke = b.addRunArtifact(mcp_smoke);
     test_step.dependOn(&run_mcp_smoke.step);
 
-    const mcp_test_step = b.step("test-mcp", "Run the MCP preview's unit tests and stdio smoke test");
+    // The call-path stdio proof (Plan 032 Stage 4) over fixtures/call_path.
+    const call_path_options = b.addOptions();
+    call_path_options.addOptionPath("mcp_exe", mcp_exe.getEmittedBin());
+    call_path_options.addOption([]const u8, "fixtures_dir", pathFromRoot(b, "fixtures/call_path"));
+    const mcp_call_path = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/mcp_call_path_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            // The stdio client polls the child's exit with `waitpid`.
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "build_options", .module = call_path_options.createModule() },
+            },
+        }),
+    });
+    const run_mcp_call_path = b.addRunArtifact(mcp_call_path);
+    // The fixtures are read at run time.
+    run_mcp_call_path.has_side_effects = true;
+    test_step.dependOn(&run_mcp_call_path.step);
+
+    const mcp_test_step = b.step("test-mcp", "Run the MCP preview's unit tests and stdio smoke and call-path tests");
     mcp_test_step.dependOn(&run_mcp_tests.step);
     mcp_test_step.dependOn(&run_mcp_smoke.step);
+    mcp_test_step.dependOn(&run_mcp_call_path.step);
 
     // Dogfood proofs over this repository. Both work on a temporary copy of
     // the source units a scan of the repository finds; neither edits the

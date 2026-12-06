@@ -170,12 +170,16 @@ documents that own history, rationale, and evidence.
   ([matrix](docs/spec/capability_matrix.md#kotlin);
   [P1 closure](docs/reports/020_minimal_kotlin_frontend_progress.md#receiver-refinement-p1-closure-2026-12-03)).
   With the opt-in `--kotlin-closed-root` ([Plan 026](docs/plans/026_kotlin_cross_file_symbols_within_explicit_jvm_roots.md),
-  in progress through Stage 3), `T` and `T?` signature types of covered callables
-  also gain `REFERENCES` to top-level classifiers of the same root under
+  completed), `T` and `T?` signature types of
+  covered callables also gain `REFERENCES` to top-level classifiers of the same
+  root under
   [ADR 023](docs/adr/023_kotlin_cross_file_symbols_within_explicit_jvm_roots.md)
-  rule 1, and a bare zero-argument `f()` in a top-level function gains `CALLS`
+  rule 1, a bare zero-argument `f()` in a top-level function gains `CALLS`
   to the one eligible top-level function its explicit import or package selects
-  (rule 2); calls on typed parameters (rule 3) are not enabled yet.
+  (rule 2), and a zero-argument `r.m()` on a parameter written with a simple
+  non-null type gains `CALLS` to the one eligible member of the ordinary final
+  class that type selects (rule 3), only while no read of a parameter and no
+  call precedes it on any path.
 - Swift covers top-level types, protocols, and functions plus direct methods; a
   call is a fact only inside a closed `private`/`fileprivate` class or struct
   with no possible macro attribute on any member, under ADR 018's six
@@ -198,6 +202,18 @@ documents that own history, rationale, and evidence.
   complete Jev ranking consent, the experimental `semidx_rank_context`
   ([ADR 013](docs/adr/013_optional_jev_ranking_projection.md),
   [Plan 015](docs/plans/015_optional_jev_ranking_projection.md)).
+- `semidx_call_path` returns one shortest chain of current fact `CALLS` between
+  two live, current definitions, with each hop's call site and producer, by a
+  BFS in `src/mcp/call_path.zig` charged per raw outgoing candidate
+  ([ADR 027](docs/adr/027_explain_impact_with_bounded_call_paths.md),
+  [Plan 032](docs/plans/032_bounded_call_paths_for_impact_analysis.md)).
+  Outcomes are `found`, a scoped `no_path` that may cite one reached unresolved
+  call, `search_limit_reached`, and `response_limit_reached` with the exact
+  proof size; `next_step` guides the retry. Endpoint ids need the
+  `snapshot.token` that `semidx_find_definitions` returns: a per-process MAC of
+  the revision, refused after a publication or restart. The qualified candidate
+  budget is 100,000. `--call-path-max-candidates` can only lower it. No result
+  carries source text.
 - MCP results return graph values only by default: ids, paths, ranges, kinds,
   relationships, and per-claim resolution, freshness, and producer
   (`semantic_contract_version: null`). Every result also carries
@@ -254,6 +270,8 @@ documents that own history, rationale, and evidence.
   `mix.exs` dependencies ([Follow-up 025](docs/followups/025_elixir_remaining_macro_and_protocol_surface.md)).
 - No Swift `extension` merging, module or cross-file calls, `init`/properties, or
   macro and `#if` evaluation ([Follow-up 026](docs/followups/026_swift_module_and_extension_resolution.md)).
+- No Kotlin call facts for calls with arguments, calls after a parameter read or in
+  lambdas, extensions, or build-file inputs, even in closed roots ([Follow-up 024](docs/followups/024_kotlin_package_and_receiver_coverage.md)).
 - No Java on-demand or static import resolution, qualified names, nested classes,
   inherited target selection, classpath symbols, enum/record/annotation targets,
   interface constants, or build descriptors: cross-module visibility a build
@@ -300,6 +318,8 @@ documents that own history, rationale, and evidence.
   `zig build claim-sample` (`src/claim_sample.zig`) and `zig build designator-shape`
   (`src/designator_shape.zig`), written in Zig ([tooling.md](docs/agent-policy/tooling.md);
   [017](docs/followups/017_plan_012_external_evidence_reproducibility.md)).
+  `zig build call-path-measure` (`src/call_path_measure.zig`) measures
+  `semidx_call_path` budgets in process ([Plan 032 Stage 3](docs/reports/032_bounded_call_paths_for_impact_analysis_progress.md#stage-3-qualify-the-candidate-budget-2026-12-05)).
   External baseline on apache/dubbo `df9c5e1`: 92,637 facts, 138,222 unresolved
   ([Plan 013 Stage 0](docs/reports/013_unresolved_mentions_from_the_callee_anchor_progress.md)).
 - Known implementation risks live in progress-log residual-risk sections and
@@ -318,11 +338,12 @@ documents that own history, rationale, and evidence.
 
 ## Near-Term Priorities
 
-- The project is on the adoption track: work is chosen because it moves semidx
-  toward the audience named in
-  [the adoption strategy](docs/design/002_product_adoption_strategy.md), not
-  because it improves semidx's view of itself. Dogfood-only coverage such as
-  [006](docs/followups/006_zig_cross_unit_and_member_calls.md) sits behind that.
+- Build the application's first end-to-end workflow for explaining a call path
+  using the preview query delivered by
+  [Plan 032](docs/plans/032_bounded_call_paths_for_impact_analysis.md).
+  Prioritize indexer improvements by gaps that repeatedly block real work in
+  that workflow. Follow [the adoption strategy](docs/design/002_product_adoption_strategy.md)
+  and keep dogfood-only coverage such as [006](docs/followups/006_zig_cross_unit_and_member_calls.md) behind application needs.
 - [Plan 018](docs/plans/018_minimal_python_frontend.md) (Python),
   [Plans 019](docs/plans/019_minimal_elixir_frontend.md)/[022](docs/plans/022_elixir_cross_unit_calls_and_module_narrowings.md)/[023](docs/plans/023_elixir_exunit_open_imports_captures_and_protocols.md)/[024](docs/plans/024_elixir_behaviours_kernel_except_and_multi_target_defimpl.md)
   (Elixir; [024 log](docs/reports/024_elixir_behaviours_kernel_except_and_multi_target_defimpl_progress.md)),

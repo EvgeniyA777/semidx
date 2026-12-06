@@ -1,0 +1,317 @@
+{
+  "root": "<dubbo checkout>",
+  "budget": 10000,
+  "snapshot_revision": 7940,
+  "units": 4050,
+  "assertions": 245975,
+  "startup_ns": 4600953916,
+  "rss_before_startup_bytes": 2195456,
+  "rss_after_startup_bytes": 228278272,
+  "control": {
+    "definition": {
+      "path": "dubbo-cluster/src/main/java/org/apache/dubbo/rpc/cluster/SingleRouterChain.java",
+      "name": "route"
+    },
+    "rss_before_bytes": 228524032,
+    "rss_after_bytes": 234897408,
+    "sequence": {
+      "n": 15,
+      "p50_ns": 402911459,
+      "p95_ns": 403809500,
+      "max_ns": 403809500,
+      "first5_ns": [
+        403809500,
+        403750459,
+        402799708,
+        402193792,
+        403098625
+      ],
+      "last5_ns": [
+        403719084,
+        402518541,
+        403782583,
+        402600583,
+        402792166
+      ]
+    },
+    "semidx_sync": {
+      "n": 15,
+      "p50_ns": 99834959,
+      "p95_ns": 100307417,
+      "max_ns": 100307417,
+      "first5_ns": [
+        99280625,
+        99645917,
+        100114042,
+        99786208,
+        99964208
+      ],
+      "last5_ns": [
+        99834959,
+        99890792,
+        100137500,
+        99467167,
+        100026583
+      ]
+    },
+    "semidx_find_definitions": {
+      "n": 15,
+      "p50_ns": 100810333,
+      "p95_ns": 101194541,
+      "max_ns": 101194541,
+      "first5_ns": [
+        100339833,
+        100826375,
+        100879042,
+        100776875,
+        100604209
+      ],
+      "last5_ns": [
+        101110458,
+        100936208,
+        101194541,
+        100925458,
+        100595666
+      ]
+    },
+    "semidx_references": {
+      "n": 15,
+      "p50_ns": 101231792,
+      "p95_ns": 102672417,
+      "max_ns": 102672417,
+      "first5_ns": [
+        102672417,
+        101710667,
+        100879833,
+        100837084,
+        101343000
+      ],
+      "last5_ns": [
+        101557667,
+        100797083,
+        101404292,
+        101231792,
+        101005792
+      ]
+    },
+    "semidx_context": {
+      "n": 15,
+      "p50_ns": 101046250,
+      "p95_ns": 101655292,
+      "max_ns": 101655292,
+      "first5_ns": [
+        101516625,
+        101567500,
+        100926791,
+        100793625,
+        101187208
+      ],
+      "last5_ns": [
+        101216000,
+        100894458,
+        101046250,
+        100976166,
+        101164125
+      ]
+    }
+  },
+  "requests": [
+    {
+      "label": "direct",
+      "from": {
+        "path": "dubbo-cluster/src/main/java/org/apache/dubbo/rpc/cluster/CacheableRouterFactory.java",
+        "name": "getRouter"
+      },
+      "to": {
+        "path": "dubbo-cluster/src/main/java/org/apache/dubbo/rpc/cluster/CacheableRouterFactory.java",
+        "name": "createRouter"
+      },
+      "max_hops": null,
+      "max_response_bytes": null,
+      "expected": "found",
+      "outcome": "found",
+      "expected_hops": 1,
+      "matches_expected": true,
+      "consistent_across_repetitions": true,
+      "inspected_candidates": 4,
+      "hops": 1,
+      "required_path_bytes": null,
+      "independent_path_bytes": null,
+      "next_step": null,
+      "rss_before_bytes": 234913792,
+      "rss_after_bytes": 234946560,
+      "traversal": {
+        "n": 15,
+        "p50_ns": 1167,
+        "p95_ns": 1541,
+        "max_ns": 1541,
+        "first5_ns": [
+          1041,
+          917,
+          1167,
+          1250,
+          1000
+        ],
+        "last5_ns": [
+          1334,
+          1292,
+          1167,
+          1250,
+          875
+        ]
+      },
+      "end_to_end": {
+        "n": 15,
+        "p50_ns": 99527833,
+        "p95_ns": 112604041,
+        "max_ns": 112604041,
+        "first5_ns": [
+          99386375,
+          99800333,
+          111167791,
+          99052000,
+          99160458
+        ],
+        "last5_ns": [
+          99601250,
+          99116500,
+          99527833,
+          99519917,
+          99830291
+        ]
+      }
+    },
+    {
+      "label": "multi_hop",
+      "from": {
+        "path": "dubbo-cluster/src/main/java/org/apache/dubbo/rpc/cluster/SingleRouterChain.java",
+        "name": "route"
+      },
+      "to": {
+        "path": "dubbo-cluster/src/main/java/org/apache/dubbo/rpc/cluster/router/RouterSnapshotSwitcher.java",
+        "name": "setSnapshot"
+      },
+      "max_hops": null,
+      "max_response_bytes": null,
+      "expected": "found",
+      "outcome": "found",
+      "expected_hops": 3,
+      "matches_expected": true,
+      "consistent_across_repetitions": true,
+      "inspected_candidates": 73,
+      "hops": 3,
+      "required_path_bytes": null,
+      "independent_path_bytes": null,
+      "next_step": null,
+      "rss_before_bytes": 234946560,
+      "rss_after_bytes": 234946560,
+      "traversal": {
+        "n": 15,
+        "p50_ns": 2333,
+        "p95_ns": 2917,
+        "max_ns": 2917,
+        "first5_ns": [
+          2917,
+          2042,
+          2416,
+          2291,
+          2250
+        ],
+        "last5_ns": [
+          2000,
+          2000,
+          2333,
+          2375,
+          2375
+        ]
+      },
+      "end_to_end": {
+        "n": 15,
+        "p50_ns": 99481125,
+        "p95_ns": 100499542,
+        "max_ns": 100499542,
+        "first5_ns": [
+          100499542,
+          100009292,
+          100042208,
+          100218333,
+          99596209
+        ],
+        "last5_ns": [
+          99481125,
+          99242250,
+          99368750,
+          99408167,
+          99135291
+        ]
+      }
+    },
+    {
+      "label": "exhausted_no_path",
+      "from": {
+        "path": "dubbo-cluster/src/main/java/org/apache/dubbo/rpc/cluster/router/RouterSnapshotSwitcher.java",
+        "name": "setSnapshot"
+      },
+      "to": {
+        "path": "dubbo-cluster/src/main/java/org/apache/dubbo/rpc/cluster/SingleRouterChain.java",
+        "name": "route"
+      },
+      "max_hops": null,
+      "max_response_bytes": null,
+      "expected": "no_path",
+      "outcome": "no_path",
+      "expected_hops": null,
+      "matches_expected": true,
+      "consistent_across_repetitions": true,
+      "inspected_candidates": 2,
+      "hops": null,
+      "required_path_bytes": null,
+      "independent_path_bytes": null,
+      "next_step": null,
+      "rss_before_bytes": 234946560,
+      "rss_after_bytes": 234946560,
+      "traversal": {
+        "n": 15,
+        "p50_ns": 708,
+        "p95_ns": 4667,
+        "max_ns": 4667,
+        "first5_ns": [
+          625,
+          708,
+          625,
+          625,
+          584
+        ],
+        "last5_ns": [
+          708,
+          875,
+          666,
+          4667,
+          917
+        ]
+      },
+      "end_to_end": {
+        "n": 15,
+        "p50_ns": 99348000,
+        "p95_ns": 100420000,
+        "max_ns": 100420000,
+        "first5_ns": [
+          99188292,
+          99514916,
+          99685583,
+          100420000,
+          99094833
+        ],
+        "last5_ns": [
+          99334709,
+          99479792,
+          99233875,
+          99472417,
+          99753500
+        ]
+      }
+    }
+  ],
+  "peak_rss_bytes": 234946560,
+  "rss_at_end_bytes": 234946560
+}

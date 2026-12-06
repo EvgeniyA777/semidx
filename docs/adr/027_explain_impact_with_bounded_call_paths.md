@@ -2,9 +2,9 @@
 title: "Explain impact with bounded call paths"
 doc_type: "adr"
 lifecycle: "active"
-status: "proposed"
+status: "accepted"
 agent_action: "reference_for_context"
-updated: "2026-12-04"
+updated: "2026-12-05"
 ---
 
 # 027: Explain Impact With Bounded Call Paths
@@ -29,14 +29,22 @@ Execution order, runtime dispatch and the observed effect of a change require
 other evidence.
 
 Use the synchronization boundary from [ADR 014](014_distinguish_snapshot_analysis_from_working_copy_sync.md).
-Bound search by inspected candidates using a qualified server budget. Accept an
-optional hop bound from the caller. Distinguish a completed search with no path
+Bind the endpoint IDs to the server process and published snapshot with an
+opaque token from the definition lookups. Verify the token before interpreting
+either endpoint ID. Snapshot revisions and numeric IDs can repeat across
+server processes.
+Bound search by inspected candidates using a qualified server budget. Qualify
+it with a known reachable path behind a wide frontier, alongside the capped
+search and oversized-proof measurements. Accept an optional hop bound from
+the caller. Distinguish a completed search with no path
 in scope from one stopped by its work limit. A negative answer is scoped to
 eligible recorded facts and any requested depth. It may cite an unresolved
 call encountered from a reachable definition, with its evidence and a proven
 prefix to its source. That example makes no claim about the requested target.
 A path that exceeds the response budget has an explicit outcome and no
-partial proof.
+partial proof. Keep temporary JSON storage for evidence within the same byte
+budget. Combined segment proofs answer a bounded question only when their
+total hop count fits the caller's original bound.
 
 One-to-many navigation remains available through `semidx_context`. The path
 projection depends on the existing snapshot query surface. It carries no
@@ -61,8 +69,9 @@ frontends.
 3. Only current fact calls with entity targets participate. Negative and limited
    outcomes preserve the distinction between coverage and established facts.
 4. The query reads existing identities. It allocates no graph identifiers.
-5. All steps come from one synchronized snapshot. Verification compares a
-   synchronized edit with a fresh index of the same files.
+5. All steps come from one synchronized snapshot. The token rejects endpoint
+   arguments from older publications or another server process. Verification
+   compares a synchronized edit with a fresh index of the same files.
 6. Frontend-specific call semantics and coverage determine which steps exist.
    The traversal consumes the shared call kind without adding language rules.
 7. MCP validates and renders the query. The traversal reads the snapshot and
@@ -75,5 +84,6 @@ frontends.
 Test shortest paths, ties, cycles and exclusion of stale or non-fact calls on
 synthetic snapshots. Exercise a cross-file Zig path over stdio with live
 frontend assertions, an edited call site, and a fresh-index comparison. Test
-work and output limits and the working-copy preflight through the existing MCP
-harnesses. The plan specifies the acceptance checks.
+work and output limits, a restarted process that reuses endpoint IDs, and
+the working-copy preflight through the existing MCP harnesses. The plan
+specifies the acceptance checks.

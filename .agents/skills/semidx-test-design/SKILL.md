@@ -37,6 +37,12 @@ contract, fixture, or progress log that owns the behavior.
    identity stability, contract shape, diagnostics, fallback, and failure risk.
 5. Run focused checks first, then required lanes. Retain exact command evidence
    and disclose environment limitations.
+   During a suite audit or a test move, trace the build target through its
+   test roots, imports, filters, and skip conditions. Separate source
+   inventory, executed cases, and instrumented coverage in the evidence.
+   For a move, compare the executed case names and skip outcomes before and
+   after, allowing for module name changes. If case-level execution evidence
+   is unavailable, identify what the comparison could verify.
    For a reproducible defect, run the smallest regression case before fixing
    it. Check which assertion failed, then repeat the same case after the fix.
    For example, if an edit incorrectly preserves a resolved call, assert the

@@ -1,18 +1,20 @@
 ---
 title: "Bounded call paths for impact analysis"
 doc_type: "plan"
-lifecycle: "active"
-status: "planned"
-agent_action: "reference_for_context"
-updated: "2026-12-04"
+lifecycle: "completed"
+status: "completed"
+agent_action: "historical_reference_only"
+updated: "2026-12-05"
 ---
 
 # 032: Bounded Call Paths For Impact Analysis
 
 [Decision](../adr/027_explain_impact_with_bounded_call_paths.md)
 
-Create and link `docs/reports/032_bounded_call_paths_for_impact_analysis_progress.md`
-when implementation starts.
+[Progress log](../reports/032_bounded_call_paths_for_impact_analysis_progress.md)
+
+Stages 1–4 were accepted at `2b92b08` with a 100,000-candidate preview
+default. The progress log records the independent review and qualification.
 
 ## Goal And Scope
 
@@ -48,19 +50,26 @@ executes no traversal until preflight and input validation succeed.
 {
   "from_entity_id": 123,
   "to_entity_id": 456,
-  "snapshot_revision": 27
+  "snapshot_token": "0123456789abcdef0123456789abcdef"
 }
 ```
 
-- Endpoint IDs and the snapshot revision are required. Use the revision from
-  the same server session and snapshot as the two lookups. The revision guard
-  detects an intervening publication in that process. Look up IDs again after
-  reconnecting or when the revision changes. Equal endpoint IDs are invalid for
-  this query. For each endpoint, validate a live definition, source evidence,
-  entity freshness, and the introducing unit's current analysis via the
-  snapshot's ID lookups. An absent or ineligible ID reports which endpoint
-  failed. An out-of-date or unreadable working copy uses the existing preflight
-  errors, with their usual sync or recovery instructions.
+- Endpoint IDs and `snapshot_token` are required. In builds that expose the
+  query, successful `semidx_find_definitions` and `semidx_call_path` results
+  include `snapshot.token`. Pass the identical opaque token from both endpoint
+  lookups. If the tokens differ, resolve both endpoints again before calling
+  the path tool. The token is stable within one published snapshot, including
+  across an unchanged sync, and changes on a subsequent publication or server
+  restart. `snapshot.revision` remains result metadata.
+- After the usual fail-closed preflight and argument validation, verify the
+  token for the current published snapshot before interpreting either ID. A
+  stale, foreign, malformed or altered token string returns the tool error
+  `semidx_snapshot_token_mismatch`, with instructions to sync and look up both
+  IDs again. Equal endpoint IDs are invalid for this query. For each endpoint,
+  validate a live definition, source evidence, entity freshness, and the
+  introducing unit's current analysis via the snapshot's ID lookups. An absent
+  or ineligible ID reports which endpoint failed. An out-of-date or unreadable
+  working copy uses the existing preflight errors and recovery instructions.
 - Use optional `max_hops` when the caller has a hop bound. Accept a positive
   unsigned 32-bit integer, including the requested boundary in the search.
   Omission searches without a hop bound, subject to the server work budget.
@@ -75,8 +84,9 @@ executes no traversal until preflight and input validation succeed.
   budget exactly is sufficient when the target is found or the permitted
   frontier is drained.
 - Optional `max_response_bytes` uses the existing MCP byte-budget range and
-  default. For this tool it bounds the encoded `path` or `unresolved_example`
-  object. The small result envelope is outside this budget. The query returns
+  default. For this tool it bounds the UTF-8 JSON bytes of the encoded `path`
+  or `unresolved_example` value, including its braces and escaping. The field
+  name and response envelope are outside this budget. The query returns
   its regular snapshot and working-copy metadata, applied `max_hops` (null when
   omitted), candidate budget, inspected count and one outcome below. Each
   evidence object is atomic and carries ranges and producers. Responses omit
@@ -89,7 +99,7 @@ executes no traversal until preflight and input validation succeed.
 | `search_limit_reached` | The work limit prevented inspecting a further candidate in the requested scope. Reachability remains undetermined. |
 | `response_limit_reached` | A route was found but its encoded proof exceeded `max_response_bytes`. Return `required_path_bytes` and a next-step hint. |
 
-Only `found` carries a `path` to the requested endpoint. Endpoint, revision,
+Only `found` carries a `path` to the requested endpoint. Endpoint, token,
 argument, preflight and allocation failures use tool errors. Reject unknown
 fields using the same declaration and validator as the existing tools.
 
@@ -130,10 +140,13 @@ guidance for a later request and carries no reachability claim.
 | `found` | Omit `next_step`. The proof is complete. |
 
 Interpret `inspect_callers` as local navigation. If the caller joins proofs
-for two segments, verify that they share the same intermediate definition and
-snapshot. The combined route supports reachability. To claim a shortest path,
-require a `found` result for the original pair. For a stale working copy or
-mismatched revision, follow the tool error, synchronize and resolve both IDs
+for two segments, require the same intermediate definition and the original
+`snapshot.token` in both proofs. To answer within an original `max_hops`,
+require the sum of both segment hop counts to fit that bound. Two segments of
+two hops each establish a four-hop route. With an original `max_hops: 2`, the
+bounded question stays undetermined after a work-limit stop. To claim a shortest
+path, require a `found` result for the original pair. For a stale working copy
+or mismatched token, follow the tool error, synchronize and resolve both IDs
 again. For an unavailable endpoint, use the lookup and analysis diagnostics
 before retrying.
 
@@ -172,55 +185,81 @@ before retrying.
   endpoint and evidence metadata by ID. A global entity, assertion or existence scan would defeat the
   work bound. The bound applies to traversal, separately from the server's
   working-copy preflight.
-- `src/mcp/tools.zig` owns arguments, next-step hints, evidence rendering and
-  the atomic byte budget. Extend the schema and validator for required
-  fields and a revision integer. Reuse compact range and producer renderers and
-  check the complete encoded path before emission. `src/mcp/root.zig` owns registration,
-  dispatch and inclusion in the existing graph-read preflight. Pass the effective
-  candidate budget from local server options. Parse its optional lower override
-  in `src/mcp/main.zig` and reject zero or values above the qualified budget.
-  Existing tools retain their argument and response behavior. The optional
-  ranking projection, `Upkeep`, and snapshot publication are outside the
-  execution path of BFS.
+- `src/mcp/tools.zig` owns arguments, snapshot-token validation, next-step
+  hints, evidence rendering and the atomic byte budget. Extend the schema and
+  validator for required fields. Derive the token as the lowercase hex
+  encoding of a 128-bit authentication tag over a fixed call-path token domain
+  and the published revision encoded as little-endian `u64`. Reuse the
+  existing per-process cursor key and MAC primitive, with a domain distinct
+  from cursor messages. Compare the fixed-size token to the expected value
+  and keep token issuance and validation in the MCP layer.
+- Render the proof once using the compact range and producer renderers and a
+  sink that buffers at most `max_response_bytes` of encoded data. On overflow,
+  count the remaining path bytes without buffering them so `required_path_bytes`
+  is exact. An overflowing unresolved example may stop encoding immediately.
+  Emit the buffered object only after it fits in full. Keep temporary JSON
+  storage bounded by the response budget, including while escaping strings.
+- `src/mcp/root.zig` owns registration, dispatch and inclusion in the existing
+  graph-read preflight. Pass the effective candidate budget from local server
+  options. Parse its optional lower override in `src/mcp/main.zig` and reject
+  zero or values above the qualified budget. The only change to existing tool
+  results is the additive token on `semidx_find_definitions` when the path
+  tool is available. The optional ranking projection, `Upkeep`, and snapshot
+  publication are outside the execution path of BFS.
 
 ## Stages
 
-1. **Review the preview decision.** Confirm the proposed ADR and register state
+1. **Review the preview decision.** Verify ADR 027's acceptance and register entry
    and run the [Plan Readiness Gate](../agent-policy/documentation.md#plan-readiness-gate).
    At execution start open the progress log and record the starting commit,
-   ruling on the proposed ADR, and any overlapping edits. Begin traversal work
-   once the ADR is accepted. If review changes a contract decision, update the
-   ADR and this plan together before executing the affected stage.
+   ADR acceptance, and any overlapping edits. If review changes a contract
+   decision, update the ADR and this plan together before the affected stage.
 2. **Prove bounded search.** Implement the traversal and the narrow iterator
    support if needed. Exercise graph shape, eligibility, shortest length,
    duplicates, cycles and work bounds on synthetic snapshots. Include a graph
    with a large disconnected component and compare candidate counts with and
    without that component. Finish with allocator-checked focused tests.
-3. **Qualify the candidate budget.** Wire the sync gate, validation and
-   rendering in an isolated development build. Supply candidate budgets from
-   the measurement driver and keep the query unavailable in preview builds.
+3. **Qualify the candidate budget.** Wire the sync gate, snapshot token and
+   bounded rendering in an isolated development build. Supply candidate budgets
+   from the measurement driver and keep the query unavailable in preview builds.
    Run against a warm, optimized build on the pinned Apache Dubbo checkout
    from [Plan 017](017_adoption_baseline_and_priority_selection.md) and the
    synthetic graph from Stage 2. Record the endpoint selectors and expected
    result for a direct call, a multi-hop path and an exhausted search with no
    path on Dubbo. Sweep candidate budgets on those requests and on a synthetic
-   high-fan-out case that will hit the cap. Record raw candidate counts,
-   traversal time, end-to-end p95, and peak process RSS. Record existing
-   graph-read timings and process RSS as a control. Choose the smallest tested
-   budget that completes the labeled Dubbo requests and keeps all cases within
-   Plan 017's graph-read p95 threshold and server RSS ceiling on the
-   qualification host. Use the measured value as the preview default and
-   document the evidence. If the corpus is unavailable or no tested value
+   high-fan-out case that will hit the cap. Add a synthetic long or metadata-heavy
+   proof whose route can be found within a qualifying candidate budget. With a
+   small response budget, require `response_limit_reached` and verify its
+   byte count against an independently encoded proof. Repeat that request in
+   one warm process to measure retained memory as well as the peak. For all
+   cases record raw candidate counts, traversal time, end-to-end p95, and peak
+   process RSS. For the final replay use the unchanged graph-read block
+   structure and repetition counts in [Plan 017's canonical replay](017_adoption_baseline_and_priority_selection.md#canonical-replay).
+   Record RSS before and after the repeated
+   proof requests and existing graph-read timings and process RSS as a control.
+   Choose the smallest tested budget that completes the labeled Dubbo requests,
+   finds the synthetic proof and a labeled reachable path behind a wide frontier
+   that requires more than 10,000 inspected candidates, and keeps all cases
+   within Plan 017's graph-read p95 threshold and server RSS ceiling on the
+   qualification host. Pair the wide-frontier success with a capped search
+   that discovers distinct definitions as it goes. Repeat both using the same
+   block structure. Use the
+   measured value as the preview default and document the evidence. If the
+   corpus is unavailable or no tested value
    qualifies, keep the tool unavailable in preview builds, record the gap in
    the log and resume after restoring the corpus or correcting the cost.
-4. **Expose and verify the preview.** Enable discovery and invocation with the
-   qualified default and wire the startup override. Extend the stdio fixture
-   with a uniquely shortest cross-file `A -> B -> C`
-   Zig path using already covered call forms. Replay a call edit that breaks
+4. **Expose and verify the preview.** Enable discovery, invocation and token
+   issuance with the qualified default and wire the startup override. Extend
+   the stdio fixture with a uniquely shortest cross-file `A -> B -> C` Zig
+   path using already covered call forms. Replay a call edit that breaks
    and restores the path, compare with a fresh server after each sync, and
-   verify every reported call site. Include a no-path case that renders an
-   unresolved call from the reached prefix. Update `docs/mcp/local_preview.md`
-   with the query, evidence examples, depth guidance, next-step hints and scope.
+   verify every reported call site. Replay a request after restarting over a
+   fixture that reuses the same IDs and revision for a different pair. Require
+   rejection, then look up the new pair and verify a successful query. Include
+   a no-path case that renders an unresolved call from the reached prefix.
+   Update `docs/mcp/local_preview.md` with the query, token lifecycle, evidence
+   examples, depth guidance, next-step hints and scope. It owns the preview
+   token field and client workflow after implementation.
    Update `MEMORY.md` with the implemented preview behavior, then review the
    result and close the plan and progress log together after acceptance.
 
@@ -232,9 +271,11 @@ before retrying.
 | Graph authority and freshness | False reachability | Unit | A current fact route succeeds. A route requiring an unresolved, approximate, non-call, stale or missing-target assertion fails. Include unchanged call evidence pointing into a stale or pending target unit. | Traversal tests |
 | Unresolved example | Negative answer loses useful evidence or implies a link to the target | Unit and stdio | `A -> B` with an unresolved call in `B` that names the requested target yields `no_path` and a prefix ending at `B`. Check a direct unresolved call from `A`, deterministic selection, stale and unvisited cases, no extra candidate work, and atomic omission under a tiny response budget. A successful path or work-cap stop omits the example. | Traversal tests and `zig build test-mcp` |
 | Bounded work | Large or filtered bucket hides expensive traversal | Unit | Path at hop boundary and past it, target at last allowed candidate, exhausted versus exactly drained bucket, heavily filtered and disconnected noise. Assert raw counts and no work beyond the budget. | Traversal tests and core iterator test if changed |
-| Qualified budget | Arbitrary cutoff truncates ordinary requests or blocks the local server | Measurement | Replay the labeled Dubbo requests and the high-fan-out case at the selected budget. Record searched candidates, timings, RSS and the exact stop outcome. | Stage 3 evidence in the progress log |
-| Preview arguments and output | Wrong endpoints or incomplete proof | Contract and stdio | Hop limit present and omitted, missing required inputs, stale revision, unknown argument, absent or invalid endpoint, equal endpoints, and tiny response budget. Verify the lower startup override and invalid overrides, tool discovery and complete provenance with evidence text excluded. | `zig build test-mcp` |
-| Next-step guidance | Retry repeats the same search or overstates the graph evidence | Unit and contract | Verify the depth hint on a nonempty skipped bucket and its absence on an empty one. Include a skipped bucket containing only ineligible claims. Verify the candidate-limit hint and both response-budget cases, and omission on success or completed search. Confirm hint generation inspects no extra candidates. | Traversal tests and `zig build test-mcp` |
+| Qualified budget | Arbitrary cutoff truncates ordinary requests or blocks the local server | Measurement | Replay the labeled Dubbo requests, capped high-fan-out case and repeated oversized proof at the selected budget. Record searched candidates, timings, peak and retained RSS, and exact outcomes. | Stage 3 evidence in the progress log |
+| Snapshot token | Old IDs pass validation in a different publication or process | Contract and stdio | Use matching lookup tokens, including after an unchanged sync. Reject a token after a changed sync, an altered token, and a previous process's token against the same revision and live IDs. Confirm token rejection precedes endpoint validation. Look up both IDs again and prove the new pair succeeds. | `zig build test-mcp` |
+| Atomic evidence byte limit | Oversized or partial proof, byte count drift, or unbounded scratch | Unit and stdio | Use a proof with escaped and multibyte metadata. Verify success at the exact encoded byte count and `response_limit_reached` one byte below it with that exact count. Verify the scratch buffer respects the byte cap and the unresolved example is emitted whole or omitted. | `zig build test-mcp` |
+| Preview arguments and output | Wrong endpoints or incomplete proof | Contract and stdio | Hop limit present and omitted, missing required inputs, unknown argument, absent or invalid endpoint, and equal endpoints. Verify the lower startup override and invalid overrides, tool discovery and complete provenance with evidence text excluded. | `zig build test-mcp` |
+| Next-step guidance | Retry repeats the same search or overstates the graph evidence | Unit and contract | Verify the depth hint on nonempty, empty and entirely ineligible skipped buckets, the candidate-limit hint, both response-budget hints, and omission on success or completed search. Confirm hint generation inspects no extra candidates. Check the documented `inspect_callers` example where combined segment length exceeds the original hop bound. | Traversal tests, `zig build test-mcp`, and the local preview reference |
 | Working-copy behavior | Old path survives an edit or diverges from a fresh index | Integration | Edit outside the server, require preflight rejection, sync, check break and restoration, and compare status and ordered location/producer evidence with each corresponding fresh index. Resolve process-local IDs independently. | Fixture MCP test and `zig build preview-gate` |
 
 Before modifying Zig, run `./scripts/check-zig-version.sh`. Run the focused test

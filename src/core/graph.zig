@@ -1503,6 +1503,25 @@ pub const Snapshot = struct {
             }
             return null;
         }
+
+        /// How many raw candidates `next` has not examined yet, before any
+        /// filter: the rest of the anchored bucket, or of the whole assertion
+        /// array when the query named no anchor. Constant time, and it reads
+        /// no candidate, so a bounded consumer can tell an exhausted list from
+        /// one with work left without paying for that work.
+        pub fn remainingCandidates(self: RelationshipIterator) usize {
+            const total = if (self.candidates) |positions| positions.len else self.snapshot.assertions.len;
+            return total - self.index;
+        }
+
+        /// Where in `Snapshot.assertions` the candidate `next` examined last
+        /// sits, or null before the first. Lets a consumer that keeps many
+        /// claims name one by its position instead of holding a copy.
+        pub fn lastPosition(self: RelationshipIterator) ?u32 {
+            if (self.index == 0) return null;
+            if (self.candidates) |positions| return positions[self.index - 1];
+            return @intCast(self.index - 1);
+        }
     };
 
     pub fn relationships(self: *const Snapshot, filter: RelationshipFilter) RelationshipIterator {
@@ -1765,6 +1784,47 @@ test "a graph is built and queried without any language frontend" {
         .source = greet,
         .kind = .references,
     }));
+}
+
+test "an anchored iterator reports its raw remaining candidates without reading them" {
+    var graph = try Graph.init(testing.allocator, "fixtures");
+    defer graph.deinit();
+
+    const unit = try graph.addSourceUnit("a/A.java", .java, "class A {}\n");
+    const greet = try addDefinition(&graph, unit, "greet", testRange(0, 5));
+    const greeting = try addDefinition(&graph, unit, "greeting", testRange(6, 14));
+    _ = try graph.addRelationship(
+        .{ .kind = .references, .source = greet, .target = .{ .entity = greeting } },
+        frontend,
+        .{ .unit = unit, .range = testRange(20, 28), .text = "greeting" },
+        .{ .fact = .{ .method = "same-container name match" } },
+    );
+    _ = try graph.addRelationship(
+        .{ .kind = .calls, .source = greet, .target = .{ .entity = greeting } },
+        frontend,
+        .{ .unit = unit, .range = testRange(30, 40), .text = "greeting()" },
+        .{ .fact = .{ .method = "same-container name match" } },
+    );
+
+    var snapshot = try graph.publish();
+    defer snapshot.deinit();
+
+    // A filter that rejects the first candidate still leaves the count raw:
+    // what is left to examine, not what is left to match.
+    work.reset();
+    var calls = snapshot.relationships(.{ .source = greet, .kind = .calls });
+    try testing.expectEqual(@as(usize, 2), calls.remainingCandidates());
+    try testing.expectEqual(@as(usize, 0), work.candidates);
+    try testing.expect(calls.lastPosition() == null);
+    const call = calls.next().?;
+    try testing.expectEqual(call.id, snapshot.assertions[calls.lastPosition().?].id);
+    try testing.expectEqual(@as(usize, 0), calls.remainingCandidates());
+    try testing.expectEqual(@as(usize, 2), work.candidates);
+    try testing.expect(calls.next() == null);
+
+    // A definition with no outgoing relationships has an empty bucket.
+    var none = snapshot.relationships(.{ .source = greeting, .freshness = null });
+    try testing.expectEqual(@as(usize, 0), none.remainingCandidates());
 }
 
 test "a relationship to an entity the graph does not have is rejected" {
