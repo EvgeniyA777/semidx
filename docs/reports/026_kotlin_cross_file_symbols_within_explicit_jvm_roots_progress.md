@@ -1871,13 +1871,13 @@ Files: `src/frontends/{kotlin,kotlin_types,root}.zig`,
   | competing members ignored | labels, parity |
   | default values ignored | rule 3 unit |
   | shadowing ignored | rule 3 unit, labels |
-  | no member hint | **none (survives)** |
+  | no member hint | No failure in the initial run. The final commit's direct check fails in the independent review below. |
 
   The member hint survives because it is recorded only after rule 1 admitted
   the receiver type. That type is then the reader's own unit or an external
   provider with a dependency, so any member or class change already wakes the
-  reader. ADR 023 asks for the owner/member key, so it is kept. No test can
-  currently tell it apart.
+  reader. ADR 023 asks for the owner/member key, so it is kept. The
+  independent review checks registration directly in the final commit.
 
 ### Live MCP on the fixture
 
@@ -1923,3 +1923,98 @@ every Kotlin definition's outgoing `CALLS`, with ids and byte offsets removed.
   `analyze` rejects for a context clause. The older type and call collectors
   were not changed for that case and were not re-examined here.
 - **Not started:** Stage 5.
+
+### Independent Stage 4 Review Of `c75b2a8`, 2026-12-05
+
+**Stage 4 acceptance is blocked.** The independent compiler and MCP checks
+support the rule 3 facts and the tested refinement boundaries. The review
+found an indexing regression on the default configuration. Fix-cycle
+count is zero.
+
+- **P2, confirmed, open. Building the same-file method index introduces
+  quadratic work even when closed Kotlin roots are disabled.**
+  [`analyze`](../../src/frontends/kotlin.zig#L1659) constructs a method index
+  for every Kotlin unit. [`analyzeScope`](../../src/frontends/kotlin.zig#L1744)
+  enters every method of every covered owner before it checks
+  `context.scoped`. [`MethodIndex.add`](../../src/frontends/kotlin.zig#L1355)
+  scans all earlier entries on each call, including entries for different
+  owners. With `n` distinct owner and method pairs, construction performs
+  `n(n-1)/2` pair checks. The unscoped frontend never reads this index.
+  The regression was introduced by `c75b2a8`.
+
+  A standalone Kotlin file declares `package app` and classes
+  `C0000`, `C0001`, and so on. Each class has 100 zero-parameter methods
+  `m000` through `m099` returning literal integers 0 through 99. Both
+  ReleaseSafe servers run `semidx-mcp --root <temp-root>` with empty stdin
+  and no closed-root option. Measured child user CPU is from two fresh
+  launches per size in seconds on macOS arm64. The baseline is
+  `6658a4f`, whose code matches the pre-Stage 4 README-only revision
+  `b338d28`.
+
+  | Methods in one file | Stage 3 user CPU seconds | Stage 4 user CPU seconds |
+  | ---: | ---: | ---: |
+  | 3,000 | 0.203–0.205 | 0.229–0.234 |
+  | 12,000 | 0.806–0.816 | 1.251–1.252 |
+  | 24,000 | 1.606–1.628 | 3.232–3.292 |
+
+  At 24,000 methods the file is 601,693 bytes. Both versions publish one
+  current unit, 24,240 definitions, and 48,483 current facts without
+  diagnostics. In a warm process after an unchanged sync, edit the first
+  method's body value from 0 to 1000 and restore it. Each sync analyzes one
+  unit and invalidates zero readers. Wall times were 1.408–1.530 s before
+  Stage 4 and 2.834–3.919 s on the reviewed revision. The timings describe
+  the probe. The pair count follows directly from the indexing loop.
+
+  Build the lookup only where a scoped same-file answer can need it and
+  index by owner and member so construction does not scan earlier owners
+  or members. Keep collision withholding and the same-file positive case.
+  For verification, exercise a large default-mode source and a scoped
+  same-file target with a deterministic bound on index work.
+
+- **P3, confirmed, fixed here. The mutation summary did not reflect the
+  final commit's registration check.** In an isolated `c75b2a8` archive,
+  removing only the resolver's call to `noteMemberReader` fails the focused
+  frontend test `Kotlin closed-root bookkeeping that fails at any allocation
+  leaks nothing`. The [direct check](../../src/frontends/root.zig#L5987)
+  reports `expected 1, found 0` for `Mine.ping`. The unmodified test passed
+  with the same `zig test --test-filter` and build module inputs. The
+  progress log now distinguishes the initial mutation observation from
+  the check present in `c75b2a8`.
+
+**Independent semantic checks.** With `kotlinc-jvm 2.4.21` and
+`javap -c -p -s`, a cross-file receiver selects `app/Token.ping` and
+a same-file receiver selects `app/Local.ping`. A scoped ReleaseSafe
+server reports both exact targets. An unnecessarily safe call on a
+non-null parameter, a locally shadowed receiver, and a call following a
+branch that invokes a helper stay unresolved. A clean branch preserves
+its call fact. Adding and removing a provider overload withdraws and
+restores only the affected `Token` facts. All three states agree with a
+fresh server by target path and name or designator, resolution, evidence
+range, and freshness.
+
+The conservative receiver and prefix exclusions fit the Stage 4 scope.
+The owner/member hint is wired as ADR 023 requires. Provider-unit
+dependencies also wake the tested external readers.
+
+**Verification.** The Zig and Kotlin version guards confirmed 0.17.1 and
+2.4.21. `zig fmt --check build.zig src tests` passed. The parser-free
+`zig build test-core -Dgrammars-dir=/nonexistent
+-Dtree-sitter-prefix=/nonexistent --cache-dir <core-cache> --summary all`
+passed 115 of 116 cases. The full
+`zig build test test-mcp preview-gate --cache-dir <full-cache>
+-Dtree-sitter-prefix=/opt/homebrew/opt/tree-sitter -j5 --summary all`
+exited 0 with 41 steps and 516 of 518 cases passed. Both commands used empty
+local caches. The full lane skipped the Debug external-scale case and
+repository-only dogfood in the ordinary MCP artifact. All three preview
+profiles and 32 one-shot plus 32 sticky recovery points passed.
+
+| Criterion | Score | Evidence |
+| --- | --- | --- |
+| Semantic correctness | 2 | The exact compiler-confirmed targets and the safe, shadowed and branch prefix refusals agree. |
+| Supported coverage | 2 | Same-file and cross-file candidates both produce the intended declaration edges. The 24 labeled rule 3 queries pass in the full lane. |
+| Incremental equivalence | 2 | Overload addition and removal agree with independent fresh servers. The broader member, class, parse and root edit-history tests pass. |
+| Failure handling | 2 | Scoped Kotlin allocation and refresh recovery tests and the repository-copy recovery gate pass. |
+| Fix criteria | N/A | This is the initial implementation review of Stage 4. |
+
+**Decision: Stage 4 blocked on P2.** Repeat the opt-out scale and scoped
+same-file controls after correction. Stage 5 remains pending.
