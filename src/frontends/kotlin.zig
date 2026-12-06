@@ -1138,6 +1138,16 @@ pub const Context = struct {
         }
         return null;
     }
+
+    /// Whether some rule 3 answer names a member of a class the analyzed
+    /// unit declares: only then can a call need the unit's method index.
+    fn hasLocalReceiverAnswer(self: Context) bool {
+        if (!self.scoped) return false;
+        for (self.receiver_calls) |entry| {
+            if (entry.answer == .local) return true;
+        }
+        return false;
+    }
 };
 
 /// The non-extension functions declared directly in one scope that
@@ -1348,25 +1358,38 @@ fn countLocalBindings(gpa: Allocator, declaration: ts.Node, source: []const u8) 
 
 /// The covered methods of the unit's top-level types, so that a rule 3
 /// answer naming a member of a class this unit declares finds its index.
+/// Keyed by owner and member, so building it costs one hash insertion per
+/// method (Plan 026 Stage 4 independent review P2). A name two methods of
+/// one owner share maps to null: it has no single target.
 const MethodIndex = struct {
-    const Entry = struct { owner: []const u8, member: []const u8, index: ?u32 };
-    entries: std.ArrayList(Entry) = .empty,
+    const Key = struct { owner: []const u8, member: []const u8 };
+    const KeyContext = struct {
+        pub fn hash(_: KeyContext, key: Key) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(key.owner);
+            // Kotlin names never contain NUL, so the separator keeps
+            // `ab`/`c` and `a`/`bc` apart; `eql` decides either way.
+            hasher.update(&.{0});
+            hasher.update(key.member);
+            return hasher.final();
+        }
+        pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+            return std.mem.eql(u8, a.owner, b.owner) and std.mem.eql(u8, a.member, b.member);
+        }
+    };
+    /// Set only when some rule 3 answer names a member of a class the unit
+    /// declares; otherwise nothing reads the index and `add` enters nothing.
+    enabled: bool = false,
+    entries: std.HashMapUnmanaged(Key, ?u32, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
 
     fn add(self: *MethodIndex, gpa: Allocator, owner: []const u8, member: []const u8, index: ?u32) !void {
-        for (self.entries.items) |*entry| {
-            if (eql(u8, entry.owner, owner) and eql(u8, entry.member, member)) {
-                entry.index = null;
-                return;
-            }
-        }
-        try self.entries.append(gpa, .{ .owner = owner, .member = member, .index = index });
+        if (!self.enabled) return;
+        const entry = try self.entries.getOrPut(gpa, .{ .owner = owner, .member = member });
+        entry.value_ptr.* = if (entry.found_existing) null else index;
     }
 
     fn find(self: *const MethodIndex, owner: []const u8, member: []const u8) ?u32 {
-        for (self.entries.items) |entry| {
-            if (eql(u8, entry.owner, owner) and eql(u8, entry.member, member)) return entry.index;
-        }
-        return null;
+        return self.entries.get(.{ .owner = owner, .member = member }) orelse null;
     }
 
     fn deinit(self: *MethodIndex, gpa: Allocator) void {
@@ -1656,7 +1679,7 @@ pub fn analyze(
     defer type_indices.deinit(builder.gpa);
     var sites: std.ArrayList(SignatureSite) = .empty;
     defer sites.deinit(builder.gpa);
-    var methods: MethodIndex = .{};
+    var methods: MethodIndex = .{ .enabled = context.hasLocalReceiverAnswer() };
     defer methods.deinit(builder.gpa);
     types = root.namedChildren();
     while (types.next()) |node| {
@@ -1743,7 +1766,7 @@ fn analyzeScope(
     }
     // A rule 3 answer can name a method of a type this unit declares. The
     // types are analyzed before the file scope, so the index is complete
-    // when a top-level function reads it.
+    // when a top-level function reads it. A disabled index enters nothing.
     if (container) |owner| {
         for (callables.items) |callable| try methods.add(builder.gpa, owner.name, callable.name, callable.index);
     }
@@ -4016,4 +4039,56 @@ test "Kotlin rule 3 asks about and settles a call only on an unrefined typed par
     defer plain.deinit();
     _ = try expectOneCall(plain, "direct", "value", "unestablished receiver");
     _ = try expectOneCall(plain, "local", "ping", "unestablished receiver");
+}
+
+test "the Kotlin method index is built only for a same-file answer and costs one entry per method" {
+    const external: ReceiverAnswer = .{ .external = .{ .entity = @fromBackingInt(@intCast(1)), .provider = @fromBackingInt(@intCast(2)) } };
+    const local: ReceiverAnswer = .{ .local = .{ .owner = "Local", .member = "ping" } };
+    const query: ReceiverQuery = .{ .type_name = "Local", .member = "ping" };
+    const only_external = [_]ReceiverResolution{.{ .query = query, .answer = external }};
+    const with_local = [_]ReceiverResolution{ .{ .query = query, .answer = external }, .{ .query = query, .answer = local } };
+    // Default indexing, and a closed root whose answers all name another
+    // unit, never read the index.
+    try testing.expect(!Context.empty.hasLocalReceiverAnswer());
+    try testing.expect(!(Context{ .scoped = true, .receiver_calls = &only_external }).hasLocalReceiverAnswer());
+    try testing.expect(!(Context{ .receiver_calls = &with_local }).hasLocalReceiverAnswer());
+    try testing.expect((Context{ .scoped = true, .receiver_calls = &with_local }).hasLocalReceiverAnswer());
+
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| testing.allocator.free(name);
+        names.deinit(testing.allocator);
+    }
+    const owners = 240;
+    const members = 100;
+    for (0..owners) |owner| try names.append(testing.allocator, try std.fmt.allocPrint(testing.allocator, "C{d:0>4}", .{owner}));
+    for (0..members) |member| try names.append(testing.allocator, try std.fmt.allocPrint(testing.allocator, "m{d:0>3}", .{member}));
+
+    var disabled: MethodIndex = .{};
+    defer disabled.deinit(testing.allocator);
+    for (names.items[0..owners]) |owner| {
+        for (names.items[owners..], 0..) |member, index| try disabled.add(testing.allocator, owner, member, @intCast(index));
+    }
+    try testing.expectEqual(0, disabled.entries.count());
+    try testing.expectEqual(0, disabled.entries.capacity());
+
+    // One entry per owner and member pair: the same member name under
+    // another owner is a separate key, and a second method of one owner
+    // under a name leaves that name without a target.
+    var enabled: MethodIndex = .{ .enabled = true };
+    defer enabled.deinit(testing.allocator);
+    for (names.items[0..owners], 0..) |owner, owner_index| {
+        for (names.items[owners..], 0..) |member, member_index| {
+            try enabled.add(testing.allocator, owner, member, @intCast(owner_index * members + member_index));
+        }
+    }
+    try testing.expectEqual(owners * members, enabled.entries.count());
+    try testing.expectEqual(@as(?u32, 0), enabled.find("C0000", "m000"));
+    try testing.expectEqual(@as(?u32, 239 * members + 99), enabled.find("C0239", "m099"));
+    try testing.expectEqual(@as(?u32, null), enabled.find("C0240", "m000"));
+    try testing.expectEqual(@as(?u32, null), enabled.find("C0000m", "000"));
+    try enabled.add(testing.allocator, "C0007", "m042", 1);
+    try testing.expectEqual(owners * members, enabled.entries.count());
+    try testing.expectEqual(@as(?u32, null), enabled.find("C0007", "m042"));
+    try testing.expectEqual(@as(?u32, 8 * members + 42), enabled.find("C0008", "m042"));
 }

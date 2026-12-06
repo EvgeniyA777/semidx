@@ -2018,3 +2018,68 @@ profiles and 32 one-shot plus 32 sticky recovery points passed.
 
 **Decision: Stage 4 blocked on P2.** Repeat the opt-out scale and scoped
 same-file controls after correction. Stage 5 remains pending.
+
+### Stage 4 fix cycle 1, 2026-12-05
+
+Fix for the open P2 of the independent review of `c75b2a8`, on top of
+`1c6d023`. Fix cycle count: 1. Toolchain: Zig 0.17.1.
+
+- **P2: fixed.** The same-file method index is built only when a call can
+  read it, and it is keyed by owner and member.
+  - **Change.**
+    - `kotlin.MethodIndex` is a hash map keyed by owner and member. `add`
+      performs one insertion per method and maps a name that a second
+      method of the same owner reuses to null. `find` is one lookup.
+    - The new `MethodIndex.enabled` flag is false by default; when it is
+      false, `add` enters nothing. `analyze` sets it from the new
+      `Context.hasLocalReceiverAnswer`, which holds only for a scoped
+      context where some rule 3 answer names a member of a class the unit
+      declares. Default indexing and a closed-root unit whose answers all
+      name other units never fill the index.
+    - Collision withholding and the same-file positive case are unchanged.
+  - **Tests.** The new `kotlin.zig` test "the Kotlin method index is built
+    only for a same-file answer and costs one entry per method" covers:
+    - the gating predicate: false for the empty context, a scoped context
+      with only external answers, and an unscoped context with a local
+      answer; true for a scoped context with a local answer;
+    - a disabled index after 24,000 additions: count 0, capacity 0;
+    - an enabled index after the same additions, 240 owners by 100
+      members: exactly 24,000 entries, correct indices across owners, no
+      match for an absent owner or a split of `owner`/`member` bytes, and a
+      same-owner repeat that clears only that name.
+  - **Mutation.** Disabling the index unconditionally fails the rule 3
+    unit test and the vertical slice test "Kotlin calls on typed parameters
+    match a fresh index across member, class, closure and root edits", both
+    on the same-file `Local.ping` target.
+  - **Scale probe** (the review's shape: `package app`, classes
+    `C0000`, ... with 100 methods `m000(): Int` each; the 24,000-method file is
+    601,453 bytes). The ReleaseSafe `semidx-mcp` ran with empty stdin.
+    Each cell is the child user CPU of two fresh launches, in seconds, on
+    one macOS arm64 machine.
+
+    | Probe | `6658a4f` | `c75b2a8` | fix |
+    | --- | ---: | ---: | ---: |
+    | default, 3,000 methods | 0.149 | — | 0.147–0.148 |
+    | default, 12,000 methods | 0.589–0.591 | 0.905–0.906 | 0.589–0.591 |
+    | default, 24,000 methods | 1.185–1.189 | 2.427–2.428 | 1.179–1.185 |
+    | closed root, same-file answer, 12,000 methods | 1.495 | 1.807–1.809 | 1.504–1.505 |
+    | closed root, same-file answer, 24,000 methods | 4.551–4.559 | 5.801–5.802 | 4.585–4.589 |
+
+    The closed-root probe appends `fun use(c: C0000): Int = c.m000()` to
+    the file in root `a`, so the unit has a local answer and the index is
+    built. With the index built, the fix's cost matches the pre-Stage 4
+    baseline, which has no rule 3 at all.
+- **Residual, not changed.** Scoped indexing of this file grows faster
+  than linearly already at `6658a4f`: 1.50 s for 12,000 methods and 4.56 s
+  for 24,000. This fix did not investigate the cause. `Context` answer
+  lookups and the collect-mode query deduplication remain linear scans per
+  call, as in Stages 2 and 3; they are scoped-only.
+- **Verification:**
+  - `./scripts/check-zig-version.sh`: 0.17.1. `zig fmt --check build.zig src
+    tests`: clean.
+  - `zig build test test-mcp preview-gate --cache-dir <empty> -j5 --summary
+    all`: exit 0, 41/41 steps, 517/519 tests passed with 2 expected skips.
+  - `zig build test-core -Dgrammars-dir=/nonexistent --summary all`: 6/6
+    steps.
+- **Status:** awaiting an independent review of fix cycle 1. Stage 5 is not
+  started.
